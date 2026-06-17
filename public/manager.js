@@ -19,6 +19,11 @@ document.addEventListener('DOMContentLoaded', () => {
     let selectedMoveTargetId = null;
     let pendingUnlockFolderId = null; 
 
+    // --- 性能优化：分片渲染与懒加载状态 ---
+    let currentRenderItems = [];
+    let currentRenderedCount = 0;
+    const RENDER_CHUNK_SIZE = 50; // 每次加载的 DOM 数量
+
     // =================================================================================
     // 2. DOM 节点引用
     // =================================================================================
@@ -29,7 +34,6 @@ document.addEventListener('DOMContentLoaded', () => {
     const searchInput = document.getElementById('searchInput');
     const searchForm = document.getElementById('searchForm');
     
-    // 上传相关
     const uploadModal = document.getElementById('uploadModal');
     const folderSelect = document.getElementById('folderSelect');
     const fileInput = document.getElementById('fileInput');
@@ -46,13 +50,11 @@ document.addEventListener('DOMContentLoaded', () => {
         progressArea.appendChild(uploadStatusText);
     }
     
-    // 其他常用 DOM
     const contextMenu = document.getElementById('contextMenu');
     const viewSwitchBtn = document.getElementById('view-switch-btn');
     const trashBtn = document.getElementById('trashBtn'); 
     const trashBanner = document.getElementById('trashBanner'); 
     
-    // 各种弹窗和按钮
     const moveModal = document.getElementById('moveModal');
     const folderTree = document.getElementById('folderTree');
     const shareModal = document.getElementById('shareModal');
@@ -62,10 +64,42 @@ document.addEventListener('DOMContentLoaded', () => {
     const changePasswordModal = document.getElementById('changePasswordModal');
 
     // =================================================================================
-    // 3. 核心渲染与状态更新函数
+    // 3. 性能优化：观察者模式 (Intersection Observers)
     // =================================================================================
     
-    // 通用视图刷新回调
+    // 懒加载媒体观察者
+    const thumbnailObserver = new IntersectionObserver((entries, observer) => {
+        entries.forEach(entry => {
+            if (entry.isIntersecting) {
+                const el = entry.target;
+                if (el.dataset.src) {
+                    el.src = el.dataset.src;
+                    el.removeAttribute('data-src'); // 清理避免重复触发
+                }
+                observer.unobserve(el);
+            }
+        });
+    }, { rootMargin: '100px' }); // 提前 100px 加载
+
+    // 无限滚动观察者
+    const scrollObserver = new IntersectionObserver((entries) => {
+        if (entries[0].isIntersecting) {
+            renderNextChunk();
+        }
+    }, { rootMargin: '300px' }); // 距离底部 300px 时自动加载下一页
+
+    function reattachScrollObserver() {
+        scrollObserver.disconnect();
+        if (currentRenderedCount < currentRenderItems.length) {
+            const targetEl = viewMode === 'grid' ? itemGrid.lastElementChild : itemListBody.lastElementChild;
+            if (targetEl) scrollObserver.observe(targetEl);
+        }
+    }
+
+    // =================================================================================
+    // 4. 核心渲染与状态更新函数
+    // =================================================================================
+    
     const refreshViewCallback = {
         onComplete: () => {
             if (isTrashMode) loadTrash();
@@ -85,6 +119,7 @@ document.addEventListener('DOMContentLoaded', () => {
             itemListView.style.display = 'block';
             if(viewSwitchBtn) viewSwitchBtn.innerHTML = '<i class="fas fa-th-large"></i>';
         }
+        reattachScrollObserver(); // 切换视图时重新绑定底部触发器
     }
 
     async function updateQuota() {
@@ -172,7 +207,7 @@ document.addEventListener('DOMContentLoaded', () => {
             currentPath = data.path;
             
             renderBreadcrumb();
-            applySort();
+            applySort(); // applySort 会调用 renderItems
 
             if(folderSelect) {
                 folderSelect.innerHTML = `<option value="${encryptedId}">当前文件夹</option>`;
@@ -220,19 +255,43 @@ document.addEventListener('DOMContentLoaded', () => {
         } catch (e) { alert('加载回收站失败: ' + (e.response?.data?.message || e.message)); }
     }
 
-    // --- 列表/网格渲染逻辑 ---
+    // --- 初始化/重置渲染状态 ---
     function renderItems(itemsToRender) {
+        currentRenderItems = itemsToRender;
+        currentRenderedCount = 0;
+        
         if(itemGrid) itemGrid.innerHTML = '';
         if(itemListBody) itemListBody.innerHTML = '';
+        
+        scrollObserver.disconnect();
+        thumbnailObserver.disconnect();
+
         if (itemsToRender.length === 0) {
             if(itemGrid) itemGrid.innerHTML = '<div class="empty-folder" style="text-align:center; padding:50px; color:#999;"><i class="fas fa-folder-open" style="font-size:48px; margin-bottom:10px;"></i><p>此位置为空</p></div>';
             if(itemListBody) itemListBody.innerHTML = `<tr><td colspan="4" style="text-align:center; padding:20px; color:#999;">为空</td></tr>`;
             return;
         }
-        itemsToRender.forEach(item => {
-            if(itemGrid) itemGrid.appendChild(createGridItem(item));
-            if(itemListBody) itemListBody.appendChild(createListItem(item));
-        });
+        
+        renderNextChunk(); // 加载首屏数据
+    }
+
+    // --- 分片渲染核心逻辑 ---
+    function renderNextChunk() {
+        const fragmentGrid = document.createDocumentFragment();
+        const fragmentList = document.createDocumentFragment();
+        const end = Math.min(currentRenderedCount + RENDER_CHUNK_SIZE, currentRenderItems.length);
+        
+        for (let i = currentRenderedCount; i < end; i++) {
+            const item = currentRenderItems[i];
+            fragmentGrid.appendChild(createGridItem(item));
+            fragmentList.appendChild(createListItem(item));
+        }
+        
+        if(itemGrid) itemGrid.appendChild(fragmentGrid);
+        if(itemListBody) itemListBody.appendChild(fragmentList);
+        
+        currentRenderedCount = end;
+        reattachScrollObserver();
     }
 
     function createGridItem(item) {
@@ -249,16 +308,24 @@ document.addEventListener('DOMContentLoaded', () => {
         const iconColor = item.type === 'folder' ? '#fbc02d' : '#007bff';
         let iconContent = `<i class="${iconClass}" style="color: ${iconColor};"></i>`;
         
+        // --- 性能优化：启用 data-src 懒加载 ---
         if (!isTrashMode && item.type === 'file' && item.mimetype) {
             const thumbUrl = `/api/thumbnail/${item.message_id}`;
             if (item.mimetype.startsWith('image/')) {
-                iconContent = `<img src="${thumbUrl}" loading="lazy" alt="${escapeHtml(item.name)}" style="width:100%; height:100%; object-fit: cover; border-radius: 4px;" onerror="this.onerror=null; this.parentNode.innerHTML='<i class=\\'${iconClass}\\' style=\\'color: ${iconColor};\\'></i>'">`;
+                // 不使用 src，替换为 data-src
+                iconContent = `<img data-src="${thumbUrl}" class="lazy-media" alt="${escapeHtml(item.name)}" style="width:100%; height:100%; object-fit: cover; border-radius: 4px;" onerror="this.onerror=null; this.parentNode.innerHTML='<i class=\\'${iconClass}\\' style=\\'color: ${iconColor};\\'></i>'">`;
             } else if (item.mimetype.startsWith('video/')) {
-                iconContent = `<video src="${thumbUrl}#t=0.1" preload="metadata" muted style="width:100%; height:100%; object-fit: cover; border-radius: 4px;" onloadeddata="this.pause()" onerror="this.onerror=null; this.parentNode.innerHTML='<i class=\\'${iconClass}\\' style=\\'color: ${iconColor};\\'></i>'"></video>`;
+                // 不使用 src，禁用 preload
+                iconContent = `<video data-src="${thumbUrl}#t=0.1" class="lazy-media" preload="none" muted style="width:100%; height:100%; object-fit: cover; border-radius: 4px;" onloadeddata="this.pause()" onerror="this.onerror=null; this.parentNode.innerHTML='<i class=\\'${iconClass}\\' style=\\'color: ${iconColor};\\'></i>'"></video>`;
             }
         }
 
         div.innerHTML = `<div class="item-icon">${iconContent}${item.is_locked ? '<i class="fas fa-lock lock-badge"></i>' : ''}</div><div class="item-info"><h5 title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</h5></div>${isMultiSelectMode ? '<div class="select-checkbox"><i class="fas fa-check"></i></div>' : ''}`;
+        
+        // 将内部媒体元素加入懒加载观察队列
+        const lazyMedia = div.querySelector('.lazy-media');
+        if (lazyMedia) thumbnailObserver.observe(lazyMedia);
+
         if (selectedItems.has(getItemId(item))) div.classList.add('selected');
         return div;
     }
@@ -282,7 +349,7 @@ document.addEventListener('DOMContentLoaded', () => {
         return tr;
     }
 
-    // --- 交互处理核心逻辑 ---
+    // --- 交互处理逻辑 ---
     function handleItemClick(e, item, el) {
         const id = getItemId(item);
         if (e.ctrlKey || isMultiSelectMode) {
@@ -383,11 +450,11 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     // =================================================================================
-    // 4. 事件监听与绑定 (解耦后更清爽)
+    // 5. 事件监听与绑定
     // =================================================================================
     
     // 基础交互
-    if(viewSwitchBtn) viewSwitchBtn.addEventListener('click', () => { viewMode = viewMode === 'grid' ? 'list' : 'grid'; localStorage.setItem('viewMode', viewMode); updateViewModeUI(); renderItems(items); });
+    if(viewSwitchBtn) viewSwitchBtn.addEventListener('click', () => { viewMode = viewMode === 'grid' ? 'list' : 'grid'; localStorage.setItem('viewMode', viewMode); updateViewModeUI(); });
     if(trashBtn) trashBtn.addEventListener('click', loadTrash);
     if(document.getElementById('logoutBtn')) document.getElementById('logoutBtn').addEventListener('click', () => window.location.href = '/logout');
     
@@ -398,17 +465,28 @@ document.addEventListener('DOMContentLoaded', () => {
         else { sortState.field = field; sortState.direction = 'asc'; }
         applySort();
     }));
+    
     if(document.getElementById('multiSelectToggleBtn')) document.getElementById('multiSelectToggleBtn').addEventListener('click', (e) => {
         isMultiSelectMode = !isMultiSelectMode;
         document.body.classList.toggle('selection-mode-active', isMultiSelectMode);
         e.currentTarget.classList.toggle('active', isMultiSelectMode);
-        renderItems(items); if(contextMenu) contextMenu.style.display = 'none';
+        // 重新渲染当前数据块以刷新选中框UI
+        renderItems(items); 
+        if(contextMenu) contextMenu.style.display = 'none';
     });
+    
     if(document.getElementById('selectAllBtn')) document.getElementById('selectAllBtn').addEventListener('click', () => {
-        if (selectedItems.size === items.length) { selectedItems.clear(); document.querySelectorAll('.selected').forEach(el => el.classList.remove('selected')); } 
-        else { items.forEach(item => selectedItems.add(getItemId(item))); document.querySelectorAll('.item-card, .list-item').forEach(el => el.classList.add('selected')); }
+        if (selectedItems.size === items.length) { 
+            selectedItems.clear(); 
+            document.querySelectorAll('.selected').forEach(el => el.classList.remove('selected')); 
+        } else { 
+            items.forEach(item => selectedItems.add(getItemId(item))); 
+            // 兼容分片渲染：只为当前已渲染的 DOM 加 selected，后续滑出的 DOM 会在 create 时自动检测集合
+            document.querySelectorAll('.item-card, .list-item').forEach(el => el.classList.add('selected')); 
+        }
         updateContextMenuState(true); if(contextMenu) contextMenu.style.display = 'none';
     });
+    
     const mainContent = document.querySelector('.main-content');
     if (mainContent) mainContent.addEventListener('contextmenu', (e) => {
         e.preventDefault(); selectedItems.clear(); document.querySelectorAll('.selected').forEach(x => x.classList.remove('selected'));
@@ -420,12 +498,13 @@ document.addEventListener('DOMContentLoaded', () => {
         e.preventDefault(); const q = searchInput.value.trim(); if(!q) return loadFolder(currentFolderId);
         try {
             const res = await axios.get(`/api/search?q=${encodeURIComponent(q)}`);
-            items = [...res.data.folders, ...res.data.files]; renderItems(items);
+            items = [...res.data.folders, ...res.data.files]; 
+            renderItems(items);
             if(breadcrumb) breadcrumb.innerHTML = '<span><i class="fas fa-search"></i> 搜索结果</span><a href="#" onclick="location.reload()" style="margin-left:10px;">退出搜索</a>';
         } catch(e) { alert('搜索失败'); }
     });
 
-    // 上传与拖拽相关 (委托给 file-operations 模块处理)
+    // 上传与拖拽
     if(document.getElementById('showUploadModalBtn')) document.getElementById('showUploadModalBtn').addEventListener('click', () => {
         if(uploadModal) uploadModal.style.display = 'block';
         if(uploadForm) uploadForm.style.display = 'block';
@@ -506,7 +585,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const item = items.find(i => getItemId(i) === idStr);
             if (item) selectedList.push({ type, id, item });
         });
-        downloadItems(selectedList); // 委托外部模块处理下载
+        downloadItems(selectedList);
     });
 
     if(document.getElementById('moveBtn')) document.getElementById('moveBtn').addEventListener('click', async () => {
@@ -564,7 +643,7 @@ document.addEventListener('DOMContentLoaded', () => {
         moveModal.style.display = 'none'; e.target.textContent = '确定移动';
     });
 
-    // --- 其他杂项绑定 (预览、编辑、加锁、回收站清空) ---
+    // 杂项
     const extList = ['txt', 'md', 'js', 'html', 'css', 'json', 'xml', 'py', 'java', 'c', 'cpp', 'h', 'log', 'ini', 'conf'];
     if(document.getElementById('editBtn')) document.getElementById('editBtn').addEventListener('click', () => {
         if (selectedItems.size !== 1) return; const item = getSingleSelectedItem();
@@ -623,7 +702,7 @@ document.addEventListener('DOMContentLoaded', () => {
         try { TaskManager.show('正在删除...'); await axios.post('/api/delete', { files, folders, permanent: true }); selectedItems.clear(); loadTrash(); updateQuota(); TaskManager.success('已删除'); } catch (e) { alert('操作失败'); }
     });
 
-    // 初始化调用
+    // --- 初始化调用 ---
     const initPath = window.location.pathname.split('/');
     if (initPath[1] === 'view' && initPath[2] && initPath[2] !== 'null') currentFolderId = initPath[2];
     updateViewModeUI();
