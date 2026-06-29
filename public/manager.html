@@ -238,7 +238,7 @@
             </div>
             <h3>此文件夹已加密</h3>
             <p style="color: #666; margin-bottom: 20px;">请输入密码以访问内容。</p>
-            <form id="unlockForm">
+            <form id="unlockForm" onsubmit="event.preventDefault();">
                 <div class="form-group">
                     <input type="password" id="unlockPasswordInput" class="form-control" placeholder="请输入密码" required autofocus>
                 </div>
