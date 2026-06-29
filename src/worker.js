@@ -593,7 +593,14 @@ app.post('/api/folder/auth', async (c) => {
     if (!folder) return c.json({ success: false, message: '文件夹不存在' }, 404);
     const bcrypt = await import('bcryptjs');
     if (folder.password && bcrypt.compareSync(password, folder.password)) {
-        setCookie(c, `folder_auth_${id}`, 'valid', { path: '/', httpOnly: true, secure: true, maxAge: 3600 });
+        // [修复项] 动态检测当前请求是否为 HTTPS，以兼容普通 HTTP 访问
+        const isSecure = new URL(c.req.url).protocol === 'https:';
+        setCookie(c, `folder_auth_${id}`, 'valid', { 
+            path: '/', 
+            httpOnly: true, 
+            secure: isSecure, 
+            maxAge: 3600 
+        });
         return c.json({ success: true });
     }
     return c.json({ success: false, message: '密码错误' }, 403);
