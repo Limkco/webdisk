@@ -702,40 +702,42 @@ document.addEventListener('DOMContentLoaded', () => {
         try { TaskManager.show('正在删除...'); await axios.post('/api/delete', { files, folders, permanent: true }); selectedItems.clear(); loadTrash(); updateQuota(); TaskManager.success('已删除'); } catch (e) { alert('操作失败'); }
     });
    
-    // =================================================================================
-    // [核心修复] 文件夹异步解锁提交逻辑
-    // =================================================================================
+    // --- 文件夹解锁提交逻辑 ---
     const unlockForm = document.getElementById('unlockForm');
     if (unlockForm) {
         unlockForm.addEventListener('submit', async (e) => {
-            e.preventDefault(); // 双重保险，阻止表单默认提交
+            e.preventDefault(); // 阻止原生跳转
             const passwordInput = document.getElementById('unlockPasswordInput');
             if (!passwordInput || !pendingUnlockFolderId) return;
             
             try {
                 TaskManager.show('正在验证密码...', 'fas fa-key');
-                // 发送密码到后端进行比对验证
+                
                 const res = await axios.post('/api/folder/auth', {
                     folderId: pendingUnlockFolderId,
                     password: passwordInput.value
                 });
                 
-                if (res.data.success) {
+                if (res.data && res.data.success) {
                     TaskManager.success('解锁成功');
                     if (unlockModal) unlockModal.style.display = 'none';
+                    
                     const targetId = pendingUnlockFolderId;
                     pendingUnlockFolderId = null;
                     
-                    // [核心修复] 强制延迟 300 毫秒加载文件夹
-                    // 确保浏览器有足够的时间将后端的 Cookie 物理写入本地存储
+                    // 强制延迟，确保 Cookie 写入完成
                     setTimeout(() => {
                         loadFolder(targetId);
                     }, 300);
-                } catch (error) {
-                // 完美捕获并拦截后端返回的错误提示
-                const msg = error.response?.data?.message || '解密失败，请重试';
+                } else {
+                    // 显式捕获后端返回的 success: false
+                    throw new Error(res.data.message || '密码错误');
+                }
+            } catch (error) {
+                // 确保任何错误都能被提示
+                const msg = error.response?.data?.message || error.message || '解密失败';
                 TaskManager.error(msg);
-                alert(msg); // 明确弹出密码错误提示
+                alert(msg); // 强制弹出提示，防止静默失败
                 passwordInput.value = '';
                 passwordInput.focus();
             }
