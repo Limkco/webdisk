@@ -588,13 +588,18 @@ app.post('/api/folder/auth', async (c) => {
     const { folderId, password } = await c.req.json();
     const user = c.get('user');
     const id = parseInt(decrypt(folderId));
+    
     if (isNaN(id)) return c.json({ success: false, message: '无效 ID' }, 400);
+    
     const folder = await data.getFolder(c.get('db'), id, user.id);
     if (!folder) return c.json({ success: false, message: '文件夹不存在' }, 404);
+    
     const bcrypt = await import('bcryptjs');
     if (folder.password && bcrypt.compareSync(password, folder.password)) {
-        // [极限兼容修复] 动态检测协议，加入 SameSite: Lax，并延长生命周期避免时差 BUG
-        const isSecure = new URL(c.req.url).protocol === 'https:';
+        // [修复] 增加 X-Forwarded-Proto 头部的检测，确保在 CDN/Serverless 代理环境下准确识别 HTTPS 
+        // 从而正确赋予 Cookie 的 Secure 属性，避免被现代浏览器静默丢弃
+        const isSecure = c.req.header('x-forwarded-proto') === 'https' || new URL(c.req.url).protocol === 'https:';
+        
         setCookie(c, `folder_auth_${id}`, 'valid', { 
             path: '/', 
             httpOnly: true, 
@@ -604,6 +609,7 @@ app.post('/api/folder/auth', async (c) => {
         });
         return c.json({ success: true });
     }
+    
     return c.json({ success: false, message: '密码错误' }, 403);
 });
 
