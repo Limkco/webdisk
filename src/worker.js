@@ -593,9 +593,11 @@ app.post('/api/folder/auth', async (c) => {
     if (!folder) return c.json({ success: false, message: '文件夹不存在' }, 404);
     const bcrypt = await import('bcryptjs');
     if (folder.password && bcrypt.compareSync(password, folder.password)) {
-        // [极限兼容修复] 去除 httpOnly，放宽 secure 限制，确保任何 Pages 部署环境下浏览器都愿意强制接收并存储该凭证
+        // [最终修复] 恢复 httpOnly 和 secure: true，满足 .dev 域名的严格安全要求
         setCookie(c, `folder_auth_${id}`, 'valid', { 
             path: '/', 
+            httpOnly: true, 
+            secure: true, 
             maxAge: 3600 
         });
         return c.json({ success: true });
