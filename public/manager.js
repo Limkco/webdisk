@@ -223,7 +223,8 @@ document.addEventListener('DOMContentLoaded', () => {
             currentFolderId = encryptedId;
             if (searchInput) searchInput.value = '';
         } catch (error) {
-            if (error.response && error.response.status === 403 && error.response.data.error === 'LOCKED') {
+            // [修复] 放宽 403 验证阈值：只要 HTTP 状态为 403，即认定为需要权限拦截，防止 CDN 处理导致的 `error !== 'LOCKED'` 击穿
+            if (error.response && error.response.status === 403) {
                 pendingUnlockFolderId = encryptedId;
                 if(unlockModal) {
                     unlockModal.style.display = 'block';
