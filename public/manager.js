@@ -702,6 +702,38 @@ document.addEventListener('DOMContentLoaded', () => {
         try { TaskManager.show('正在删除...'); await axios.post('/api/delete', { files, folders, permanent: true }); selectedItems.clear(); loadTrash(); updateQuota(); TaskManager.success('已删除'); } catch (e) { alert('操作失败'); }
     });
 
+    // --- 文件夹解锁提交逻辑 ---
+    const unlockForm = document.getElementById('unlockForm');
+    if (unlockForm) {
+        unlockForm.addEventListener('submit', async (e) => {
+            e.preventDefault(); // 阻止表单默认提交刷新页面
+            const passwordInput = document.getElementById('unlockPasswordInput');
+            if (!passwordInput || !pendingUnlockFolderId) return;
+            
+            try {
+                // 发送密码到后端进行验证
+                const res = await axios.post('/api/folder/auth', {
+                    folderId: pendingUnlockFolderId,
+                    password: passwordInput.value
+                });
+                
+                if (res.data.success) {
+                    // 解锁成功，隐藏弹窗并重新加载该文件夹内容
+                    if (unlockModal) unlockModal.style.display = 'none';
+                    const targetId = pendingUnlockFolderId;
+                    pendingUnlockFolderId = null;
+                    loadFolder(targetId);
+                }
+            } catch (error) {
+                // 捕获并提示密码错误
+                const msg = error.response?.data?.message || '解锁失败';
+                alert(msg);
+                passwordInput.value = '';
+                passwordInput.focus();
+            }
+        });
+    }
+    
     // --- 初始化调用 ---
     const initPath = window.location.pathname.split('/');
     if (initPath[1] === 'view' && initPath[2] && initPath[2] !== 'null') currentFolderId = initPath[2];
