@@ -757,10 +757,13 @@ document.addEventListener('DOMContentLoaded', () => {
                     if (unlockModal) unlockModal.style.display = 'none';
                     const targetId = pendingUnlockFolderId;
                     pendingUnlockFolderId = null;
-                    // 密码正确，重新无缝加载该加密文件夹的内容
-                    loadFolder(targetId);
-                }
-            } catch (error) {
+                    
+                    // [核心修复] 强制延迟 300 毫秒加载文件夹
+                    // 确保浏览器有足够的时间将后端的 Cookie 物理写入本地存储
+                    setTimeout(() => {
+                        loadFolder(targetId);
+                    }, 300);
+                } catch (error) {
                 // 完美捕获并拦截后端返回的错误提示
                 const msg = error.response?.data?.message || '解密失败，请重试';
                 TaskManager.error(msg);
