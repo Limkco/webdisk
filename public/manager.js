@@ -767,6 +767,28 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         });
     }
+
+    // =================================================================================
+    // 【新增补充】文件夹解锁界面的取消与关闭逻辑
+    // =================================================================================
+    const cancelUnlockBtn = document.getElementById('cancelUnlockBtn'); // 如果您的取消按钮ID不同，请对应修改
+    const closeUnlockBtn = document.querySelector('#unlockModal .close-button'); 
+    
+    const handleUnlockCancel = (e) => {
+        if (e) e.preventDefault();
+        if (unlockModal) unlockModal.style.display = 'none';
+        pendingUnlockFolderId = null; // 清除待解锁的废弃状态
+        
+        // 核心修复：恢复上一个正常文件夹的视图，或退回根目录
+        if (currentFolderId) {
+            loadFolder(currentFolderId);
+        } else {
+            window.location.href = '/'; 
+        }
+    };
+
+    if (cancelUnlockBtn) cancelUnlockBtn.addEventListener('click', handleUnlockCancel);
+    if (closeUnlockBtn) closeUnlockBtn.addEventListener('click', handleUnlockCancel);
     
     // --- 初始化调用 ---
     const initPath = window.location.pathname.split('/');
