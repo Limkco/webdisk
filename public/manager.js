@@ -200,6 +200,12 @@ document.addEventListener('DOMContentLoaded', () => {
         if(trashBanner) trashBanner.style.display = 'none';
         selectedItems.clear();
         updateContextMenuState(false);
+        
+        // 优化1：发起网络请求前，显式触发加载状态并预清空视图
+        TaskManager.show('正在加载文件夹...', 'fas fa-spinner');
+        if(itemGrid) itemGrid.innerHTML = '';
+        if(itemListBody) itemListBody.innerHTML = '';
+
         try {
             const res = await axios.get(`/api/folder/${encryptedId}?t=${Date.now()}`);
             const data = res.data;
@@ -211,18 +217,27 @@ document.addEventListener('DOMContentLoaded', () => {
 
             if(folderSelect) {
                 folderSelect.innerHTML = `<option value="${encryptedId}">当前文件夹</option>`;
+                // 优化3：使用文档片段 (DocumentFragment) 批量组装 DOM，避免循环重排
+                const fragment = document.createDocumentFragment();
                 data.contents.folders.forEach(item => {
                     const op = document.createElement('option');
                     op.value = item.encrypted_id; op.textContent = getDisplayName(item.name);
-                    folderSelect.appendChild(op);
+                    fragment.appendChild(op);
                 });
+                folderSelect.appendChild(fragment);
             }
 
             const newUrl = `/view/${encryptedId}`;
             if (window.location.pathname !== newUrl) window.history.pushState({ id: encryptedId }, '', newUrl);
             currentFolderId = encryptedId;
             if (searchInput) searchInput.value = '';
+            
+            // 数据处理完毕，隐藏加载状态
+            TaskManager.hide();
         } catch (error) {
+            // 异常发生时也需要隐藏加载状态
+            TaskManager.hide();
+            
             // [修复] 放宽 403 验证阈值：只要 HTTP 状态为 403，即认定为需要权限拦截，防止 CDN 处理导致的 `error !== 'LOCKED'` 击穿
             if (error.response && error.response.status === 403) {
                 pendingUnlockFolderId = encryptedId;
