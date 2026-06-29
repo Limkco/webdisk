@@ -16,6 +16,8 @@ document.addEventListener('DOMContentLoaded', () => {
     let viewMode = localStorage.getItem('viewMode') || 'grid'; 
     let isTrashMode = false;
     let sortState = { field: 'name', direction: 'asc' };
+    // 【新增】在外部声明并缓存比较器实例，解决 localeCompare 重复初始化造成的 CPU 阻塞
+    const cnCollator = new Intl.Collator('zh-CN', { numeric: true });
     let selectedMoveTargetId = null;
     let pendingUnlockFolderId = null; 
 
@@ -162,9 +164,10 @@ document.addEventListener('DOMContentLoaded', () => {
         items.sort((a, b) => {
             let valA, valB;
             if (sortState.field === 'name') {
+                // 【优化】使用预实例化的 cnCollator 替代原生 localeCompare
                 return sortState.direction === 'asc' 
-                    ? (a.name||'').localeCompare(b.name||'', "zh-CN", { numeric: true }) 
-                    : (b.name||'').localeCompare(a.name||'', "zh-CN", { numeric: true });
+                    ? cnCollator.compare(a.name || '', b.name || '') 
+                    : cnCollator.compare(b.name || '', a.name || '');
             } else if (sortState.field === 'size') {
                 if (a.type !== b.type) return a.type === 'folder' ? -1 : 1;
                 valA = a.size || 0; valB = b.size || 0;
