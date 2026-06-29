@@ -720,24 +720,29 @@ document.addEventListener('DOMContentLoaded', () => {
                 
                 if (res.data && res.data.success) {
                     TaskManager.success('解锁成功');
-                    if (unlockModal) unlockModal.style.display = 'none';
-                    
                     const targetId = pendingUnlockFolderId;
-                    pendingUnlockFolderId = null;
                     
-                    // 强制延迟，确保 Cookie 写入完成
-                    setTimeout(() => {
+                    // [修复] 移除 setTimeout 延迟。在关闭弹窗前，先进行一次数据探测
+                    // 确保如果浏览器因隐私策略拒收 Cookie 导致后续依然 403 时，能被正确捕获而不引发界面错乱
+                    try {
+                        await axios.get(`/api/folder/${targetId}?t=${Date.now()}`);
+                        if (unlockModal) unlockModal.style.display = 'none'; // 真正获取到数据后再关闭密码框
+                        pendingUnlockFolderId = null;
                         loadFolder(targetId);
-                    }, 300);
+                    } catch (err) {
+                        const msg = err.response?.data?.message || '授权成功但读取被拦截。请检查浏览器隐私模式或 HTTPS 状态。';
+                        TaskManager.error(msg);
+                        alert(msg); // 确保阻断信息传达
+                        passwordInput.value = '';
+                        passwordInput.focus();
+                    }
                 } else {
-                    // 显式捕获后端返回的 success: false
                     throw new Error(res.data.message || '密码错误');
                 }
             } catch (error) {
-                // 确保任何错误都能被提示
                 const msg = error.response?.data?.message || error.message || '解密失败';
                 TaskManager.error(msg);
-                alert(msg); // 强制弹出提示，防止静默失败
+                alert(msg);
                 passwordInput.value = '';
                 passwordInput.focus();
             }
