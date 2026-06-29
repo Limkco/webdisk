@@ -733,6 +733,43 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         });
     }
+
+    // =================================================================================
+    // [核心修复] 文件夹异步解锁提交逻辑
+    // =================================================================================
+    const unlockForm = document.getElementById('unlockForm');
+    if (unlockForm) {
+        unlockForm.addEventListener('submit', async (e) => {
+            e.preventDefault(); // 双重保险，阻止表单默认提交
+            const passwordInput = document.getElementById('unlockPasswordInput');
+            if (!passwordInput || !pendingUnlockFolderId) return;
+            
+            try {
+                TaskManager.show('正在验证密码...', 'fas fa-key');
+                // 发送密码到后端进行比对验证
+                const res = await axios.post('/api/folder/auth', {
+                    folderId: pendingUnlockFolderId,
+                    password: passwordInput.value
+                });
+                
+                if (res.data.success) {
+                    TaskManager.success('解锁成功');
+                    if (unlockModal) unlockModal.style.display = 'none';
+                    const targetId = pendingUnlockFolderId;
+                    pendingUnlockFolderId = null;
+                    // 密码正确，重新无缝加载该加密文件夹的内容
+                    loadFolder(targetId);
+                }
+            } catch (error) {
+                // 完美捕获并拦截后端返回的错误提示
+                const msg = error.response?.data?.message || '解密失败，请重试';
+                TaskManager.error(msg);
+                alert(msg); // 明确弹出密码错误提示
+                passwordInput.value = '';
+                passwordInput.focus();
+            }
+        });
+    }
     
     // --- 初始化调用 ---
     const initPath = window.location.pathname.split('/');
