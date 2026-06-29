@@ -4,6 +4,9 @@ on:
   # 仅保留手动触发
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -27,9 +30,15 @@ jobs:
         # 根据 package.json，这将运行 esbuild 并生成 _worker.js
         run: npm run build
 
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: dist-public
-          path: public/
-          retention-days: 7
+      - name: Create Zip Archive
+        # 将 public 目录打包为 dist-public.zip 并放在根目录
+        run: zip -r dist-public.zip public/
+
+      - name: Commit and Push zip
+        # 提交并直接推送到仓库
+        run: |
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
+          git add dist-public.zip
+          git commit -m "chore: auto-generate dist-public.zip [skip ci]" || echo "No changes to commit"
+          git push
