@@ -593,12 +593,14 @@ app.post('/api/folder/auth', async (c) => {
     if (!folder) return c.json({ success: false, message: '文件夹不存在' }, 404);
     const bcrypt = await import('bcryptjs');
     if (folder.password && bcrypt.compareSync(password, folder.password)) {
-        // [最终修复] 恢复 httpOnly 和 secure: true，满足 .dev 域名的严格安全要求
+        // [极限兼容修复] 动态检测协议，加入 SameSite: Lax，并延长生命周期避免时差 BUG
+        const isSecure = new URL(c.req.url).protocol === 'https:';
         setCookie(c, `folder_auth_${id}`, 'valid', { 
             path: '/', 
             httpOnly: true, 
-            secure: true, 
-            maxAge: 3600 
+            secure: isSecure, 
+            sameSite: 'Lax',
+            maxAge: 86400 
         });
         return c.json({ success: true });
     }
