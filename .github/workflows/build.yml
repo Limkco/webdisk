@@ -20,14 +20,14 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '20'
-          # 关键修改：移除了 cache: 'npm'，因为没有 lock 文件无法使用缓存功能
+          # 移除了 cache: 'npm'，因为没有 lock 文件无法使用缓存功能
           
       - name: Install dependencies
-        # 关键修改：使用 npm install，它会自动生成临时 lock 文件并安装
+        # 使用 npm install，它会自动生成临时 lock 文件并安装
         run: npm install
 
       - name: Build project
-        # 根据 package.json，这将运行 esbuild 并生成 _worker.js
+        # 根据 package.json，这将运行 esbuild 并生成产物
         run: npm run build
 
       - name: Create Zip Archive
@@ -39,6 +39,7 @@ jobs:
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
-          git add dist-public.zip
+          # 使用 -f 强制添加，确保 zip 文件不会被 .gitignore 规则意外拦截
+          git add -f dist-public.zip
           git commit -m "chore: auto-generate dist-public.zip [skip ci]" || echo "No changes to commit"
           git push
