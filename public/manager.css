@@ -288,7 +288,7 @@ body.auth-page {
 
 /* --- 右键菜单 --- */
 .context-menu {
-    position: absolute; background: #fff; border: 1px solid var(--border-color);
+    position: fixed; background: #fff; border: 1px solid var(--border-color);
     box-shadow: 0 4px 12px rgba(0,0,0,0.15); border-radius: 6px;
     padding: 5px 0; display: none; flex-direction: column; z-index: 1000; min-width: 180px;
 }
