@@ -395,16 +395,47 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function showContextMenu(x, y) {
-        if(!contextMenu) return;
-        const menuWidth = 200; 
-        const menuHeight = isTrashMode ? 80 : 350; 
-        if (x + menuWidth > window.innerWidth) x = window.innerWidth - menuWidth - 10;
-        if (y + menuHeight > window.innerHeight) y = window.innerHeight - menuHeight - 10;
-        
-        contextMenu.style.top = `${y}px`; contextMenu.style.left = `${x}px`;
-        contextMenu.style.display = 'flex';
-        setTimeout(() => document.addEventListener('click', () => contextMenu.style.display = 'none', { once: true }), 50);
+    if (!contextMenu) return;
+
+    // 先放到视口内可见位置，方便测量真实尺寸
+    contextMenu.style.display = 'flex';
+    contextMenu.style.left = '0px';
+    contextMenu.style.top = '0px';
+    contextMenu.style.visibility = 'hidden';
+
+    const menuWidth = contextMenu.offsetWidth || 200;
+    const menuHeight = contextMenu.offsetHeight || (isTrashMode ? 80 : 350);
+
+    // 水平方向
+    if (x + menuWidth > window.innerWidth) {
+        x = window.innerWidth - menuWidth - 8;
     }
+    x = Math.max(8, x);
+
+    // 垂直方向：优先向下，放不下就向上，再不行就贴顶
+    if (y + menuHeight > window.innerHeight) {
+        y = y - menuHeight;               // 尝试向上弹出
+        if (y < 8) y = 8;                 // 仍超出则贴顶
+        // 若菜单比视口还高，可再加 max-height + overflow
+        if (menuHeight > window.innerHeight - 16) {
+            contextMenu.style.maxHeight = (window.innerHeight - 16) + 'px';
+            contextMenu.style.overflowY = 'auto';
+        }
+    } else {
+        contextMenu.style.maxHeight = '';
+        contextMenu.style.overflowY = '';
+    }
+
+    contextMenu.style.left = x + 'px';
+    contextMenu.style.top = y + 'px';
+    contextMenu.style.visibility = 'visible';
+
+    setTimeout(() => {
+        document.addEventListener('click', () => {
+            contextMenu.style.display = 'none';
+        }, { once: true });
+    }, 50);
+}
 
     function handleContextMenu(e, item) {
         e.preventDefault(); e.stopPropagation();
