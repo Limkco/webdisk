@@ -817,8 +817,13 @@ document.addEventListener('DOMContentLoaded', () => {
     if (document.getElementById('deleteBtn')) {
         document.getElementById('deleteBtn').addEventListener('click', async () => {
             if (selectedItems.size === 0) return;
-            if (isTrashMode) return alert('请使用顶部的「还原」或「永久删除」按钮进行操作。');
-            if (!confirm(`确定要删除选中的 ${selectedItems.size} 个项目吗？`)) return;
+            if (isTrashMode) {
+                const restoreBtn = document.getElementById('restoreBtn');
+                if (restoreBtn) {
+                    restoreBtn.click();
+                }
+                return;
+            }
 
             const files = [];
             const folders = [];
@@ -1016,6 +1021,34 @@ document.addEventListener('DOMContentLoaded', () => {
                 updateQuota();
             } catch (e) {
                 alert('失败');
+            }
+        });
+    }
+    if (document.getElementById('restoreBtn')) {
+        document.getElementById('restoreBtn').addEventListener('click', async () => {
+            if (selectedItems.size === 0) {
+                alert('请先选择要还原的项目。');
+                return;
+            }
+
+            const files = [];
+            const folders = [];
+            selectedItems.forEach(id => {
+                const [type, realId] = parseItemId(id);
+                if (type === 'file') files.push(realId);
+                else folders.push(realId);
+            });
+
+            try {
+                TaskManager.show('正在还原...', 'fas fa-trash-restore');
+                await axios.post('/api/trash/restore', { files, folders });
+                selectedItems.clear();
+                loadTrash();
+                updateQuota();
+                TaskManager.success('还原成功');
+            } catch (e) {
+                TaskManager.error('还原失败');
+                alert('还原失败: ' + (e.response?.data?.message || e.message));
             }
         });
     }
