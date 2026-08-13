@@ -577,7 +577,7 @@ document.addEventListener('DOMContentLoaded', () => {
             itemActions.forEach(el => {
                 if (el.id === 'deleteBtn') {
                     el.style.display = hasSelection ? 'flex' : 'none';
-                    el.innerHTML = '<i class="fas fa-trash-restore"></i> 还原 / 删除';
+                    el.innerHTML = '<i class="fas fa-trash-restore"></i> 还原';
                 } else {
                     el.style.display = 'none';
                 }
