@@ -1008,6 +1008,45 @@ document.addEventListener('DOMContentLoaded', () => {
                 alert('操作失败: ' + (e.response?.data?.message || e.message));
             }
         });
+        // =================================================================================
+    // 分享弹窗控制事件（新增补充逻辑）
+    // =================================================================================
+
+    // 1. 点击“分享”按钮：校验选择数量、打开弹窗并重置表单状态
+    if (typeof shareBtn !== 'undefined' && shareBtn) {
+        shareBtn.addEventListener('click', () => {
+            if (typeof selectedItems !== 'undefined' && selectedItems.size !== 1) {
+                return alert('一次只能分享一个项目');
+            }
+            if (typeof shareModal !== 'undefined' && shareModal) shareModal.style.display = 'block';
+            if (typeof shareOptions !== 'undefined' && shareOptions) shareOptions.style.display = 'block';
+            if (typeof shareResult !== 'undefined' && shareResult) shareResult.style.display = 'none';
+            if (typeof sharePasswordInput !== 'undefined' && sharePasswordInput) sharePasswordInput.value = '';
+            if (typeof expiresInSelect !== 'undefined' && expiresInSelect) expiresInSelect.value = '24h';
+            if (typeof customExpiresInput !== 'undefined' && customExpiresInput) customExpiresInput.style.display = 'none';
+        });
+    }
+
+    // 2. 点击分享弹窗右上角“关闭”按钮
+    if (typeof closeShareModalBtn !== 'undefined' && closeShareModalBtn) {
+        closeShareModalBtn.addEventListener('click', () => {
+            if (typeof shareModal !== 'undefined' && shareModal) shareModal.style.display = 'none';
+        });
+    }
+
+    // 3. 点击分享弹窗“取消”按钮
+    if (typeof cancelShareBtn !== 'undefined' && cancelShareBtn) {
+        cancelShareBtn.addEventListener('click', () => {
+            if (typeof shareModal !== 'undefined' && shareModal) shareModal.style.display = 'none';
+        });
+    }
+
+    // 4. 点击遮罩背景关闭分享弹窗
+    window.addEventListener('click', (e) => {
+        if (typeof shareModal !== 'undefined' && shareModal && e.target === shareModal) {
+            shareModal.style.display = 'none';
+        }
+    });
     }
 
     if (document.getElementById('emptyTrashBtn')) {
