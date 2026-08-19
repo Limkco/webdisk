@@ -1,5 +1,5 @@
 // public/manager.js - 主入口模块 (状态管理、UI渲染、事件绑定)
-// [修复] 文件夹加载竞态：AbortController + 请求序号，避免快速切换时旧请求覆盖新结果
+// [修复] 修复 DOM 节点声明规范与 lockBtn 作用域嵌套异常，确保分享弹窗与生成逻辑独立稳定运行
 
 import { getIconClass, getItemId, parseItemId, escapeHtml, formatSize, getDisplayName } from './utils.js';
 import { TaskManager, showConflictModal } from './ui.js';
@@ -70,6 +70,19 @@ document.addEventListener('DOMContentLoaded', () => {
     const modalContent = document.getElementById('modalContent');
     const unlockModal = document.getElementById('unlockModal');
     const changePasswordModal = document.getElementById('changePasswordModal');
+
+    // --- 分享功能 DOM 节点补充声明 ---
+    const shareBtn = document.getElementById('shareBtn');
+    const confirmShareBtn = document.getElementById('confirmShareBtn');
+    const closeShareModalBtn = document.getElementById('closeShareModalBtn');
+    const cancelShareBtn = document.getElementById('cancelShareBtn');
+    const expiresInSelect = document.getElementById('expiresInSelect');
+    const customExpiresInput = document.getElementById('customExpiresInput');
+    const sharePasswordInput = document.getElementById('sharePasswordInput');
+    const shareOptions = document.getElementById('shareOptions');
+    const shareResult = document.getElementById('shareResult');
+    const shareUrlInput = document.getElementById('shareUrlInput');
+    const copyShareUrlBtn = document.getElementById('copyShareUrlBtn');
 
     // =================================================================================
     // 3. 性能优化：观察者模式 (Intersection Observers)
@@ -224,16 +237,8 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
-    /**
-     * [核心修复] 加载文件夹
-     * - 取消上一次未完成的请求，避免旧响应覆盖新界面
-     * - 用序号丢弃过期响应
-     * - 无 ID 时跳转根路径，避免空白页
-     * - 成功前不强制清空列表，失败时保留提示
-     */
     async function loadFolder(encryptedId) {
         if (!encryptedId && !isTrashMode) {
-            // 无有效 ID：回到服务端入口，由后端重定向到根目录
             window.location.href = '/';
             return;
         }
@@ -243,7 +248,6 @@ document.addEventListener('DOMContentLoaded', () => {
         selectedItems.clear();
         updateContextMenuState(false);
 
-        // 取消上一次文件夹请求
         if (folderAbortController) {
             try { folderAbortController.abort(); } catch (_) {}
         }
@@ -259,7 +263,6 @@ document.addEventListener('DOMContentLoaded', () => {
                 timeout: 30000
             });
 
-            // 过期响应：直接丢弃
             if (seq !== folderLoadSeq) return;
 
             const data = res.data;
@@ -317,7 +320,6 @@ document.addEventListener('DOMContentLoaded', () => {
             const status = error.response?.status;
 
             if (status === 400 || status === 404 || (typeof msg === 'string' && msg.includes('无效'))) {
-                // ID 无效时回到根目录，避免卡在错误页
                 window.location.href = '/';
                 return;
             }
@@ -339,7 +341,6 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     async function loadTrash() {
-        // 取消进行中的文件夹加载，避免与回收站互相覆盖
         if (folderAbortController) {
             try { folderAbortController.abort(); } catch (_) {}
             folderLoadSeq++;
@@ -378,7 +379,6 @@ document.addEventListener('DOMContentLoaded', () => {
             alert('加载回收站失败: ' + (e.response?.data?.message || e.message));
         }
     }
-
     function renderItems(itemsToRender) {
         currentRenderItems = itemsToRender;
         currentRenderedCount = 0;
@@ -682,7 +682,6 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
-    // 浏览器前进/后退时按 URL 重新加载
     window.addEventListener('popstate', (e) => {
         const id = e.state?.id || (() => {
             const parts = window.location.pathname.split('/');
@@ -1008,46 +1007,129 @@ document.addEventListener('DOMContentLoaded', () => {
                 alert('操作失败: ' + (e.response?.data?.message || e.message));
             }
         });
-        // =================================================================================
-    // 分享弹窗控制事件（新增补充逻辑）
+    } // [修复] 此处加回缺失的闭合括号，解除对后文分享逻辑的包含控制
+
+    // =================================================================================
+    // 6. 分享弹窗控制与生成逻辑（标准独立平级绑定）
     // =================================================================================
 
-    // 1. 点击“分享”按钮：校验选择数量、打开弹窗并重置表单状态
-    if (typeof shareBtn !== 'undefined' && shareBtn) {
+    if (shareBtn) {
         shareBtn.addEventListener('click', () => {
-            if (typeof selectedItems !== 'undefined' && selectedItems.size !== 1) {
+            if (selectedItems.size !== 1) {
                 return alert('一次只能分享一个项目');
             }
-            if (typeof shareModal !== 'undefined' && shareModal) shareModal.style.display = 'block';
-            if (typeof shareOptions !== 'undefined' && shareOptions) shareOptions.style.display = 'block';
-            if (typeof shareResult !== 'undefined' && shareResult) shareResult.style.display = 'none';
-            if (typeof sharePasswordInput !== 'undefined' && sharePasswordInput) sharePasswordInput.value = '';
-            if (typeof expiresInSelect !== 'undefined' && expiresInSelect) expiresInSelect.value = '24h';
-            if (typeof customExpiresInput !== 'undefined' && customExpiresInput) customExpiresInput.style.display = 'none';
+            if (shareModal) shareModal.style.display = 'block';
+            if (shareOptions) shareOptions.style.display = 'block';
+            if (shareResult) shareResult.style.display = 'none';
+            if (sharePasswordInput) sharePasswordInput.value = '';
+            if (expiresInSelect) expiresInSelect.value = '24h';
+            if (customExpiresInput) customExpiresInput.style.display = 'none';
         });
     }
 
-    // 2. 点击分享弹窗右上角“关闭”按钮
-    if (typeof closeShareModalBtn !== 'undefined' && closeShareModalBtn) {
+    if (closeShareModalBtn) {
         closeShareModalBtn.addEventListener('click', () => {
-            if (typeof shareModal !== 'undefined' && shareModal) shareModal.style.display = 'none';
+            if (shareModal) shareModal.style.display = 'none';
         });
     }
 
-    // 3. 点击分享弹窗“取消”按钮
-    if (typeof cancelShareBtn !== 'undefined' && cancelShareBtn) {
+    if (cancelShareBtn) {
         cancelShareBtn.addEventListener('click', () => {
-            if (typeof shareModal !== 'undefined' && shareModal) shareModal.style.display = 'none';
+            if (shareModal) shareModal.style.display = 'none';
         });
     }
 
-    // 4. 点击遮罩背景关闭分享弹窗
     window.addEventListener('click', (e) => {
-        if (typeof shareModal !== 'undefined' && shareModal && e.target === shareModal) {
+        if (shareModal && e.target === shareModal) {
             shareModal.style.display = 'none';
         }
     });
+
+    if (expiresInSelect) {
+        expiresInSelect.addEventListener('change', () => {
+            if (customExpiresInput) {
+                if (expiresInSelect.value === 'custom') {
+                    customExpiresInput.style.display = 'block';
+                } else {
+                    customExpiresInput.style.display = 'none';
+                }
+            }
+        });
     }
+
+    if (confirmShareBtn) {
+        confirmShareBtn.addEventListener('click', async () => {
+            if (selectedItems.size !== 1) {
+                alert('请选择一个要分享的项目');
+                return;
+            }
+
+            const idStr = Array.from(selectedItems)[0];
+            const [type, id] = parseItemId(idStr);
+
+            let expiresIn = expiresInSelect ? expiresInSelect.value : '24h';
+            if (expiresIn === 'custom') {
+                const customVal = customExpiresInput ? customExpiresInput.value.trim() : '';
+                if (!customVal || isNaN(customVal) || Number(customVal) <= 0) {
+                    alert('请输入有效的自定义过期小时数');
+                    return;
+                }
+                expiresIn = `${customVal}h`;
+            }
+
+            const password = sharePasswordInput ? sharePasswordInput.value.trim() : '';
+
+            try {
+                TaskManager.show('正在生成分享链接...', 'fas fa-share-alt');
+
+                const response = await axios.post('/api/share/create', {
+                    type: type,
+                    targetId: id,
+                    expiresIn: expiresIn,
+                    password: password
+                });
+
+                if (response.data && response.data.shareUrl) {
+                    if (shareOptions) shareOptions.style.display = 'none';
+                    if (shareResult) shareResult.style.display = 'block';
+                    if (shareUrlInput) {
+                        shareUrlInput.value = response.data.shareUrl;
+                    }
+                    TaskManager.success('分享链接已生成');
+                } else {
+                    TaskManager.error('生成失败');
+                    alert('生成分享链接失败：服务端未返回有效链接');
+                }
+            } catch (error) {
+                console.error('生成分享链接异常:', error);
+                TaskManager.error('生成失败');
+                alert('生成分享链接失败: ' + (error.response?.data?.message || error.message));
+            }
+        });
+    }
+
+    if (copyShareUrlBtn) {
+        copyShareUrlBtn.addEventListener('click', () => {
+            if (shareUrlInput && shareUrlInput.value) {
+                shareUrlInput.select();
+                if (navigator.clipboard && navigator.clipboard.writeText) {
+                    navigator.clipboard.writeText(shareUrlInput.value).then(() => {
+                        alert('链接已成功复制到剪贴板！');
+                    }).catch(() => {
+                        document.execCommand('copy');
+                        alert('链接已复制！');
+                    });
+                } else {
+                    document.execCommand('copy');
+                    alert('链接已复制！');
+                }
+            }
+        });
+    }
+
+    // =================================================================================
+    // 7. 回收站与解锁控制逻辑
+    // =================================================================================
 
     if (document.getElementById('emptyTrashBtn')) {
         document.getElementById('emptyTrashBtn').addEventListener('click', async () => {
@@ -1185,7 +1267,6 @@ document.addEventListener('DOMContentLoaded', () => {
     if (currentFolderId) {
         loadFolder(currentFolderId);
     } else {
-        // 无 view id 时走服务端根入口，避免空白
         window.location.href = '/';
         return;
     }
