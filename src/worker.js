@@ -703,7 +703,7 @@ app.post('/upload', async (c) => {
         
         if (isNaN(folderId)) throw new Error('Invalid Folder ID');
 
-        // 修复：校验目标目录是否加锁，若加锁则检查是否有有效的解锁凭证
+        // 校验目标目录是否加锁，若加锁则检查是否有有效的解锁凭证
         const isLocked = await data.isFolderPathLocked(db, folderId, user.id);
         if (isLocked) {
             const authCookie = getCookie(c, `folder_auth_${folderId}`);
@@ -769,10 +769,15 @@ app.get('/download/proxy/:messageId', async (c) => {
     const files = await data.getFilesByIds(c.get('db'), [c.req.param('messageId')], user.id);
     if (!files.length) return c.text('File Not Found', 404);
 
-    // 新增检查：阻止下载位于已加密路径的文件
     const fileToDownload = files[0];
-    if (await data.isFolderPathLocked(c.get('db'), fileToDownload.folder_id, user.id)) {
-        return c.text('操作被拒绝：目标文件位于已加密目录，禁止下载。', 403);
+    
+    // 校验目标目录是否加锁，若加锁则检查是否有有效的解锁凭证
+    const isLocked = await data.isFolderPathLocked(c.get('db'), fileToDownload.folder_id, user.id);
+    if (isLocked) {
+        const authCookie = getCookie(c, `folder_auth_${fileToDownload.folder_id}`);
+        if (authCookie !== 'valid') {
+            return c.text('操作被拒绝：目标文件位于已加密目录且未解锁，禁止下载。', 403);
+        }
     }
 
     try {
