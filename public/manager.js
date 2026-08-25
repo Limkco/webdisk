@@ -1806,6 +1806,27 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
+    // 关闭解锁弹窗（取消按钮）
+const cancelUnlockBtn = document.getElementById('cancelUnlockBtn');
+if (cancelUnlockBtn) {
+  cancelUnlockBtn.addEventListener('click', () => {
+    if (unlockModal) unlockModal.style.display = 'none';
+    pendingUnlockFolderId = null;
+    if (unlockPasswordInput) unlockPasswordInput.value = '';
+  });
+}
+
+// 另外：按 ESC 键关闭解锁弹窗（可选，提升 UX）
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    if (unlockModal && unlockModal.style.display === 'block') {
+      unlockModal.style.display = 'none';
+      pendingUnlockFolderId = null;
+      if (unlockPasswordInput) unlockPasswordInput.value = '';
+    }
+  }
+});
+
     // --- 初始化调用 (放在最后) ---
     const initPath = window.location.pathname.split('/');
     if (initPath[1] === 'view' && initPath[2] && initPath[2] !== 'null') {
