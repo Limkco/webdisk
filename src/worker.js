@@ -191,9 +191,6 @@ app.use('*', async (c, next) => {
 // =================================================================================
 // 4. 分享页面路由
 // =================================================================================
-// NOTE: SHARE_HTML 保持原始页面内容不变，但为了避免外层 worker.js 的模板插值和反引号冲突
-// 我们对内部客户端模板字面量使用的 `${` 和 `（反引号）` 做了转义，确保 worker.js 在打包时解析正确。
-// 运行时（浏览器）将得到完整、功能一致的 HTML/JS。
 const SHARE_HTML = `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -230,7 +227,7 @@ async function load(){
 }
 
 function renderPasswordForm(name){
-    app.innerHTML=\`<div class="locked-screen"><i class="fas fa-lock file-icon"></i><h3>\${escapeHtml(name)} 受密码保护</h3><div style="margin:20px 0;"><input type="password" id="pass" placeholder="输入密码" style="padding:8px;width:60%"></div><div><button onclick="submitPass()" class="btn">解锁</button></div><p id="err" class="error-msg"></p></div>\`.replace(/\$\{/g,'\\${').replace(/`/g,'\\`');
+    app.innerHTML='<div class="locked-screen"><i class="fas fa-lock file-icon"></i><h3>'+escapeHtml(name)+' 受密码保护</h3><div style="margin:20px 0;"><input type="password" id="pass" placeholder="输入密码" style="padding:8px;width:60%"></div><div><button onclick="submitPass()" class="btn">解锁</button></div><p id="err" class="error-msg"></p></div>';
 }
 
 window.submitPass=async()=>{
@@ -248,10 +245,10 @@ function renderFile(data){
     const isText = ['txt','md','js','json','css','html','xml','log','ini','conf','sh','yaml'].includes(ext);
     
     let preview = '';
-    if(isImg) preview = \`<div style="margin:20px 0;"><img src="\${data.downloadUrl}" style="max-width:100%;max-height:80vh;border-radius:4px;"></div>\`;
-    else if(isVideo) preview = \`<div style="margin:20px 0;"><video src="\${data.downloadUrl}" controls style="max-width:100%;max-height:80vh;border-radius:4px;"></video></div>\`;
+    if(isImg) preview = '<div style="margin:20px 0;"><img src="'+data.downloadUrl+'" style="max-width:100%;max-height:80vh;border-radius:4px;"></div>';
+    else if(isVideo) preview = '<div style="margin:20px 0;"><video src="'+data.downloadUrl+'" controls style="max-width:100%;max-height:80vh;border-radius:4px;"></video></div>';
     else if(isText) {
-        preview = \`<div id="txt-pv" style="margin-top:20px;">正在加载文本内容...</div>\`;
+        preview = '<div id="txt-pv" style="margin-top:20px;">正在加载文本内容...</div>';
         fetch(data.downloadUrl).then(r=>r.text()).then(t=>{
             const el=document.getElementById('txt-pv');
             if(el){el.innerHTML='<pre>'+escapeHtml(t.slice(0,100000))+(t.length>100000?'\\n... (内容过长截断)':'')+'</pre>'}
@@ -260,29 +257,28 @@ function renderFile(data){
         });
     }
 
-    const html = \`<div style="text-align:center;">
-        <div class="file-icon"><i class="fas fa-\${isImg?'image':(isVideo?'video':(isText?'file-alt':'file'))}"></i></div>
-        <h2>\${escapeHtml(data.name)}</h2>
-        <p style="color:#666;">大小: \${formatSize(data.size)} <span style="margin:0 10px;">|</span> 时间: \${new Date(data.date).toLocaleString()}</p>
-        \${preview}
-        <div style="margin-top:30px;"><a href="\${data.downloadUrl}" class="btn primary-btn"><i class="fas fa-download"></i> 下载文件</a></div>
-    </div>\`;
-    // prevent worker-side template interpolation
-    app.innerHTML = html.replace(/\$\{/g,'\\${').replace(/`/g,'\\`');
+    const html = '<div style="text-align:center;">'+
+        '<div class="file-icon"><i class="fas fa-'+(isImg?'image':(isVideo?'video':(isText?'file-alt':'file')))+'"></i></div>'+
+        '<h2>'+escapeHtml(data.name)+'</h2>'+
+        '<p style="color:#666;">大小: '+formatSize(data.size)+' <span style="margin:0 10px;">|</span> 时间: '+new Date(data.date).toLocaleString()+'</p>'+
+        preview+
+        '<div style="margin-top:30px;"><a href="'+data.downloadUrl+'" class="btn primary-btn"><i class="fas fa-download"></i> 下载文件</a></div>'+
+    '</div>';
+    app.innerHTML = html;
 }
 
 function renderFolder(data){
-    let html=\`<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
-        <h3 style="margin:0;">\${escapeHtml(data.name)} (文件夹)</h3>
-        <a href="/share/download-folder/\${token}" target="_blank" class="btn" style="font-size:14px;padding:6px 12px;background:#28a745;">
-            <i class="fas fa-download"></i> 打包下载
-        </a>
-    </div>
-    <div class="list">\`;
-    if(data.folders)data.folders.forEach(f=>{html+=\`<div class="list-item"><i class="fas fa-folder" style="color:#fbc02d;"></i> <span>\${escapeHtml(f.name)}</span></div>\`});
-    if(data.files)data.files.forEach(f=>{html+=\`<div class="list-item"><a href="/share/download/\${token}/\${f.id}" target="_blank"><i class="fas fa-file" style="color:#555;"></i> <span>\${escapeHtml(f.fileName||f.name)}</span></a></div>\`});
+    let html='<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">'+
+        '<h3 style="margin:0;">'+escapeHtml(data.name)+' (文件夹)</h3>'+
+        '<a href="/share/download-folder/'+token+'" target="_blank" class="btn" style="font-size:14px;padding:6px 12px;background:#28a745;">'+
+            '<i class="fas fa-download"></i> 打包下载'+
+        '</a>'+
+    '</div>'+
+    '<div class="list">';
+    if(data.folders)data.folders.forEach(f=>{html+='<div class="list-item"><i class="fas fa-folder" style="color:#fbc02d;"></i> <span>'+escapeHtml(f.name)+'</span></div>'});
+    if(data.files)data.files.forEach(f=>{html+='<div class="list-item"><a href="/share/download/'+token+'/'+f.id+'" target="_blank"><i class="fas fa-file" style="color:#555;"></i> <span>'+escapeHtml(f.fileName||f.name)+'</span></a></div>'});
     html+='</div>';
-    app.innerHTML = html.replace(/\$\{/g,'\\${').replace(/`/g,'\\`');
+    app.innerHTML = html;
 }
 load();
 </script></body></html>`;
