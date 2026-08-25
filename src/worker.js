@@ -703,9 +703,13 @@ app.post('/upload', async (c) => {
         
         if (isNaN(folderId)) throw new Error('Invalid Folder ID');
 
-        // 新增：禁止上传到已加密目录
-        if (await data.isFolderPathLocked(db, folderId, user.id)) {
-            return c.json({ success: false, message: '目标目录已加密，禁止上传' }, 403);
+        // 修复：校验目标目录是否加锁，若加锁则检查是否有有效的解锁凭证
+        const isLocked = await data.isFolderPathLocked(db, folderId, user.id);
+        if (isLocked) {
+            const authCookie = getCookie(c, `folder_auth_${folderId}`);
+            if (authCookie !== 'valid') {
+                return c.json({ success: false, message: '目标目录已加密且未解锁，禁止上传' }, 403);
+            }
         }
         
         const files = [];
@@ -982,7 +986,7 @@ app.post('/api/admin/s3', adminMiddleware, async(c) => {
 });
 
 app.get('/api/admin/telegram', adminMiddleware, async (c) => {
-    const config = c.get('configManager').load();
+    const config = await c.get('configManager').load();
     return c.json(config.telegram || {});
 });
 
