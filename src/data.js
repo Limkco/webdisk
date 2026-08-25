@@ -276,7 +276,7 @@ export async function getFolder(db, folderId, userId) {
 
 export async function getFolderContents(db, folderId, userId) {
     const sqlFolders = `SELECT id, name, parent_id, 'folder' as type, password IS NOT NULL as is_locked FROM folders WHERE parent_id = ? AND user_id = ? AND deleted_at IS NULL ORDER BY name ASC`;
-    const sqlFiles = `SELECT ${SAFE_SELECT_MESSAGE_ID}, ${ALL_FILE_COLUMNS}, ${SAFE_SELECT_ID_AS_TEXT}, fileName as name, 'file' as type FROM files WHERE folder_id = ? AND user_id = ? AND deleted_at IS NULL ORDER BY name ASC`;
+    const sqlFiles = `SELECT ${SAFE_SELECT_MESSAGE_ID}, ${ALL_FILE_COLUMNS}, ${SAFE_SELECT_ID_AS_TEXT}, fileName as name, 'file' as type FROM files WHERE folder_id = ? AND user_id = ? AND deleted_at IS NULL ORDER BY fileName ASC`;
     
     const folders = await db.all(sqlFolders, [folderId, userId]);
     const files = await db.all(sqlFiles, [folderId, userId]);
@@ -302,6 +302,54 @@ export async function getFolderPath(db, folderId, userId) {
     }
     return pathArr;
 }
+
+// =================================================================================
+// 新增：判断文件夹或项是否处于已加密路径（路径上任一祖先目录存在 password）
+// =================================================================================
+
+/**
+ * 检查给定 folderId 在向上路径（包含自身）是否存在被加密的目录（password IS NOT NULL）。
+ * 返回 true 表示该目录或其任一祖先被加密（应禁止下载/删除/重命名/分享/移动等操作）。
+ */
+export async function isFolderPathLocked(db, folderId, userId) {
+    if (!folderId) return false;
+    // 递归向上遍历祖先，检查是否有 password
+    const row = await db.get(
+        `
+        WITH RECURSIVE anc(id, parent_id, is_locked) AS (
+            SELECT id, parent_id, (password IS NOT NULL) as is_locked
+            FROM folders WHERE id = ? AND user_id = ?
+            UNION ALL
+            SELECT f.id, f.parent_id, (f.password IS NOT NULL)
+            FROM folders f JOIN anc ON f.id = anc.parent_id WHERE f.user_id = ?
+        )
+        SELECT 1 AS locked FROM anc WHERE is_locked = 1 LIMIT 1
+        `,
+        [folderId, userId, userId]
+    );
+    return !!row;
+}
+
+/**
+ * 判断某个 item（file 或 folder）是否处于已加密路径中。
+ * itemType: 'file' 或 'folder'
+ * 对 file，会先查出其 folder_id 再调用 isFolderPathLocked。
+ */
+export async function isItemLocked(db, itemId, itemType, userId) {
+    if (!itemId) return false;
+    if (itemType === 'file') {
+        const row = await db.get("SELECT folder_id FROM files WHERE message_id = ? AND user_id = ?", [itemId, userId]);
+        if (!row) return false;
+        return await isFolderPathLocked(db, row.folder_id, userId);
+    } else {
+        // folder
+        const fid = parseInt(itemId, 10);
+        if (isNaN(fid)) return false;
+        return await isFolderPathLocked(db, fid, userId);
+    }
+}
+
+// =================================================================================
 
 export async function getAllFolders(db, userId) {
     const sql = "SELECT id, name, parent_id FROM folders WHERE user_id = ? AND deleted_at IS NULL ORDER BY parent_id, name ASC";
@@ -598,8 +646,8 @@ export async function moveItems(db, storage, fileIds = [], folderIds = [], targe
                 await mergeFolders(db, folderId, existingFolder.id, userId, conflictMode);
                 
                 // 检查源文件夹是否为空
-                const remainingFiles = await db.get(`SELECT 1 FROM files WHERE folder_id = ? AND deleted_at IS NULL LIMIT 1`, [folderId]);
-                const remainingFolders = await db.get(`SELECT 1 FROM folders WHERE parent_id = ? AND deleted_at IS NULL LIMIT 1`, [folderId]);
+                const remainingFiles = await db.get(`SELECT 1 FROM files WHERE folder_id = ? AND deleted_at = NULL LIMIT 1`, [folderId]);
+                const remainingFolders = await db.get(`SELECT 1 FROM folders WHERE parent_id = ? AND deleted_at = NULL LIMIT 1`, [folderId]);
                 if (!remainingFiles && !remainingFolders) {
                     await db.run(`DELETE FROM folders WHERE id = ?`, [folderId]);
                 }
