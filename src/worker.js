@@ -12,6 +12,7 @@ const app = new Hono();
 
 // =================================================================================
 // [配置] 部署版本控制
+// =================================================================================
 // 修改此版本号(或时间戳)并重新部署，会触发系统维护任务(DB迁移 & WebDAV推送)
 // =================================================================================
 const DEPLOY_VERSION = 'v1.0.2_20241210_fix_db'; 
@@ -202,7 +203,7 @@ const SHARE_HTML = `<!DOCTYPE html>
 .list-item{display:flex;align-items:center;padding:10px;border-bottom:1px solid #eee}
 .list-item a{text-decoration:none;color:inherit;display:flex;align-items:center;width:100%}
 .list-item i{margin-right:10px;width:20px;text-align:center}.error-msg{color:red;margin-top:10px}
-pre{white-space:pre-wrap;word-wrap:break-word;background:#f8f9fa;padding:15px;border-radius:4px;border:1px solid #eee;max-height:60vh;overflow:auto;text-align:left;font-family:Consolas,monaco,monospace;font-size:13px;}
+pre{white-space:pre-wrap;word-wrap:break-word;background:#f8f9fa;padding:15px;border-radius:4px;border:1px solid #eee;max-height:60vh;overflow:auto;text-align:left;font-family:Consolas,monaco,mon...
 </style>
 </head>
 <body>
@@ -226,7 +227,7 @@ async function load(){
 }
 
 function renderPasswordForm(name){
-    app.innerHTML=\`<div class="locked-screen"><i class="fas fa-lock file-icon"></i><h3>\${escapeHtml(name)} 受密码保护</h3><div style="margin:20px 0;"><input type="password" id="pass" placeholder="请输入密码" style="padding:10px; width:200px;"><button class="btn" onclick="submitPass()">解锁</button></div><p id="err" class="error-msg"></p></div>\`
+    app.innerHTML=`<div class="locked-screen"><i class="fas fa-lock file-icon"></i><h3>${escapeHtml(name)} 受密码保护</h3><div style="margin:20px 0;"><input type="password" id="pass" place...
 }
 
 window.submitPass=async()=>{
@@ -244,10 +245,10 @@ function renderFile(data){
     const isText = ['txt','md','js','json','css','html','xml','log','ini','conf','sh','yaml'].includes(ext);
     
     let preview = '';
-    if(isImg) preview = \`<div style="margin:20px 0;"><img src="\${data.downloadUrl}" style="max-width:100%;max-height:80vh;border-radius:4px;"></div>\`;
-    else if(isVideo) preview = \`<div style="margin:20px 0;"><video src="\${data.downloadUrl}" controls style="max-width:100%;max-height:80vh;border-radius:4px;"></video></div>\`;
+    if(isImg) preview = `<div style="margin:20px 0;"><img src="${data.downloadUrl}" style="max-width:100%;max-height:80vh;border-radius:4px;"></div>`;
+    else if(isVideo) preview = `<div style="margin:20px 0;"><video src="${data.downloadUrl}" controls style="max-width:100%;max-height:80vh;border-radius:4px;"></video></div>`;
     else if(isText) {
-        preview = \`<div id="txt-pv" style="margin-top:20px;">正在加载文本内容...</div>\`;
+        preview = `<div id="txt-pv" style="margin-top:20px;">正在加载文本内容...</div>`;
         fetch(data.downloadUrl).then(r=>r.text()).then(t=>{
             const el=document.getElementById('txt-pv');
             if(el){el.innerHTML='<pre>'+escapeHtml(t.slice(0,100000))+(t.length>100000?'\\n... (内容过长截断)':'')+'</pre>'}
@@ -256,25 +257,25 @@ function renderFile(data){
         });
     }
 
-    app.innerHTML=\`<div style="text-align:center;">
-        <div class="file-icon"><i class="fas fa-\${isImg?'image':(isVideo?'video':(isText?'file-alt':'file'))}"></i></div>
-        <h2>\${escapeHtml(data.name)}</h2>
-        <p style="color:#666;">大小: \${formatSize(data.size)} <span style="margin:0 10px;">|</span> 时间: \${new Date(data.date).toLocaleString()}</p>
-        \${preview}
-        <div style="margin-top:30px;"><a href="\${data.downloadUrl}" class="btn primary-btn"><i class="fas fa-download"></i> 下载文件</a></div>
-    </div>\`
+    app.innerHTML=`<div style="text-align:center;">
+        <div class="file-icon"><i class="fas fa-${isImg?'image':(isVideo?'video':(isText?'file-alt':'file'))}"></i></div>
+        <h2>${escapeHtml(data.name)}</h2>
+        <p style="color:#666;">大小: ${formatSize(data.size)} <span style="margin:0 10px;">|</span> 时间: ${new Date(data.date).toLocaleString()}</p>
+        ${preview}
+        <div style="margin-top:30px;"><a href="${data.downloadUrl}" class="btn primary-btn"><i class="fas fa-download"></i> 下载文件</a></div>
+    </div>`
 }
 
 function renderFolder(data){
-    let html=\`<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
-        <h3 style="margin:0;">\${escapeHtml(data.name)} (文件夹)</h3>
-        <a href="/share/download-folder/\${token}" target="_blank" class="btn" style="font-size:14px;padding:6px 12px;background:#28a745;">
+    let html=`<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+        <h3 style="margin:0;">${escapeHtml(data.name)} (文件夹)</h3>
+        <a href="/share/download-folder/${token}" target="_blank" class="btn" style="font-size:14px;padding:6px 12px;background:#28a745;">
             <i class="fas fa-download"></i> 打包下载
         </a>
     </div>
-    <div class="list">\`;
-    if(data.folders)data.folders.forEach(f=>{html+=\`<div class="list-item"><i class="fas fa-folder" style="color:#fbc02d;"></i> <span>\${escapeHtml(f.name)}</span></div>\`});
-    if(data.files)data.files.forEach(f=>{html+=\`<div class="list-item"><a href="/share/download/\${token}/\${f.id}" target="_blank"><i class="fas fa-file" style="color:#555;"></i> <span>\${escapeHtml(f.name||f.fileName)}</span> <span style="margin-left:auto;font-size:12px;color:#999;">\${formatSize(f.size)}</span></a></div>\`});
+    <div class="list">`;
+    if(data.folders)data.folders.forEach(f=>{html+=`<div class="list-item"><i class="fas fa-folder" style="color:#fbc02d;"></i> <span>${escapeHtml(f.name)}</span></div>`});
+    if(data.files)data.files.forEach(f=>{html+=`<div class="list-item"><a href="/share/download/${token}/${f.id}" target="_blank"><i class="fas fa-file" style="color:#555;"></i> <span>${escap...
     html+='</div>';app.innerHTML=html
 }
 load();
@@ -403,6 +404,12 @@ app.get('/share/download/:token', async (c) => {
         const authCookie = getCookie(c, `share_auth_${token}`);
         if (authCookie !== 'valid') return c.text('Unauthorized', 401);
     }
+
+    // 新增检查：阻止通过分享下载位于已加密目录的文件
+    if (await data.isFolderPathLocked(db, item.folder_id, item.user_id)) {
+        return c.text('该文件位于已加密目录，禁止通过分享下载。', 403);
+    }
+
     const storage = c.get('storage');
     try {
         const { stream, contentType, headers } = await storage.download(item.file_id, item.user_id);
@@ -427,6 +434,12 @@ app.get('/share/download/:token/:fileId', async (c) => {
     if (!files.length) return c.text('File not found', 404);
     const file = files[0];
     if (file.folder_id !== folder.id) return c.text('File does not belong to this shared folder', 403);
+
+    // 新增检查：阻止通过分享下载位于已加密目录的文件
+    if (await data.isFolderPathLocked(db, file.folder_id, folder.user_id)) {
+        return c.text('该文件位于已加密目录，禁止通过分享下载。', 403);
+    }
+
     const storage = c.get('storage');
     try {
         const { stream, contentType, headers } = await storage.download(file.file_id, file.user_id);
@@ -447,6 +460,11 @@ app.get('/share/download-folder/:token', async (c) => {
     if (folder.share_password) {
         const authCookie = getCookie(c, `share_auth_${token}`);
         if (authCookie !== 'valid') return c.text('Unauthorized: Password required', 401);
+    }
+
+    // 新增检查：禁止打包下载位于已加密路径的共享文件夹
+    if (await data.isFolderPathLocked(db, folder.id, folder.user_id)) {
+        return c.text('该共享文件夹位于已加密目录，禁止打包下载。', 403);
     }
 
     const storage = c.get('storage');
@@ -682,6 +700,11 @@ app.post('/upload', async (c) => {
         const conflictMode = c.req.query('conflictMode') || 'rename';
         
         if (isNaN(folderId)) throw new Error('Invalid Folder ID');
+
+        // 新增：禁止上传到已加密目录
+        if (await data.isFolderPathLocked(db, folderId, user.id)) {
+            return c.json({ success: false, message: '目标目录已加密，禁止上传' }, 403);
+        }
         
         const files = [];
         for (const entry of formData.entries()) {
@@ -721,13 +744,8 @@ app.post('/upload', async (c) => {
                 } else {
                     const mid = (BigInt(Date.now()) * 1000n + BigInt(Math.floor(Math.random()*1000))).toString();
                     await data.addFile(db, { 
-                        message_id: mid, 
-                        fileName: finalName, 
-                        mimetype: file.type, 
-                        size: file.size, 
-                        file_id: up.fileId, 
-                        thumb_file_id: up.thumbId || null, 
-                        tg_message_id: up.tgMessageId || null,
+                        message_id: mid, fileName: finalName, mimetype: file.type, 
+                        size: file.size, file_id: up.fileId, thumb_file_id: up.thumbId || null, tg_message_id: up.tgMessageId || null,
                         date: Date.now() 
                     }, folderId, user.id, config.storageMode);
                 }
@@ -744,6 +762,13 @@ app.get('/download/proxy/:messageId', async (c) => {
     if(!storage) return c.text('Storage Not Configured', 500);
     const files = await data.getFilesByIds(c.get('db'), [c.req.param('messageId')], user.id);
     if (!files.length) return c.text('File Not Found', 404);
+
+    // 新增检查：阻止下载位于已加密路径的文件
+    const fileToDownload = files[0];
+    if (await data.isFolderPathLocked(c.get('db'), fileToDownload.folder_id, user.id)) {
+        return c.text('操作被拒绝：目标文件位于已加密目录，禁止下载。', 403);
+    }
+
     try {
         const { stream, contentType, headers } = await storage.download(files[0].file_id, user.id);
         const h = new Headers(headers);
@@ -779,7 +804,33 @@ app.post('/api/move', async (c) => {
     const parsedFolderIds = (folders||[]).map(id => parseInt(id, 10));
     try {
         const storage = c.get('storage');
-        await data.moveItems(c.get('db'), storage, (files||[]), parsedFolderIds, tid, c.get('user').id, conflictMode);
+        const db = c.get('db');
+        const userId = c.get('user').id;
+
+        // 新增检查：目标目录是否被加密（禁止移动到已加密目录）
+        if (await data.isFolderPathLocked(db, tid, userId)) {
+            return c.json({ success: false, message: '目标目录已加密，禁止移动到此处' }, 403);
+        }
+
+        // 检查要移动的文件是否位于被加密路径下
+        const fileIds = (files || []).map(String);
+        if (fileIds.length > 0) {
+            const fileRows = await data.getFilesByIds(db, fileIds, userId);
+            for (const f of fileRows) {
+                if (await data.isFolderPathLocked(db, f.folder_id, userId)) {
+                    return c.json({ success: false, message: `文件 "${f.fileName}" 位于已加密目录，禁止移动` }, 403);
+                }
+            }
+        }
+
+        // 检查要移动的文件夹本身是否被加密
+        for (const fid of (folders || []).map(id => parseInt(id,10))) {
+            if (await data.isFolderPathLocked(db, fid, userId)) {
+                return c.json({ success: false, message: '源文件夹已加密，禁止移动' }, 403);
+            }
+        }
+
+        await data.moveItems(db, storage, (files||[]), parsedFolderIds, tid, userId, conflictMode);
         return c.json({success:true});
     } catch(e) { return c.json({success:false, message:e.message}, 500); }
 });
@@ -811,8 +862,21 @@ app.post('/api/delete', async (c) => {
     const fIds = (files||[]).map(String); 
     const dIds = (folders||[]).map(id => parseInt(id, 10));
     try {
-        if(permanent) await data.unifiedDelete(c.get('db'), c.get('storage'), null, null, c.get('user').id, fIds, dIds);
-        else await data.softDeleteItems(c.get('db'), fIds, dIds, c.get('user').id);
+        const db = c.get('db');
+        const userId = c.get('user').id;
+
+        // 新增检查：禁止删除位于已加密路径下的文件
+        if (fIds.length > 0) {
+            const rows = await data.getFilesByIds(db, fIds, userId);
+            for (const r of rows) {
+                if (await data.isFolderPathLocked(db, r.folder_id, userId)) {
+                    return c.json({ success: false, message: `文件 "${r.fileName}" 位于已加密目录，禁止删除` }, 403);
+                }
+            }
+        }
+
+        if(permanent) await data.unifiedDelete(db, c.get('storage'), null, null, userId, fIds, dIds);
+        else await data.softDeleteItems(db, fIds, dIds, userId);
         return c.json({success:true});
     } catch(e) { return c.json({success: false, message: e.message}, 400); }
 });
@@ -837,8 +901,15 @@ app.post('/api/trash/empty', async (c) => c.json(await data.emptyTrash(c.get('db
 
 app.post('/api/rename', async (c) => {
     const { type, id, name } = await c.req.json();
-    if(type==='file') await data.renameFile(c.get('db'), c.get('storage'), String(id), name, c.get('user').id);
-    else await data.renameFolder(c.get('db'), c.get('storage'), parseInt(id), name, c.get('user').id);
+    const db = c.get('db'); const userId = c.get('user').id;
+
+    // 新增检查：禁止重命名位于已加密路径内的文件/文件夹
+    if (await data.isItemLocked(db, id, type, userId)) {
+        return c.json({ success: false, message: '无法重命名：目标位于已加密目录或受保护' }, 403);
+    }
+
+    if(type==='file') await data.renameFile(db, c.get('storage'), String(id), name, userId);
+    else await data.renameFolder(db, c.get('storage'), parseInt(id), name, userId);
     return c.json({success:true});
 });
 
@@ -847,6 +918,12 @@ app.get('/api/shares', async (c) => c.json(await data.getActiveShares(c.get('db'
 
 app.post('/api/share/create', async (c) => {
     const body = await c.req.json();
+
+    // 新增检查：禁止为已加密目录或其内容创建分享链接
+    if (await data.isItemLocked(c.get('db'), body.itemId, body.itemType, c.get('user').id)) {
+        return c.json({ success: false, message: '无法为已加密目录或其内容创建分享链接' }, 403);
+    }
+
     const res = await data.createShareLink(c.get('db'), body.itemId, body.itemType, body.expiresIn, c.get('user').id, body.password, body.customExpiresAt);
     return res.success ? c.json({success:true, link:`/share/view/${body.itemType}/${res.token}`}) : c.json(res, 500);
 });
@@ -902,8 +979,8 @@ app.post('/api/admin/s3', adminMiddleware, async(c) => {
     return c.json({success:true}); 
 });
 
-app.get('/api/admin/telegram', adminMiddleware, async(c) => {
-    const config = await c.get('configManager').load();
+app.get('/api/admin/telegram', adminMiddleware, async (c) => {
+    const config = c.get('configManager').load();
     return c.json(config.telegram || {});
 });
 
