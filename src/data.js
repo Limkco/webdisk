@@ -275,7 +275,7 @@ export async function getFolder(db, folderId, userId) {
 }
 
 export async function getFolderContents(db, folderId, userId) {
-    const sqlFolders = `SELECT id, name, parent_id, 'folder' as type, password IS NOT NULL as is_locked FROM folders WHERE parent_id = ? AND user_id = ? AND deleted_at IS NULL ORDER BY name ASC`;
+    const sqlFolders = `SELECT id, name, parent_id, 'folder' as type, (password IS NOT NULL AND password != '') as is_locked FROM folders WHERE parent_id = ? AND user_id = ? AND deleted_at IS NULL ORDER BY name ASC`;
     const sqlFiles = `SELECT ${SAFE_SELECT_MESSAGE_ID}, ${ALL_FILE_COLUMNS}, ${SAFE_SELECT_ID_AS_TEXT}, fileName as name, 'file' as type FROM files WHERE folder_id = ? AND user_id = ? AND deleted_at IS NULL ORDER BY fileName ASC`;
     
     const folders = await db.all(sqlFolders, [folderId, userId]);
@@ -304,23 +304,23 @@ export async function getFolderPath(db, folderId, userId) {
 }
 
 // =================================================================================
-// 新增：判断文件夹或项是否处于已加密路径（路径上任一祖先目录存在 password）
+// 判断文件夹或项是否处于已加密路径（路径上任一祖先目录存在非空 password）
 // =================================================================================
 
 /**
- * 检查给定 folderId 在向上路径（包含自身）是否存在被加密的目录（password IS NOT NULL）。
+ * 检查给定 folderId 在向上路径（包含自身）是否存在被加密的目录（password IS NOT NULL AND password != ''）。
  * 返回 true 表示该目录或其任一祖先被加密（应禁止下载/删除/重命名/分享/移动等操作）。
  */
 export async function isFolderPathLocked(db, folderId, userId) {
     if (!folderId) return false;
-    // 递归向上遍历祖先，检查是否有 password
+    // 递归向上遍历祖先，检查是否有密码且密码不为空字符串
     const row = await db.get(
         `
         WITH RECURSIVE anc(id, parent_id, is_locked) AS (
-            SELECT id, parent_id, (password IS NOT NULL) as is_locked
+            SELECT id, parent_id, (password IS NOT NULL AND password != '') as is_locked
             FROM folders WHERE id = ? AND user_id = ?
             UNION ALL
-            SELECT f.id, f.parent_id, (f.password IS NOT NULL)
+            SELECT f.id, f.parent_id, (f.password IS NOT NULL AND f.password != '')
             FROM folders f JOIN anc ON f.id = anc.parent_id WHERE f.user_id = ?
         )
         SELECT 1 AS locked FROM anc WHERE is_locked = 1 LIMIT 1
@@ -365,10 +365,10 @@ export async function searchItems(db, query, userId) {
     const searchQuery = `%${query}%`;
     const baseQuery = `
         WITH RECURSIVE folder_ancestry(id, parent_id, is_locked, is_deleted) AS (
-            SELECT id, parent_id, (password IS NOT NULL) as is_locked, is_deleted
+            SELECT id, parent_id, (password IS NOT NULL AND password != '') as is_locked, is_deleted
             FROM folders WHERE user_id = ?
             UNION ALL
-            SELECT fa.id, f.parent_id, (fa.is_locked OR (f.password IS NOT NULL)), (fa.is_deleted OR f.is_deleted)
+            SELECT fa.id, f.parent_id, (fa.is_locked OR (f.password IS NOT NULL AND f.password != '')), (fa.is_deleted OR f.is_deleted)
             FROM folders f JOIN folder_ancestry fa ON f.id = fa.parent_id WHERE f.user_id = ?
         ),
         folder_status AS ( SELECT id, MAX(is_locked) as is_path_locked, MAX(is_deleted) as is_path_deleted FROM folder_ancestry GROUP BY id )
@@ -381,7 +381,7 @@ export async function searchItems(db, query, userId) {
         ORDER BY f.date DESC;
     `;
     const sqlFolders = baseQuery + `
-        SELECT f.id, f.name, f.parent_id, 'folder' as type, (f.password IS NOT NULL) as is_locked
+        SELECT f.id, f.name, f.parent_id, 'folder' as type, (f.password IS NOT NULL AND f.password != '') as is_locked
         FROM folders f JOIN folder_status fs ON f.id = fs.id
         WHERE f.name LIKE ? AND f.user_id = ? AND fs.is_path_locked = 0 
         AND f.deleted_at IS NULL
@@ -516,7 +516,7 @@ export async function softDeleteItems(db, fileIds = [], folderIds = [], userId) 
 }
 
 // ---------------------------------------------------------------------------------
-// [核心修复] 递归合并函数 (Internal Helper)
+// 递归合并函数 (Internal Helper)
 // ---------------------------------------------------------------------------------
 async function mergeFolders(db, sourceId, targetId, userId, conflictMode) {
     // 1. 合并文件
@@ -561,7 +561,7 @@ async function mergeFolders(db, sourceId, targetId, userId, conflictMode) {
         
         if (existing) {
             if (conflictMode === 'overwrite') {
-                // [递归关键点] 目标存在同名文件夹，递归合并
+                // 目标存在同名文件夹，递归合并
                 await mergeFolders(db, folder.id, existing.id, userId, conflictMode);
                 
                 // 递归合并完成后，检查源子文件夹是否为空，空则删除
@@ -591,7 +591,7 @@ async function mergeFolders(db, sourceId, targetId, userId, conflictMode) {
 }
 
 // =================================================================================
-// 10. 移動與重命名 (Exports)
+// 10. 移动与重命名 (Exports)
 // =================================================================================
 
 export async function moveItems(db, storage, fileIds = [], folderIds = [], targetFolderId, userId, conflictMode = 'rename') {
@@ -642,7 +642,7 @@ export async function moveItems(db, storage, fileIds = [], folderIds = [], targe
 
         if (existingFolder) {
             if (conflictMode === 'overwrite') {
-                // [入口] 调用递归合并
+                // 调用递归合并
                 await mergeFolders(db, folderId, existingFolder.id, userId, conflictMode);
                 
                 // 检查源文件夹是否为空
@@ -823,7 +823,7 @@ export async function restoreItems(db, storage, fileIds = [], folderIds = [], us
 }
 
 // =================================================================================
-// 8. 回收站內容
+// 8. 回收站内容
 // =================================================================================
 
 export async function getTrashContents(db, userId) {
@@ -866,7 +866,7 @@ export async function emptyTrash(db, storage, userId) {
 }
 
 // =================================================================================
-// 9. 分享與加密
+// 9. 分享与加密
 // =================================================================================
 
 export async function createShareLink(db, itemId, itemType, expiresIn, userId, password = null, customExpiresAt = null) {
@@ -890,7 +890,7 @@ export async function createShareLink(db, itemId, itemType, expiresIn, userId, p
     if (password && password.length > 0) { const salt = await bcrypt.genSalt(10); hashedPassword = await bcrypt.hash(password, salt); }
     const sql = `UPDATE ${table} SET share_token = ?, share_expires_at = ?, share_password = ? WHERE ${idColumn} = ? AND user_id = ?`;
     const result = await db.run(sql, [token, expiresAt, hashedPassword, itemId, userId]);
-    if (result.meta.changes === 0) return { success: false, message: '項目未找到。' };
+    if (result.meta.changes === 0) return { success: false, message: '项目未找到。' };
     return { success: true, token };
 }
 
@@ -970,7 +970,7 @@ export async function renameFolder(db, storage, folderId, newFolderName, userId)
     } catch (err) {
         if (err.message && err.message.includes('UNIQUE')) {
             const resolved = await handleTrashConflict(db, 'folders', 'name', 'parent_id', newFolderName, folder.parent_id, userId);
-            if (resolved) await db.run(`UPDATE folders SET name = ? WHERE id = ? AND user_id = ?`, [newFolderName, folderId, userId]);
+            if (resolved) await db.run(`UPDATE folders SET name = ? WHERE id = ? AND user_id = ?`, [newFolderName, folder.parent_id, userId]);
             else throw err;
         } else throw err;
     }
@@ -978,7 +978,7 @@ export async function renameFolder(db, storage, folderId, newFolderName, userId)
 }
 
 // =================================================================================
-// 11. 認證 Token
+// 11. 认证 Token
 // =================================================================================
 
 export async function createAuthToken(db, userId, token, expiresAt) {
@@ -994,7 +994,7 @@ export async function deleteAuthToken(db, token) {
 }
 
 // =================================================================================
-// 12. 掃描與導入
+// 12. 扫描与导入
 // =================================================================================
 
 export async function scanStorageAndImport(db, storage, userId, storageType, log) {
@@ -1048,28 +1048,28 @@ export async function getShareFolderAllFiles(db, folderId, userId) {
 }
 
 // =================================================================================
-// 13. [新增] 定時清理任務
+// 13. 定时清理任务
 // =================================================================================
 
-// 1. 清理過期的認證 Token
+// 1. 清理过期的认证 Token
 export async function cleanupExpiredTokens(db) {
     const now = Date.now();
     await db.run("DELETE FROM auth_tokens WHERE expires_at < ?", [now]);
 }
 
-// 2. 清理回收站中過期的文件（默認 30 天）
+// 2. 清理回收站中过期的文件（默认 30 天）
 export async function cleanupTrash(db, storage, retentionDays = 30) {
     const cutoff = Date.now() - (retentionDays * 24 * 60 * 60 * 1000);
 
-    // 1. 查找過期的文件
+    // 1. 查找过期的文件
     const files = await db.all(`SELECT ${SAFE_SELECT_MESSAGE_ID}, user_id FROM files WHERE is_deleted = 1 AND deleted_at < ?`, [cutoff]);
 
-    // 2. 查找過期的文件夾
+    // 2. 查找过期的文件夹
     const folders = await db.all(`SELECT id, user_id FROM folders WHERE is_deleted = 1 AND deleted_at < ?`, [cutoff]);
 
     if (files.length === 0 && folders.length === 0) return;
 
-    // 按用戶分組處理（因為 unifiedDelete 需要 userId）
+    // 按用户分组处理（因为 unifiedDelete 需要 userId）
     const operations = new Map();
 
     for (const f of files) {
@@ -1082,7 +1082,7 @@ export async function cleanupTrash(db, storage, retentionDays = 30) {
         operations.get(f.user_id).folders.push(f.id);
     }
 
-    // 對每個用戶執行清理
+    // 对每个用户执行清理
     for (const [userId, ops] of operations) {
         try {
             await unifiedDelete(db, storage, null, null, userId, ops.files, ops.folders);
