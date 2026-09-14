@@ -854,10 +854,17 @@ document.addEventListener('DOMContentLoaded', () => {
     });
     
     // --- [修改] 下载功能：修复 ID 问题，支持文件夹递归下载 ---
+    // --- [修复版] 下载功能：去除脆弱依赖，降低内存消耗，支持大文件原生下载 ---
     if(downloadBtn) downloadBtn.addEventListener('click', async () => {
         if (selectedItems.size === 0) return;
 
-        // 1. 区分选中的是单文件还是包含文件夹/多文件
+        // 1. 检查 JSZip 库是否加载成功
+        if (typeof JSZip === 'undefined') {
+            alert('打包组件 (JSZip) 尚未加载成功，请检查网络连接或刷新页面重试。');
+            return;
+        }
+
+        // 2. 收集选中项
         const selectedList = [];
         selectedItems.forEach(idStr => {
             const [type, id] = parseItemId(idStr);
@@ -865,7 +872,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (item) selectedList.push({ type, id, item });
         });
 
-        // 场景一：单文件直接下载 (速度最快)
+        // 场景一：单文件直接触发原生下载
         if (selectedList.length === 1 && selectedList[0].type === 'file') {
             const item = selectedList[0].item;
             TaskManager.show('正在请求下载...', 'fas fa-download');
@@ -875,133 +882,139 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         // 场景二：多文件或包含文件夹 -> 前端打包下载
-        if (!confirm(`即将打包下载 ${selectedList.length} 个项目。\n\n注意：\n1. 文件夹会被递归打包。\n2. 文件过多过大可能会消耗较多浏览器内存。\n\n是否继续？`)) return;
+        if (!confirm(`即将打包下载 ${selectedList.length} 个项目。\n\n提示：\n1. 将在本地浏览器中进行递归打包。\n2. 若总文件超过几百兆，可能占用较多浏览器内存。\n\n是否继续？`)) return;
 
         try {
-            // A. 递归获取所有文件信息
             TaskManager.show('正在扫描文件结构...', 'fas fa-search');
-            const filesToZip = []; // 格式: { name: "path/to/file.txt", url: "..." }
+            const filesToZip = []; 
 
-            // 递归遍历函数
+            // 递归遍历文件与文件夹
             async function traverse(targetId, targetType, currentPath, targetName) {
                 if (targetType === 'file') {
-                    // 如果是文件，直接加入列表
                     filesToZip.push({
                         path: currentPath + targetName,
                         id: targetId
                     });
                 } else {
-                    // 如果是文件夹，调用 API 获取内容
                     const folderPath = currentPath + targetName + '/';
                     try {
-                        // 使用现有的 API 获取文件夹内容
                         const res = await axios.get(`/api/folder/${targetId}?t=${Date.now()}`);
                         const contents = res.data.contents;
                         
-                        // 递归处理子文件
-                        for (const f of contents.files) {
-                            filesToZip.push({
-                                path: folderPath + f.name,
-                                id: f.message_id // 注意：文件下载用 message_id
-                            });
+                        if (contents && contents.files) {
+                            for (const f of contents.files) {
+                                filesToZip.push({
+                                    path: folderPath + (f.name || f.fileName),
+                                    id: f.message_id
+                                });
+                            }
                         }
-                        // 递归处理子文件夹
-                        for (const d of contents.folders) {
-                            await traverse(d.encrypted_id, 'folder', folderPath, d.name);
+                        if (contents && contents.folders) {
+                            for (const d of contents.folders) {
+                                await traverse(d.encrypted_id, 'folder', folderPath, d.name);
+                            }
                         }
                     } catch (e) {
-                        console.error(`读取文件夹 ${targetName} 失败:`, e);
-                        // 可以选择跳过或报错
+                        console.error(`读取文件夹 [${targetName}] 失败:`, e);
                     }
                 }
             }
 
-            // [核心修复] 开始遍历选中项 (使用 encrypted_id 而不是 id)
+            // 遍历所有顶层选中项
             for (const itemObj of selectedList) {
                 let targetId = itemObj.id;
-                // 如果是文件夹，必须使用 encrypted_id 进行 API 请求
                 if (itemObj.type === 'folder' && itemObj.item.encrypted_id) {
                     targetId = itemObj.item.encrypted_id;
                 }
-                await traverse(targetId, itemObj.type, '', itemObj.item.name);
+                await traverse(targetId, itemObj.type, '', itemObj.item.name || itemObj.item.fileName);
             }
 
             if (filesToZip.length === 0) {
-                TaskManager.error('无可下载文件(文件夹可能为空)');
+                TaskManager.error('无可下载文件(目标文件夹可能为空)');
+                alert('无可下载文件或目标文件夹为空！');
                 return;
             }
 
-            // B. 开始下载并压缩
+            // 开始下载文件流
             const zip = new JSZip();
             let downloadedCount = 0;
             const total = filesToZip.length;
 
-            TaskManager.show(`准备下载 ${total} 个文件...`, 'fas fa-file-archive');
-
-            // 串行下载以保证稳定性 (如果追求速度可改为 Promise.all 批量并发)
             for (let i = 0; i < total; i++) {
                 const fileInfo = filesToZip[i];
-                TaskManager.show(`[${i+1}/${total}] 下载中: ${fileInfo.path.split('/').pop()}`, 'fas fa-download');
+                const fileNameOnly = fileInfo.path.split('/').pop();
+                TaskManager.show(`[${i + 1}/${total}] 下载中: ${fileNameOnly}`, 'fas fa-download');
                 TaskManager.update(Math.round(((i) / total) * 100));
 
                 try {
-                    // 请求文件 Blob 数据
                     const response = await axios.get(`/download/proxy/${fileInfo.id}`, { 
-                        responseType: 'blob' 
+                        responseType: 'blob',
+                        timeout: 60000 // 防止单个文件长时间卡住
                     });
                     
-                    // 添加到 ZIP 对象
                     zip.file(fileInfo.path, response.data);
                     downloadedCount++;
                 } catch (e) {
-                    console.error(`下载文件 ${fileInfo.path} 失败`, e);
-                    zip.file(fileInfo.path + ".error.txt", "下载失败: " + e.message);
+                    console.error(`下载文件 ${fileInfo.path} 失败:`, e);
+                    zip.file(fileInfo.path + ".error.txt", "下载失败: " + (e.message || '网络错误'));
                 }
             }
 
-            // C. 生成 ZIP 文件
-            TaskManager.show('正在打包压缩...', 'fas fa-cog fa-spin');
+            // 生成 ZIP 文件 (关键优化：改用 STORE 仅打包不压缩，节约极多 CPU 与浏览器内存，防止大文件崩溃)
+            TaskManager.show('正在打包文件...', 'fas fa-cog fa-spin');
             
             const zipContent = await zip.generateAsync({ 
                 type: "blob",
-                compression: "DEFLATE", // 启用压缩
-                compressionOptions: { level: 5 } // 压缩等级 1-9
+                compression: "STORE" // 节约内存和 CPU
             }, (metadata) => {
-                // 压缩进度更新
-                TaskManager.update(metadata.percent.toFixed(0), `压缩中 ${metadata.percent.toFixed(0)}%`);
+                TaskManager.update(metadata.percent.toFixed(0), `打包中 ${metadata.percent.toFixed(0)}%`);
             });
 
-            // D. 触发保存
-            const zipFilename = selectedList.length === 1 ? `${selectedList[0].item.name}.zip` : `batch_download_${Date.now()}.zip`;
-            saveAs(zipContent, zipFilename);
+            // D. 【双轨兼容触发保存】优先 FileSaver.js，失败自动降级为原生下载
+            const zipFilename = selectedList.length === 1 
+                ? `${selectedList[0].item.name || 'download'}.zip` 
+                : `batch_download_${Date.now()}.zip`;
+
+            // 1. 获取可用的 saveAs 函数（兼顾全局变量、window 挂载以及 FileSaver 命名空间）
+            const customSaveAs = (typeof saveAs === 'function') 
+                ? saveAs 
+                : (window.saveAs || (window.FileSaver && window.FileSaver.saveAs));
+
+            let isSavedByFileSaver = false;
+
+            if (typeof customSaveAs === 'function') {
+                try {
+                    customSaveAs(zipContent, zipFilename);
+                    isSavedByFileSaver = true;
+                } catch (saveErr) {
+                    console.warn('FileSaver.saveAs 执行异常，启动原生下载兜底:', saveErr);
+                }
+            }
+
+            // 2. 如果没有 FileSaver.js 或其执行失败，使用原生方式下载
+            if (!isSavedByFileSaver) {
+                const blobUrl = URL.createObjectURL(zipContent);
+                const downloadLink = document.createElement('a');
+                downloadLink.href = blobUrl;
+                downloadLink.download = zipFilename;
+                downloadLink.style.display = 'none';
+                document.body.appendChild(downloadLink);
+                downloadLink.click();
+                document.body.removeChild(downloadLink);
+                
+                // 30 秒后释放内存占用
+                setTimeout(() => URL.revokeObjectURL(blobUrl), 30000);
+            }
             
             TaskManager.success('打包下载完成');
 
         } catch (error) {
-            console.error(error);
+            console.error('打包过程发生严重异常:', error);
             TaskManager.error('打包失败: ' + error.message);
-            alert('打包下载过程中出错，请查看控制台。');
+            alert(`打包下载失败: ${error.message}\n请打开控制台(F12)查看详细错误信息。`);
         }
     });
-
-    if(editBtn) editBtn.addEventListener('click', async () => {
-        if (selectedItems.size !== 1) return;
-        const idStr = Array.from(selectedItems)[0]; 
-        const [type, id] = parseItemId(idStr); 
-        const item = items.find(i => getItemId(i) === idStr);
-        
-        if (type !== 'file' || !item) return;
-
-        const editableExtensions = ['txt', 'md', 'js', 'html', 'css', 'json', 'xml', 'py', 'java', 'c', 'cpp', 'h', 'log', 'ini', 'conf'];
-        const ext = item.name ? item.name.split('.').pop().toLowerCase() : '';
-        
-        if (editableExtensions.includes(ext)) {
-             window.open(`/editor.html?id=${item.message_id}&name=${encodeURIComponent(item.name)}`, '_blank');
-        } else {
-             alert('此文件类型不支持在线编辑');
-        }
-    });
-
+    
     if(openBtn) openBtn.addEventListener('click', () => {
          if (selectedItems.size !== 1) return;
          const idStr = Array.from(selectedItems)[0]; const [type, id] = parseItemId(idStr);
