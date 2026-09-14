@@ -1048,6 +1048,32 @@ document.addEventListener('DOMContentLoaded', () => {
             alert(`打包下载失败: ${error.message}`);
         }
     });
+
+    // --- [修复补全] 编辑按钮点击事件 ---
+    if (editBtn) {
+        editBtn.addEventListener('click', () => {
+            if (selectedItems.size !== 1) return;
+            const idStr = Array.from(selectedItems)[0]; 
+            const [type, id] = parseItemId(idStr); 
+            const item = items.find(i => getItemId(i) === idStr);
+            
+            if (type !== 'file' || !item) return;
+
+            // 支持在线编辑的常见文本文件后缀扩展名
+            const editableExtensions = [
+                'txt', 'md', 'js', 'html', 'css', 'json', 'xml', 'py', 'java', 
+                'c', 'cpp', 'h', 'log', 'ini', 'conf', 'sh', 'yaml', 'yml', 'sql', 'toml'
+            ];
+            const ext = item.name ? item.name.split('.').pop().toLowerCase() : '';
+            
+            if (editableExtensions.includes(ext)) {
+                // 打开内置在线编辑器页面
+                window.open(`/editor.html?id=${item.message_id}&name=${encodeURIComponent(item.name)}`, '_blank');
+            } else {
+                alert(`文件类型 (.${ext || '未知'}) 不支持在线编辑，仅支持文本类文件。`);
+            }
+        });
+    }
     
     if(openBtn) openBtn.addEventListener('click', () => {
          if (selectedItems.size !== 1) return;
