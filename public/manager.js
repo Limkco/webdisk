@@ -853,8 +853,6 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     });
     
-    // --- [修改] 下载功能：修复 ID 问题，支持文件夹递归下载 ---
-    // --- [修复版] 下载功能：去除脆弱依赖，降低内存消耗，支持大文件原生下载 ---
     if(downloadBtn) downloadBtn.addEventListener('click', async () => {
         if (selectedItems.size === 0) return;
 
@@ -943,13 +941,23 @@ document.addEventListener('DOMContentLoaded', () => {
             for (let i = 0; i < total; i++) {
                 const fileInfo = filesToZip[i];
                 const fileNameOnly = fileInfo.path.split('/').pop();
-                TaskManager.show(`[${i + 1}/${total}] 下载中: ${fileNameOnly}`, 'fas fa-download');
-                TaskManager.update(Math.round(((i) / total) * 100));
+                TaskManager.show(`[${i + 1}/${total}] 准备下载: ${fileNameOnly}`, 'fas fa-download');
 
                 try {
                     const response = await axios.get(`/download/proxy/${fileInfo.id}`, { 
                         responseType: 'blob',
-                        timeout: 60000 // 防止单个文件长时间卡住
+                        timeout: 0, // 【核心修改】：解除超时限制
+                        onDownloadProgress: (progressEvent) => {
+                            if (progressEvent.total) {
+                                const percentCompleted = Math.round((progressEvent.loaded * 100) / progressEvent.total);
+                                const loadedStr = formatSize(progressEvent.loaded);
+                                const totalStr = formatSize(progressEvent.total);
+                                TaskManager.update(
+                                    Math.round((i / total) * 100 + (percentCompleted / total)),
+                                    `[${i + 1}/${total}] 下载中: ${fileNameOnly} (${loadedStr} / ${totalStr})`
+                                );
+                            }
+                        }
                     });
                     
                     zip.file(fileInfo.path, response.data);
@@ -960,12 +968,12 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
             }
 
-            // 生成 ZIP 文件 (关键优化：改用 STORE 仅打包不压缩，节约极多 CPU 与浏览器内存，防止大文件崩溃)
+            // 生成 ZIP 文件 (采用 STORE 模式，节约浏览器 CPU 和内存)
             TaskManager.show('正在打包文件...', 'fas fa-cog fa-spin');
             
             const zipContent = await zip.generateAsync({ 
                 type: "blob",
-                compression: "STORE" // 节约内存和 CPU
+                compression: "STORE"
             }, (metadata) => {
                 TaskManager.update(metadata.percent.toFixed(0), `打包中 ${metadata.percent.toFixed(0)}%`);
             });
@@ -975,7 +983,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 ? `${selectedList[0].item.name || 'download'}.zip` 
                 : `batch_download_${Date.now()}.zip`;
 
-            // 1. 获取可用的 saveAs 函数（兼顾全局变量、window 挂载以及 FileSaver 命名空间）
+            // 1. 获取可用的 saveAs 函数
             const customSaveAs = (typeof saveAs === 'function') 
                 ? saveAs 
                 : (window.saveAs || (window.FileSaver && window.FileSaver.saveAs));
@@ -991,7 +999,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
             }
 
-            // 2. 如果没有 FileSaver.js 或其执行失败，使用原生方式下载
+            // 2. 原生兜底下载
             if (!isSavedByFileSaver) {
                 const blobUrl = URL.createObjectURL(zipContent);
                 const downloadLink = document.createElement('a');
@@ -1002,7 +1010,6 @@ document.addEventListener('DOMContentLoaded', () => {
                 downloadLink.click();
                 document.body.removeChild(downloadLink);
                 
-                // 30 秒后释放内存占用
                 setTimeout(() => URL.revokeObjectURL(blobUrl), 30000);
             }
             
