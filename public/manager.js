@@ -856,13 +856,12 @@ document.addEventListener('DOMContentLoaded', () => {
     if(downloadBtn) downloadBtn.addEventListener('click', async () => {
         if (selectedItems.size === 0) return;
 
-        // 1. 检查 JSZip 库是否加载成功
+        // 1. 检查 JSZip 库
         if (typeof JSZip === 'undefined') {
             alert('打包组件 (JSZip) 尚未加载成功，请检查网络连接或刷新页面重试。');
             return;
         }
 
-        // 2. 收集选中项
         const selectedList = [];
         selectedItems.forEach(idStr => {
             const [type, id] = parseItemId(idStr);
@@ -870,7 +869,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (item) selectedList.push({ type, id, item });
         });
 
-        // 场景一：单文件直接触发原生下载
+        // 场景一：单文件直接调用原生下载（不走任何内存打包，绝不卡死）
         if (selectedList.length === 1 && selectedList[0].type === 'file') {
             const item = selectedList[0].item;
             TaskManager.show('正在请求下载...', 'fas fa-download');
@@ -879,19 +878,23 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
         }
 
-        // 场景二：多文件或包含文件夹 -> 前端打包下载
-        if (!confirm(`即将打包下载 ${selectedList.length} 个项目。\n\n提示：\n1. 将在本地浏览器中进行递归打包。\n2. 若总文件超过几百兆，可能占用较多浏览器内存。\n\n是否继续？`)) return;
-
         try {
-            TaskManager.show('正在扫描文件结构...', 'fas fa-search');
+            TaskManager.show('正在扫描文件结构与体积...', 'fas fa-search');
             const filesToZip = []; 
+            let totalEstimatedBytes = 0;
 
-            // 递归遍历文件与文件夹
+            // 递归遍历文件与文件夹，同时累加预估体积
             async function traverse(targetId, targetType, currentPath, targetName) {
                 if (targetType === 'file') {
+                    // 单个文件寻找对象信息
+                    const matchedItem = items.find(i => String(i.message_id) === String(targetId));
+                    const fileSize = matchedItem ? (matchedItem.size || 0) : 0;
+                    totalEstimatedBytes += fileSize;
+
                     filesToZip.push({
                         path: currentPath + targetName,
-                        id: targetId
+                        id: targetId,
+                        size: fileSize
                     });
                 } else {
                     const folderPath = currentPath + targetName + '/';
@@ -901,9 +904,12 @@ document.addEventListener('DOMContentLoaded', () => {
                         
                         if (contents && contents.files) {
                             for (const f of contents.files) {
+                                const fSize = f.size || 0;
+                                totalEstimatedBytes += fSize;
                                 filesToZip.push({
                                     path: folderPath + (f.name || f.fileName),
-                                    id: f.message_id
+                                    id: f.message_id,
+                                    size: fSize
                                 });
                             }
                         }
@@ -918,7 +924,6 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
             }
 
-            // 遍历所有顶层选中项
             for (const itemObj of selectedList) {
                 let targetId = itemObj.id;
                 if (itemObj.type === 'folder' && itemObj.item.encrypted_id) {
@@ -928,12 +933,33 @@ document.addEventListener('DOMContentLoaded', () => {
             }
 
             if (filesToZip.length === 0) {
-                TaskManager.error('无可下载文件(目标文件夹可能为空)');
+                TaskManager.error('无可下载文件(目标文件夹为空)');
                 alert('无可下载文件或目标文件夹为空！');
                 return;
             }
 
-            // 开始下载文件流
+            // 【防线一：总体积过大强预警拦截】
+            const MAX_SAFE_SIZE = 300 * 1024 * 1024; // 300MB
+            const totalSizeStr = formatSize(totalEstimatedBytes);
+
+            if (totalEstimatedBytes > MAX_SAFE_SIZE) {
+                const continueDownload = confirm(
+                    `【高内存警告】\n\n您准备打包的文件总大小约为: ${totalSizeStr}。\n` +
+                    `受限于浏览器内存限制，前端打包超过 300MB 的文件极易造成网页卡死或无响应崩溃！\n\n` +
+                    `建议：进入文件夹，对大文件进行单独点击下载。\n\n仍然要冒险尝试打包吗？`
+                );
+                if (!continueDownload) {
+                    TaskManager.hide();
+                    return;
+                }
+            } else {
+                if (!confirm(`即将打包下载 ${filesToZip.length} 个文件 (总计约 ${totalSizeStr})，是否继续？`)) {
+                    TaskManager.hide();
+                    return;
+                }
+            }
+
+            // 开始逐个下载文件流
             const zip = new JSZip();
             let downloadedCount = 0;
             const total = filesToZip.length;
@@ -946,7 +972,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 try {
                     const response = await axios.get(`/download/proxy/${fileInfo.id}`, { 
                         responseType: 'blob',
-                        timeout: 0, // 【核心修改】：解除超时限制
+                        timeout: 300000, // 【防线二：设置 5 分钟超时兜底，防止远端连接永远挂死】
                         onDownloadProgress: (progressEvent) => {
                             if (progressEvent.total) {
                                 const percentCompleted = Math.round((progressEvent.loaded * 100) / progressEvent.total);
@@ -954,7 +980,7 @@ document.addEventListener('DOMContentLoaded', () => {
                                 const totalStr = formatSize(progressEvent.total);
                                 TaskManager.update(
                                     Math.round((i / total) * 100 + (percentCompleted / total)),
-                                    `[${i + 1}/${total}] 下载中: ${fileNameOnly} (${loadedStr} / ${totalStr})`
+                                    `[${i + 1}/${total}] 下载中: ${fileNameOnly} (${loadedStr}/${totalStr})`
                                 );
                             }
                         }
@@ -962,28 +988,31 @@ document.addEventListener('DOMContentLoaded', () => {
                     
                     zip.file(fileInfo.path, response.data);
                     downloadedCount++;
+
+                    // 【防线三：主动让渡主线程 50 毫秒，允许浏览器渲染 UI、排空 GC，防止标签页假死】
+                    await new Promise(resolve => setTimeout(resolve, 50));
+
                 } catch (e) {
                     console.error(`下载文件 ${fileInfo.path} 失败:`, e);
                     zip.file(fileInfo.path + ".error.txt", "下载失败: " + (e.message || '网络错误'));
                 }
             }
 
-            // 生成 ZIP 文件 (采用 STORE 模式，节约浏览器 CPU 和内存)
-            TaskManager.show('正在打包文件...', 'fas fa-cog fa-spin');
+            // 生成 ZIP 文件 (STORE 模式仅打包不压缩，极快且几乎不占 CPU)
+            TaskManager.show('正在组装压缩包(请勿关闭网页)...', 'fas fa-cog fa-spin');
             
             const zipContent = await zip.generateAsync({ 
                 type: "blob",
                 compression: "STORE"
             }, (metadata) => {
-                TaskManager.update(metadata.percent.toFixed(0), `打包中 ${metadata.percent.toFixed(0)}%`);
+                TaskManager.update(metadata.percent.toFixed(0), `组装中 ${metadata.percent.toFixed(0)}%`);
             });
 
-            // D. 【双轨兼容触发保存】优先 FileSaver.js，失败自动降级为原生下载
+            // 触发保存
             const zipFilename = selectedList.length === 1 
                 ? `${selectedList[0].item.name || 'download'}.zip` 
                 : `batch_download_${Date.now()}.zip`;
 
-            // 1. 获取可用的 saveAs 函数
             const customSaveAs = (typeof saveAs === 'function') 
                 ? saveAs 
                 : (window.saveAs || (window.FileSaver && window.FileSaver.saveAs));
@@ -995,11 +1024,10 @@ document.addEventListener('DOMContentLoaded', () => {
                     customSaveAs(zipContent, zipFilename);
                     isSavedByFileSaver = true;
                 } catch (saveErr) {
-                    console.warn('FileSaver.saveAs 执行异常，启动原生下载兜底:', saveErr);
+                    console.warn('FileSaver 失败，切换原生保存:', saveErr);
                 }
             }
 
-            // 2. 原生兜底下载
             if (!isSavedByFileSaver) {
                 const blobUrl = URL.createObjectURL(zipContent);
                 const downloadLink = document.createElement('a');
@@ -1009,16 +1037,15 @@ document.addEventListener('DOMContentLoaded', () => {
                 document.body.appendChild(downloadLink);
                 downloadLink.click();
                 document.body.removeChild(downloadLink);
-                
                 setTimeout(() => URL.revokeObjectURL(blobUrl), 30000);
             }
             
             TaskManager.success('打包下载完成');
 
         } catch (error) {
-            console.error('打包过程发生严重异常:', error);
+            console.error('打包过程发生异常:', error);
             TaskManager.error('打包失败: ' + error.message);
-            alert(`打包下载失败: ${error.message}\n请打开控制台(F12)查看详细错误信息。`);
+            alert(`打包下载失败: ${error.message}`);
         }
     });
     
