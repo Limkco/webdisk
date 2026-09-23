@@ -646,8 +646,9 @@ export async function moveItems(db, storage, fileIds = [], folderIds = [], targe
                 await mergeFolders(db, folderId, existingFolder.id, userId, conflictMode);
                 
                 // 检查源文件夹是否为空
-                const remainingFiles = await db.get(`SELECT 1 FROM files WHERE folder_id = ? AND deleted_at = NULL LIMIT 1`, [folderId]);
-                const remainingFolders = await db.get(`SELECT 1 FROM folders WHERE parent_id = ? AND deleted_at = NULL LIMIT 1`, [folderId]);
+                // 正确写法：
+const remainingFiles = await db.get(`SELECT 1 FROM files WHERE folder_id = ? AND deleted_at IS NULL LIMIT 1`, [folderId]);
+const remainingFolders = await db.get(`SELECT 1 FROM folders WHERE parent_id = ? AND deleted_at IS NULL LIMIT 1`, [folderId]);
                 if (!remainingFiles && !remainingFolders) {
                     await db.run(`DELETE FROM folders WHERE id = ?`, [folderId]);
                 }
