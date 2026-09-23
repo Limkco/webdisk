@@ -14,6 +14,7 @@
     <script type="module" src="/manager.js"></script>
 </head>
 <body>
+    <!-- 顶部导航栏 -->
     <div class="navbar">
         <div class="brand" onclick="window.location.href='/'" style="cursor: pointer;" title="回到首页">
             <i class="fas fa-cloud"></i> 主页
@@ -26,14 +27,13 @@
         </div>
         <div class="user-controls">
             <button id="shareMgrBtn" class="icon-btn" title="分享管理" onclick="window.location.href='/shares'"><i class="fas fa-share-alt-square"></i></button>
-            
             <button id="changePasswordBtn" class="icon-btn" title="修改密码"><i class="fas fa-key"></i></button>
-
             <button id="trashBtn" class="icon-btn" title="回收站"><i class="fas fa-trash"></i></button>
             <button id="logoutBtn" class="icon-btn" title="退出登录"><i class="fas fa-sign-out-alt"></i></button>
         </div>
     </div>
 
+    <!-- 回收站黄色提示横幅 -->
     <div id="trashBanner" class="trash-banner" style="display:none;">
         <div class="banner-text"><i class="fas fa-exclamation-triangle"></i> 当前处于回收站模式</div>
         <div class="trash-actions">
@@ -43,6 +43,7 @@
         </div>
     </div>
 
+    <!-- 工具栏 -->
     <div class="toolbar">
         <div class="left-tools normal-mode-btn">
             <button id="showUploadModalBtn" class="btn primary-btn"><i class="fas fa-cloud-upload-alt"></i> 上传文件</button>
@@ -55,13 +56,17 @@
         </div>
     </div>
 
+    <!-- 面包屑导航与选中计数 -->
     <div class="breadcrumb-container">
         <ul id="breadcrumb"></ul>
         <div id="selectionInfo" class="selection-info" style="display:none;"></div>
     </div>
 
+    <!-- 文件主体展示区 -->
     <div class="main-content">
+        <!-- 网格视图 -->
         <div id="itemGrid" class="grid-view"></div>
+        <!-- 列表视图 -->
         <div id="itemListView" class="list-view" style="display:none;">
             <table>
                 <thead>
@@ -77,6 +82,7 @@
         </div>
     </div>
 
+    <!-- 底部状态栏 -->
     <div class="status-bar">
         <div class="quota-container">
             <span>存储: <span id="quotaUsed">0 B</span> / <span id="quotaMax">0 B</span></span>
@@ -85,6 +91,7 @@
             </div>
         </div>
 
+        <!-- 悬浮异步任务状态提示条 -->
         <div id="taskStatusBar" class="task-status-bar">
             <div class="task-info">
                 <i id="taskIcon" class="fas fa-spinner task-icon"></i>
@@ -96,11 +103,14 @@
         </div>
     </div>
 
+    <!-- ==================== 右键上下文菜单 ==================== -->
     <div id="contextMenu" class="context-menu" style="display:none;">
+        <!-- 正常模式：空白菜单 -->
         <div class="menu-item normal-mode-btn global-action" id="ctxCreateFolderBtn"><i class="fas fa-folder-plus"></i> 新建文件夹</div>
         <div class="menu-item normal-mode-btn global-action" id="ctxCreateFileBtn"><i class="fas fa-file-alt"></i> 新建文本文件</div>
         <div class="menu-separator normal-mode-btn global-action"></div>
 
+        <!-- 正常模式：单选/多选项目菜单 -->
         <div class="menu-item normal-mode-btn item-action" id="openBtn"><i class="fas fa-folder-open"></i> 打开</div>
         <div class="menu-item normal-mode-btn item-action" id="previewBtn"><i class="fas fa-eye"></i> 预览</div>
         <div class="menu-item normal-mode-btn item-action" id="editBtn"><i class="fas fa-edit"></i> 编辑</div>
@@ -110,10 +120,28 @@
         <div class="menu-item normal-mode-btn item-action" id="moveBtn"><i class="fas fa-arrows-alt"></i> 移动</div>
         <div class="menu-item normal-mode-btn item-action" id="renameBtn"><i class="fas fa-signature"></i> 重命名</div>
         <div class="menu-item normal-mode-btn item-action" id="lockBtn"><i class="fas fa-lock"></i> 加密/解锁</div>
-        <div class="menu-separator item-action"></div>
-        <div class="menu-item text-danger item-action" id="deleteBtn"><i class="fas fa-trash-alt"></i> 删除</div>
+        <div class="menu-separator normal-mode-btn item-action"></div>
+        <div class="menu-item text-danger normal-mode-btn item-action" id="deleteBtn"><i class="fas fa-trash-alt"></i> 删除</div>
+
+        <!-- 回收站模式：选中项目菜单 -->
+        <div class="menu-item trash-item-action" id="ctxRestoreBtn" style="display:none;">
+            <i class="fas fa-trash-restore" style="color: #28a745;"></i> 还原
+        </div>
+        <div class="menu-item text-danger trash-item-action" id="ctxDeleteForeverBtn" style="display:none;">
+            <i class="fas fa-times"></i> 永久删除
+        </div>
+
+        <!-- 回收站模式：空白区域菜单 -->
+        <div class="menu-item text-danger trash-global-action" id="ctxEmptyTrashBtn" style="display:none;">
+            <i class="fas fa-dumpster-fire"></i> 清空回收站
+        </div>
+        <div class="menu-separator trash-global-action" style="display:none;"></div>
+        <div class="menu-item trash-global-action" id="ctxExitTrashBtn" style="display:none;">
+            <i class="fas fa-sign-out-alt"></i> 退出回收站
+        </div>
     </div>
 
+    <!-- 上传模态弹窗 -->
     <div id="uploadModal" class="modal">
         <div class="modal-content">
             <span class="close-button" id="closeUploadModalBtn">&times;</span>
@@ -141,6 +169,7 @@
         </div>
     </div>
 
+    <!-- 移动模态弹窗 -->
     <div id="moveModal" class="modal">
         <div class="modal-content">
             <h3>移动到...</h3>
@@ -152,6 +181,7 @@
         </div>
     </div>
 
+    <!-- 分享模态弹窗 -->
     <div id="shareModal" class="modal">
         <div class="modal-content">
             <span class="close-button" id="closeShareModalBtn">&times;</span>
@@ -185,6 +215,7 @@
         </div>
     </div>
 
+    <!-- 预览模态弹窗 -->
     <div id="previewModal" class="modal">
         <div class="modal-content preview-content">
             <span class="close-button">&times;</span>
@@ -192,6 +223,7 @@
         </div>
     </div>
     
+    <!-- 冲突解决模态弹窗 -->
     <div id="conflictModal" class="modal" style="z-index: 2001;">
         <div class="modal-content" style="width: 400px;">
             <h3><i class="fas fa-exclamation-triangle" style="color: #ffc107;"></i> 文件冲突</h3>
@@ -213,6 +245,7 @@
         </div>
     </div>
 
+    <!-- 修改密码模态弹窗 -->
     <div id="changePasswordModal" class="modal">
         <div class="modal-content" style="max-width: 400px;">
             <span class="close-button" id="closeChangePasswordBtn">&times;</span>
@@ -231,6 +264,7 @@
         </div>
     </div>
 
+    <!-- 文件夹解锁模态弹窗 -->
     <div id="unlockModal" class="modal" style="z-index: 2002;">
         <div class="modal-content" style="max-width: 400px; text-align: center;">
             <div style="margin-bottom: 20px; font-size: 50px; color: #ffc107;">
@@ -250,12 +284,12 @@
         </div>
     </div>
 
+    <!-- 拖拽上传全屏蒙层 -->
     <div id="dropZoneOverlay" class="drop-overlay">
         <div class="drop-message">
             <i class="fas fa-cloud-upload-alt"></i>
             <h3>释放以上传文件</h3>
         </div>
     </div>
-
 </body>
 </html>
