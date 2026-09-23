@@ -307,13 +307,8 @@ export async function getFolderPath(db, folderId, userId) {
 // 判断文件夹或项是否处于已加密路径（路径上任一祖先目录存在非空 password）
 // =================================================================================
 
-/**
- * 检查给定 folderId 在向上路径（包含自身）是否存在被加密的目录（password IS NOT NULL AND password != ''）。
- * 返回 true 表示该目录或其任一祖先被加密（应禁止下载/删除/重命名/分享/移动等操作）。
- */
 export async function isFolderPathLocked(db, folderId, userId) {
     if (!folderId) return false;
-    // 递归向上遍历祖先，检查是否有密码且密码不为空字符串
     const row = await db.get(
         `
         WITH RECURSIVE anc(id, parent_id, is_locked) AS (
@@ -330,11 +325,6 @@ export async function isFolderPathLocked(db, folderId, userId) {
     return !!row;
 }
 
-/**
- * 判断某个 item（file 或 folder）是否处于已加密路径中。
- * itemType: 'file' 或 'folder'
- * 对 file，会先查出其 folder_id 再调用 isFolderPathLocked。
- */
 export async function isItemLocked(db, itemId, itemType, userId) {
     if (!itemId) return false;
     if (itemType === 'file') {
@@ -342,14 +332,11 @@ export async function isItemLocked(db, itemId, itemType, userId) {
         if (!row) return false;
         return await isFolderPathLocked(db, row.folder_id, userId);
     } else {
-        // folder
         const fid = parseInt(itemId, 10);
         if (isNaN(fid)) return false;
         return await isFolderPathLocked(db, fid, userId);
     }
 }
-
-// =================================================================================
 
 export async function getAllFolders(db, userId) {
     const sql = "SELECT id, name, parent_id FROM folders WHERE user_id = ? AND deleted_at IS NULL ORDER BY parent_id, name ASC";
@@ -527,21 +514,16 @@ async function mergeFolders(db, sourceId, targetId, userId, conflictMode) {
         
         if (existing) {
             if (conflictMode === 'overwrite') {
-                // 覆盖：将目标文件软删除（重命名），然后移动源文件
                 const trashName = `${file.fileName}_overwritten_${Date.now()}`;
                 await db.run(`UPDATE files SET is_deleted = 1, deleted_at = ?, fileName = ? WHERE message_id = ? AND user_id = ?`, 
                     [Date.now(), trashName, existing.message_id, userId]);
-                // 移动源文件
                 await db.run(`UPDATE files SET folder_id = ? WHERE message_id = ? AND user_id = ?`, [targetId, file.message_id, userId]);
             } else if (conflictMode === 'rename') {
-                // 重命名：源文件改名后移动
                 const newName = await getUniqueName(db, targetId, file.fileName, userId, 'file');
                 await db.run(`UPDATE files SET fileName = ?, folder_id = ? WHERE message_id = ? AND user_id = ?`, 
                     [newName, targetId, file.message_id, userId]);
             }
-            // skip: 跳过，不移动
         } else {
-             // 无冲突，直接移动
              try {
                 await db.run(`UPDATE files SET folder_id = ? WHERE message_id = ? AND user_id = ?`, [targetId, file.message_id, userId]);
             } catch (e) {
@@ -561,10 +543,8 @@ async function mergeFolders(db, sourceId, targetId, userId, conflictMode) {
         
         if (existing) {
             if (conflictMode === 'overwrite') {
-                // 目标存在同名文件夹，递归合并
                 await mergeFolders(db, folder.id, existing.id, userId, conflictMode);
                 
-                // 递归合并完成后，检查源子文件夹是否为空，空则删除
                 const remainingFiles = await db.get(`SELECT 1 FROM files WHERE folder_id = ? AND deleted_at IS NULL LIMIT 1`, [folder.id]);
                 const remainingFolders = await db.get(`SELECT 1 FROM folders WHERE parent_id = ? AND deleted_at IS NULL LIMIT 1`, [folder.id]);
                 
@@ -575,9 +555,7 @@ async function mergeFolders(db, sourceId, targetId, userId, conflictMode) {
                 const newName = await getUniqueName(db, targetId, folder.name, userId, 'folder');
                 await db.run(`UPDATE folders SET name = ?, parent_id = ? WHERE id = ? AND user_id = ?`, [newName, targetId, folder.id, userId]);
             }
-            // skip: 跳过
         } else {
-             // 无冲突，直接移动整个文件夹
              try {
                 await db.run(`UPDATE folders SET parent_id = ? WHERE id = ? AND user_id = ?`, [targetId, folder.id, userId]);
             } catch (e) {
@@ -642,13 +620,10 @@ export async function moveItems(db, storage, fileIds = [], folderIds = [], targe
 
         if (existingFolder) {
             if (conflictMode === 'overwrite') {
-                // 调用递归合并
                 await mergeFolders(db, folderId, existingFolder.id, userId, conflictMode);
                 
-                // 检查源文件夹是否为空
-                // 正确写法：
-const remainingFiles = await db.get(`SELECT 1 FROM files WHERE folder_id = ? AND deleted_at IS NULL LIMIT 1`, [folderId]);
-const remainingFolders = await db.get(`SELECT 1 FROM folders WHERE parent_id = ? AND deleted_at IS NULL LIMIT 1`, [folderId]);
+                const remainingFiles = await db.get(`SELECT 1 FROM files WHERE folder_id = ? AND deleted_at IS NULL LIMIT 1`, [folderId]);
+                const remainingFolders = await db.get(`SELECT 1 FROM folders WHERE parent_id = ? AND deleted_at IS NULL LIMIT 1`, [folderId]);
                 if (!remainingFiles && !remainingFolders) {
                     await db.run(`DELETE FROM folders WHERE id = ?`, [folderId]);
                 }
@@ -659,7 +634,6 @@ const remainingFolders = await db.get(`SELECT 1 FROM folders WHERE parent_id = ?
                 await db.run("UPDATE folders SET parent_id = ?, name = ? WHERE id = ? AND user_id = ?", [targetFolderId, finalName, folderId, userId]);
             }
         } else {
-            // 无冲突，直接移动
              try {
                 await db.run("UPDATE folders SET parent_id = ? WHERE id = ? AND user_id = ?", [targetFolderId, folderId, userId]);
             } catch (err) {
@@ -726,6 +700,65 @@ async function cascadeRestore(db, folderId, userId) {
         await db.run(`UPDATE folders SET is_deleted = 0, deleted_at = NULL WHERE id = ? AND user_id = ?`, [sub.id, userId]);
         await cascadeRestore(db, sub.id, userId);
     }
+}
+
+// =================================================================================
+// [核心新增] 检查还原冲突 (Check Restore Conflicts)
+// =================================================================================
+export async function checkRestoreConflicts(db, fileIds = [], folderIds = [], userId) {
+    const conflicts = [];
+    const root = await getRootFolder(db, userId);
+    const rootId = root ? root.id : null;
+
+    // 1. 检查文件夹冲突
+    for (const id of (folderIds || [])) {
+        const folder = await db.get("SELECT id, name, parent_id FROM folders WHERE id = ? AND user_id = ?", [id, userId]);
+        if (!folder) continue;
+
+        let targetParentId = folder.parent_id;
+        if (targetParentId) {
+            const parent = await db.get("SELECT is_deleted FROM folders WHERE id = ?", [targetParentId]);
+            if (!parent || parent.is_deleted) {
+                targetParentId = rootId;
+            }
+        } else {
+            targetParentId = rootId;
+        }
+
+        const existing = await db.get(
+            "SELECT 1 FROM folders WHERE parent_id = ? AND name = ? AND user_id = ? AND deleted_at IS NULL",
+            [targetParentId, folder.name, userId]
+        );
+        if (existing) {
+            conflicts.push(folder.name);
+        }
+    }
+
+    // 2. 检查文件冲突
+    for (const id of (fileIds || [])) {
+        const file = await db.get("SELECT message_id, fileName, folder_id FROM files WHERE message_id = ? AND user_id = ?", [id, userId]);
+        if (!file) continue;
+
+        let targetFolderId = file.folder_id;
+        if (targetFolderId) {
+            const parent = await db.get("SELECT is_deleted FROM folders WHERE id = ?", [targetFolderId]);
+            if (!parent || parent.is_deleted) {
+                targetFolderId = rootId;
+            }
+        } else {
+            targetFolderId = rootId;
+        }
+
+        const existing = await db.get(
+            "SELECT 1 FROM files WHERE folder_id = ? AND fileName = ? AND user_id = ? AND deleted_at IS NULL",
+            [targetFolderId, file.fileName, userId]
+        );
+        if (existing) {
+            conflicts.push(file.fileName);
+        }
+    }
+
+    return conflicts;
 }
 
 export async function restoreItems(db, storage, fileIds = [], folderIds = [], userId, conflictMode = 'rename') {
@@ -1052,25 +1085,19 @@ export async function getShareFolderAllFiles(db, folderId, userId) {
 // 13. 定时清理任务
 // =================================================================================
 
-// 1. 清理过期的认证 Token
 export async function cleanupExpiredTokens(db) {
     const now = Date.now();
     await db.run("DELETE FROM auth_tokens WHERE expires_at < ?", [now]);
 }
 
-// 2. 清理回收站中过期的文件（默认 30 天）
 export async function cleanupTrash(db, storage, retentionDays = 30) {
     const cutoff = Date.now() - (retentionDays * 24 * 60 * 60 * 1000);
 
-    // 1. 查找过期的文件
     const files = await db.all(`SELECT ${SAFE_SELECT_MESSAGE_ID}, user_id FROM files WHERE is_deleted = 1 AND deleted_at < ?`, [cutoff]);
-
-    // 2. 查找过期的文件夹
     const folders = await db.all(`SELECT id, user_id FROM folders WHERE is_deleted = 1 AND deleted_at < ?`, [cutoff]);
 
     if (files.length === 0 && folders.length === 0) return;
 
-    // 按用户分组处理（因为 unifiedDelete 需要 userId）
     const operations = new Map();
 
     for (const f of files) {
@@ -1083,7 +1110,6 @@ export async function cleanupTrash(db, storage, retentionDays = 30) {
         operations.get(f.user_id).folders.push(f.id);
     }
 
-    // 对每个用户执行清理
     for (const [userId, ops] of operations) {
         try {
             await unifiedDelete(db, storage, null, null, userId, ops.files, ops.folders);
