@@ -284,12 +284,19 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // 3. 右键菜单逻辑
     function showContextMenu(x, y) {
-        if(!contextMenu) return;
+        if (!contextMenu) return;
         const menuWidth = 200; 
-        const menuHeight = isTrashMode ? 80 : 350; 
+        // 回收站模式菜单项变多了（包含还原、永久删除或清空等），高度预留 120px 防止贴底被截断
+        const menuHeight = isTrashMode ? 120 : 350; 
+        
+        // 边界防溢出检测：如果靠近屏幕右侧或底部，自动向左/向上弹
         if (x + menuWidth > window.innerWidth) x = window.innerWidth - menuWidth - 10;
         if (y + menuHeight > window.innerHeight) y = window.innerHeight - menuHeight - 10;
         
+        // 确保不会贴出屏幕左上边缘
+        if (x < 10) x = 10;
+        if (y < 10) y = 10;
+
         contextMenu.style.top = `${y}px`;
         contextMenu.style.left = `${x}px`;
         contextMenu.style.display = 'flex';
