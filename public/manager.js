@@ -312,19 +312,44 @@ document.addEventListener('DOMContentLoaded', () => {
 
         const globalActions = document.querySelectorAll('.global-action');
         const itemActions = document.querySelectorAll('.item-action');
+        const trashItemActions = document.querySelectorAll('.trash-item-action');
+        const trashGlobalActions = document.querySelectorAll('.trash-global-action');
 
+        // ==========================================
+        // 1. 回收站模式逻辑
+        // ==========================================
         if (isTrashMode) {
+            // 隐藏普通模式的所有菜单
             globalActions.forEach(el => el.style.display = 'none');
-            itemActions.forEach(el => {
-                if (el.id === 'deleteBtn') {
-                    el.style.display = hasSelection ? 'flex' : 'none';
-                    el.innerHTML = '<i class="fas fa-trash-restore"></i> 还原 / 删除';
+            itemActions.forEach(el => el.style.display = 'none');
+
+            if (hasSelection) {
+                // 选中了回收站项目：显示“还原”、“永久删除”
+                trashItemActions.forEach(el => el.style.display = 'flex');
+                trashGlobalActions.forEach(el => el.style.display = 'none');
+            } else {
+                // 回收站空白区域：显示“清空回收站”、“退出回收站”
+                trashItemActions.forEach(el => el.style.display = 'none');
+                trashGlobalActions.forEach(el => el.style.display = 'flex');
+            }
+
+            const infoEl = document.getElementById('selectionInfo');
+            if (infoEl) {
+                if (count > 0) {
+                    infoEl.style.display = 'block';
+                    infoEl.textContent = `回收站已选中 ${count} 个项目`;
                 } else {
-                    el.style.display = 'none';
+                    infoEl.style.display = 'none';
                 }
-            });
+            }
             return;
         }
+
+        // ==========================================
+        // 2. 正常文件模式逻辑
+        // ==========================================
+        trashItemActions.forEach(el => el.style.display = 'none');
+        trashGlobalActions.forEach(el => el.style.display = 'none');
 
         if (hasSelection) {
             globalActions.forEach(el => el.style.display = 'none');
@@ -335,27 +360,24 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (btn) btn.style.display = show ? 'flex' : 'none';
             };
             
-            // 只要选中项包含文件，就显示下载按钮（支持批量）
-            const selectionHasFile = Array.from(selectedItems).some(id => id.startsWith('file:'));
-            
             setDisplay('openBtn', isSingle && firstType === 'folder');
             setDisplay('previewBtn', isSingle && firstType === 'file');
             setDisplay('editBtn', isSingle && firstType === 'file'); 
-            setDisplay('downloadBtn', true); // [修改] 始终显示下载按钮，支持文件夹下载
+            setDisplay('downloadBtn', true);
             setDisplay('renameBtn', isSingle);
             setDisplay('shareBtn', isSingle);
             setDisplay('moveBtn', true); 
             setDisplay('lockBtn', isSingle && firstType === 'folder');
             
             const delBtn = document.getElementById('deleteBtn');
-            if(delBtn) delBtn.innerHTML = '<i class="fas fa-trash-alt"></i> 删除';
+            if (delBtn) delBtn.innerHTML = '<i class="fas fa-trash-alt"></i> 删除';
         } else {
             globalActions.forEach(el => el.style.display = 'flex');
             itemActions.forEach(el => el.style.display = 'none');
         }
         
         const infoEl = document.getElementById('selectionInfo');
-        if(infoEl) {
+        if (infoEl) {
             if (count > 0) {
                 infoEl.style.display = 'block';
                 infoEl.textContent = `已选中 ${count} 个项目`;
@@ -731,56 +753,12 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     if(trashBtn) trashBtn.addEventListener('click', loadTrash);
-    if(emptyTrashBtn) emptyTrashBtn.addEventListener('click', async () => {
-        if(confirm('确定要清空回收站吗？此操作无法撤销。')) {
-            try {
-                TaskManager.show('正在清空回收站...');
-                await axios.post('/api/trash/empty');
-                TaskManager.success('回收站已清空');
-                loadTrash();
-                updateQuota();
-            } catch(e) { TaskManager.error('清空失败'); alert('操作失败'); }
-        }
-    });
+    // =========================================================================
+    // 回收站与文件操作：封装为独立公共函数 (可同时供顶部按钮和右键菜单调用)
+    // =========================================================================
 
-    if(ctxCreateFolderBtn) ctxCreateFolderBtn.addEventListener('click', async () => {
-        const name = prompt('请输入新文件夹名称:');
-        if (name && name.trim()) {
-            try {
-                await axios.post('/api/folder/create', { name: name.trim(), parentId: currentFolderId });
-                loadFolder(currentFolderId);
-            } catch (error) { alert('创建失败'); }
-        }
-    });
-
-    if(ctxCreateFileBtn) ctxCreateFileBtn.addEventListener('click', async () => {
-        const filename = prompt('请输入文件名 (例如: note.txt):', 'new_file.txt');
-        if (!filename || !filename.trim()) return;
-        const emptyFile = new File([""], filename.trim(), { type: "text/plain" });
-        const fileObj = { file: emptyFile, path: '' };
-        await executeUpload([fileObj], currentFolderId);
-    });
-
-    if(deleteBtn) deleteBtn.addEventListener('click', async () => {
-        if (selectedItems.size === 0) return;
-        if (isTrashMode) {
-            alert('请使用顶部的「还原」或「永久删除」按钮进行操作。');
-            return;
-        }
-        if (!confirm(`确定要删除选中的 ${selectedItems.size} 个项目吗？`)) return;
-        const files = []; const folders = [];
-        selectedItems.forEach(id => { const [type, realId] = parseItemId(id); if (type === 'file') files.push(realId); else folders.push(realId); });
-        try { 
-            TaskManager.show('正在删除...', 'fas fa-trash');
-            await axios.post('/api/delete', { files, folders, permanent: false }); 
-            selectedItems.clear(); 
-            loadFolder(currentFolderId); 
-            updateQuota(); 
-            TaskManager.success('删除成功');
-        } catch (error) { TaskManager.error('删除失败'); alert('删除失败'); }
-    });
-
-    if(restoreBtn) restoreBtn.addEventListener('click', async () => {
+    // 1. 公共函数：执行还原
+    async function executeRestore() {
         if (selectedItems.size === 0) return alert('请先选择要还原的项目');
         
         const files = []; const folders = [];
@@ -826,13 +804,20 @@ document.addEventListener('DOMContentLoaded', () => {
             TaskManager.error('还原失败'); 
             alert('还原失败: ' + (error.response?.data?.message || error.message)); 
         }
-    });
+    }
 
-    if(deleteForeverBtn) deleteForeverBtn.addEventListener('click', async () => {
+    // 2. 公共函数：执行永久删除
+    async function executeDeleteForever() {
         if (selectedItems.size === 0) return alert('请先选择要删除的项目');
-        if (!confirm('确定要永久删除吗？此操作无法撤销！')) return;
+        if (!confirm('确定要永久删除选中的项目吗？此操作无法撤销！')) return;
+        
         const files = []; const folders = [];
-        selectedItems.forEach(id => { const [type, realId] = parseItemId(id); if (type === 'file') files.push(realId); else folders.push(realId); });
+        selectedItems.forEach(id => { 
+            const [type, realId] = parseItemId(id); 
+            if (type === 'file') files.push(realId); 
+            else folders.push(realId); 
+        });
+
         try { 
             TaskManager.show('正在永久删除...', 'fas fa-times');
             await axios.post('/api/delete', { files, folders, permanent: true }); 
@@ -840,7 +825,95 @@ document.addEventListener('DOMContentLoaded', () => {
             loadTrash(); 
             updateQuota(); 
             TaskManager.success('已永久删除');
-        } catch (error) { TaskManager.error('操作失败'); alert('永久删除失败'); }
+        } catch (error) { 
+            TaskManager.error('操作失败'); 
+            alert('永久删除失败'); 
+        }
+    }
+
+    // 3. 公共函数：执行清空回收站
+    async function executeEmptyTrash() {
+        if (!confirm('确定要清空回收站吗？此操作无法撤销。')) return;
+        try {
+            TaskManager.show('正在清空回收站...');
+            await axios.post('/api/trash/empty');
+            TaskManager.success('回收站已清空');
+            loadTrash();
+            updateQuota();
+        } catch(e) { 
+            TaskManager.error('清空失败'); 
+            alert('操作失败'); 
+        }
+    }
+
+    // 4. 公共函数：退出回收站 (回到根目录)
+    function executeExitTrash() {
+        window.location.href = '/';
+    }
+
+    // =========================================================================
+    // 事件监听绑定 (同时绑定：顶部黄色横幅按钮 + 右键上下文菜单按钮)
+    // =========================================================================
+
+    // 绑定「还原」
+    if (restoreBtn) restoreBtn.addEventListener('click', executeRestore);
+    const ctxRestoreBtn = document.getElementById('ctxRestoreBtn');
+    if (ctxRestoreBtn) ctxRestoreBtn.addEventListener('click', executeRestore);
+
+    // 绑定「永久删除」
+    if (deleteForeverBtn) deleteForeverBtn.addEventListener('click', executeDeleteForever);
+    const ctxDeleteForeverBtn = document.getElementById('ctxDeleteForeverBtn');
+    if (ctxDeleteForeverBtn) ctxDeleteForeverBtn.addEventListener('click', executeDeleteForever);
+
+    // 绑定「清空回收站」
+    if (emptyTrashBtn) emptyTrashBtn.addEventListener('click', executeEmptyTrash);
+    const ctxEmptyTrashBtn = document.getElementById('ctxEmptyTrashBtn');
+    if (ctxEmptyTrashBtn) ctxEmptyTrashBtn.addEventListener('click', executeEmptyTrash);
+
+    // 绑定「退出回收站」
+    const ctxExitTrashBtn = document.getElementById('ctxExitTrashBtn');
+    if (ctxExitTrashBtn) ctxExitTrashBtn.addEventListener('click', executeExitTrash);
+
+    // 正常模式：新建文件夹 / 新建文本
+    if (ctxCreateFolderBtn) ctxCreateFolderBtn.addEventListener('click', async () => {
+        const name = prompt('请输入新文件夹名称:');
+        if (name && name.trim()) {
+            try {
+                await axios.post('/api/folder/create', { name: name.trim(), parentId: currentFolderId });
+                loadFolder(currentFolderId);
+            } catch (error) { alert('创建失败'); }
+        }
+    });
+
+    if (ctxCreateFileBtn) ctxCreateFileBtn.addEventListener('click', async () => {
+        const filename = prompt('请输入文件名 (例如: note.txt):', 'new_file.txt');
+        if (!filename || !filename.trim()) return;
+        const emptyFile = new File([""], filename.trim(), { type: "text/plain" });
+        const fileObj = { file: emptyFile, path: '' };
+        await executeUpload([fileObj], currentFolderId);
+    });
+
+    // 正常模式：普通移入回收站删除
+    if (deleteBtn) deleteBtn.addEventListener('click', async () => {
+        if (selectedItems.size === 0) return;
+        if (!confirm(`确定要删除选中的 ${selectedItems.size} 个项目吗？`)) return;
+        const files = []; const folders = [];
+        selectedItems.forEach(id => { 
+            const [type, realId] = parseItemId(id); 
+            if (type === 'file') files.push(realId); 
+            else folders.push(realId); 
+        });
+        try { 
+            TaskManager.show('正在删除...', 'fas fa-trash');
+            await axios.post('/api/delete', { files, folders, permanent: false }); 
+            selectedItems.clear(); 
+            loadFolder(currentFolderId); 
+            updateQuota(); 
+            TaskManager.success('删除成功');
+        } catch (error) { 
+            TaskManager.error('删除失败'); 
+            alert('删除失败'); 
+        }
     });
 
     if(renameBtn) renameBtn.addEventListener('click', async () => {
