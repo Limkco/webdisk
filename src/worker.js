@@ -20,11 +20,20 @@ const DEPLOY_VERSION = 'v1.1.0_20261123_security_fix';
 // =================================================================================
 // 0. 辅助函数：处理 Pages 静态资源
 // =================================================================================
+// Pages 的 ASSETS.fetch() 返回的 Response headers 是只读的。
+// 一旦把它存进 Hono 的 c.res，后续 Hono 自身（以及安全头中间件）对 headers 的写操作
+// 都会抛 "Can't modify immutable headers"。所以这里统一复制成可写 Response。
+const toMutableResponse = (res) => new Response(res.body, {
+    status: res.status,
+    statusText: res.statusText,
+    headers: new Headers(res.headers)
+});
+
 const servePage = async (c, filename) => {
     if (c.env.ASSETS) {
         const url = new URL(c.req.url);
         url.pathname = '/' + filename.replace(/\.html$/, '');
-        return c.env.ASSETS.fetch(new Request(url, c.req.raw));
+        return toMutableResponse(await c.env.ASSETS.fetch(new Request(url, c.req.raw)));
     }
     return c.text("Environment Error: ASSETS binding not found", 500);
 };
@@ -1645,7 +1654,7 @@ app.post('/api/admin/set-quota', adminMiddleware, async (c) => {
 });
 
 app.get('/*', async (c) => {
-    if (c.env.ASSETS) return c.env.ASSETS.fetch(c.req.raw);
+    if (c.env.ASSETS) return toMutableResponse(await c.env.ASSETS.fetch(c.req.raw));
     return c.text('Not Found', 404);
 });
 
