@@ -98,19 +98,56 @@ app.onError((err, c) => {
 // =================================================================================
 // 安全响应头 + 跨站请求防护
 // =================================================================================
+// 从 Origin / Host / X-Forwarded-Host 中提取主机名（忽略协议与端口）。
+// 只比较 .host 会在 Pages、自定义域名、反向代理等场景下误判同源请求。
+function normalizeHostname(value) {
+    if (!value || typeof value !== 'string') return '';
+    const first = value.split(',')[0].trim();
+    if (!first) return '';
+    try {
+        const url = new URL(first.includes('://') ? first : `http://${first}`);
+        return url.hostname.toLowerCase();
+    } catch (e) {
+        return '';
+    }
+}
+
+function isSameOriginRequest(c) {
+    const originHost = normalizeHostname(c.req.header('origin'));
+    const secFetchSite = (c.req.header('sec-fetch-site') || '').toLowerCase();
+
+    const requestHosts = new Set();
+    const urlHost = normalizeHostname(c.req.url);
+    if (urlHost) requestHosts.add(urlHost);
+
+    for (const raw of [c.req.header('host'), c.req.header('x-forwarded-host')]) {
+        const host = normalizeHostname(raw);
+        if (host) requestHosts.add(host);
+    }
+
+    // 主机名一致即视为同源（忽略端口；兼容自定义域名 / 反代改写）
+    if (originHost && requestHosts.has(originHost)) return true;
+
+    // 浏览器自动携带、页面脚本无法伪造的 Fetch Metadata
+    if (secFetchSite) {
+        return secFetchSite === 'same-origin' || secFetchSite === 'none';
+    }
+
+    // 没有 Origin 的写请求通常来自非浏览器客户端（curl/移动端），Cookie 仍受 SameSite 保护
+    return !originHost;
+}
+
 app.use('*', async (c, next) => {
     // 对写操作做 Origin 校验（Cookie 已设置 SameSite=Lax，这里再加一层）
-    if (!['GET', 'HEAD', 'OPTIONS'].includes(c.req.method)) {
-        const origin = c.req.header('origin');
-        if (origin) {
-            try {
-                if (new URL(origin).host !== new URL(c.req.url).host) {
-                    return c.json({ success: false, message: '跨站请求被拒绝' }, 403);
-                }
-            } catch (e) {
-                return c.json({ success: false, message: '非法 Origin' }, 403);
-            }
-        }
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(c.req.method) && !isSameOriginRequest(c)) {
+        console.warn('[CSRF] rejected:', {
+            origin: c.req.header('origin'),
+            host: c.req.header('host'),
+            forwardedHost: c.req.header('x-forwarded-host'),
+            secFetchSite: c.req.header('sec-fetch-site'),
+            url: c.req.url
+        });
+        return c.json({ success: false, message: '跨站请求被拒绝' }, 403);
     }
 
     await next();
