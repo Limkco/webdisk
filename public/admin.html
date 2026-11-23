@@ -278,6 +278,9 @@
                 document.getElementById('s3Bucket').value = s3.bucketName || '';
                 document.getElementById('s3AccessKey').value = s3.accessKeyId || '';
                 document.getElementById('s3PublicUrl').value = s3.publicUrl || '';
+                const s3Secret = document.getElementById('s3SecretKey');
+                s3Secret.value = '';
+                s3Secret.placeholder = s3.hasSecretAccessKey ? '已保存，留空则保持不变' : '';
             } catch(e) {}
 
             // 加载 WebDAV 配置
@@ -287,13 +290,19 @@
                 if(Array.isArray(dav)) dav = dav[0] || {};
                 document.getElementById('webdavEndpoint').value = dav.endpoint || '';
                 document.getElementById('webdavUser').value = dav.username || '';
+                const davPass = document.getElementById('webdavPass');
+                davPass.value = '';
+                davPass.placeholder = dav.hasPassword ? '已保存，留空则保持不变' : '可选';
             } catch(e) {}
 
             // [新增] 加载 Telegram 配置
             try {
                 const res = await axios.get('/api/admin/telegram');
                 const tg = res.data || {};
-                document.getElementById('tgBotToken').value = tg.botToken || '';
+                const tgToken = document.getElementById('tgBotToken');
+                tgToken.value = '';
+                tgToken.dataset.hasValue = tg.hasBotToken ? '1' : '0';
+                tgToken.placeholder = tg.hasBotToken ? '已保存，留空则保持不变' : '';
                 document.getElementById('tgChatId').value = tg.chatId || '';
             } catch(e) {}
 
@@ -352,7 +361,8 @@
             botToken: document.getElementById('tgBotToken').value.trim(),
             chatId: document.getElementById('tgChatId').value.trim()
         };
-        if(!config.botToken || !config.chatId) return showMsg('Bot Token 和 Chat ID 必填', 'error');
+        const hasSavedToken = document.getElementById('tgBotToken').dataset.hasValue === '1';
+        if((!config.botToken && !hasSavedToken) || !config.chatId) return showMsg('Bot Token 和 Chat ID 必填', 'error');
         
         try {
             await axios.post('/api/admin/telegram', config);
@@ -377,20 +387,48 @@
             scanSel.innerHTML = '';
 
             users.forEach(u => {
-                // 渲染列表
+                // 全部使用 DOM API / textContent 渲染，避免用户名注入 HTML
                 const div = document.createElement('div');
                 div.className = 'user-list-item';
-                div.innerHTML = `
-                    <div class="user-info">
-                        <strong>${u.username}</strong>
-                        ${u.is_admin ? '<span class="badge badge-admin">管理员</span>' : '<span class="badge">用户</span>'}
-                        <span style="font-size:0.8rem; color:#999;">已用: ${formatSize(u.used_storage_bytes)} / 配额: ${u.max_storage_bytes == 0 ? '无限' : formatSize(u.max_storage_bytes)}</span>
-                    </div>
-                    <div>
-                        <button class="btn warning-btn" style="padding:2px 8px; font-size:0.8rem; margin-right:5px;" onclick="changePassword(${u.id}, '${u.username}')"><i class="fas fa-key"></i> 修改密码</button>
-                        ${!u.is_admin ? `<button class="btn danger-btn" style="padding:2px 8px; font-size:0.8rem;" onclick="delUser(${u.id})"><i class="fas fa-trash"></i> 删除</button>` : ''}
-                    </div>
-                `;
+
+                const info = document.createElement('div');
+                info.className = 'user-info';
+
+                const nameEl = document.createElement('strong');
+                nameEl.textContent = u.username;
+                info.appendChild(nameEl);
+
+                const badge = document.createElement('span');
+                badge.className = u.is_admin ? 'badge badge-admin' : 'badge';
+                badge.textContent = u.is_admin ? '管理员' : '用户';
+                info.appendChild(badge);
+
+                const usage = document.createElement('span');
+                usage.style.fontSize = '0.8rem';
+                usage.style.color = '#999';
+                usage.textContent = `已用: ${formatSize(u.used_storage_bytes)} / 配额: ${u.max_storage_bytes == 0 ? '无限' : formatSize(u.max_storage_bytes)}`;
+                info.appendChild(usage);
+                div.appendChild(info);
+
+                const actions = document.createElement('div');
+
+                const pwBtn = document.createElement('button');
+                pwBtn.className = 'btn warning-btn';
+                pwBtn.style.cssText = 'padding:2px 8px;font-size:0.8rem;margin-right:5px;';
+                pwBtn.innerHTML = '<i class="fas fa-key"></i> 修改密码';
+                pwBtn.addEventListener('click', () => changePassword(u.id, u.username));
+                actions.appendChild(pwBtn);
+
+                if (!u.is_admin) {
+                    const delBtn = document.createElement('button');
+                    delBtn.className = 'btn danger-btn';
+                    delBtn.style.cssText = 'padding:2px 8px;font-size:0.8rem;';
+                    delBtn.innerHTML = '<i class="fas fa-trash"></i> 删除';
+                    delBtn.addEventListener('click', () => delUser(u.id));
+                    actions.appendChild(delBtn);
+                }
+
+                div.appendChild(actions);
                 listEl.appendChild(div);
 
                 // 填充下拉框

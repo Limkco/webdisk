@@ -1,0 +1,5 @@
+node_modules/
+public/_worker.js
+dist-public.zip
+.DS_Store
+*.log

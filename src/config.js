@@ -1,54 +1,97 @@
-// [优化] 引入全局变量作为缓存，在 Worker 实例生命周期内复用配置
-// 避免每个请求都去读取 KV，节省费用并提升速度
+// 配置管理：带短 TTL 的 isolate 内缓存 + “空值不覆盖密钥”的合并策略。
+//
+// 说明：
+// - 之前的实现会把配置永久缓存在 isolate 内存中，导致多 isolate 部署时
+//   管理员修改配置后部分请求长期使用旧配置。这里改为 15 秒 TTL，并支持主动失效。
+// - 管理台保存时密码/密钥输入框通常为空，空字符串不应覆盖已保存的密钥。
+
+const CONFIG_CACHE_TTL = 15 * 1000;
+const SECRET_FIELDS = new Set(['password', 'secretAccessKey', 'botToken']);
+
+const DEFAULT_CONFIG = () => ({
+    storageMode: '',
+    s3: {},
+    webdav: {},
+    telegram: {}
+});
+
 let globalConfigCache = null;
+let globalConfigExpiresAt = 0;
+let inflightLoad = null;
+
+export function invalidateConfigCache() {
+    globalConfigCache = null;
+    globalConfigExpiresAt = 0;
+}
+
+function normalizeCacheEntry(raw) {
+    const config = (raw && typeof raw === 'object' && !Array.isArray(raw)) ? raw : {};
+    return {
+        ...DEFAULT_CONFIG(),
+        ...config,
+        s3: { ...(config.s3 || {}) },
+        webdav: { ...(config.webdav || {}) },
+        telegram: { ...(config.telegram || {}) }
+    };
+}
 
 export default class ConfigManager {
     constructor(kv) {
         this.kv = kv;
     }
 
-    async load() {
-        // 1. 优先从全局内存缓存读取
-        if (globalConfigCache) return globalConfigCache;
-        
-        try {
-            // 2. 缓存未命中，从 KV 读取
-            const data = await this.kv.get('config', { type: 'json' });
-            
-            // 提供默认值，防止 null 导致报错
-            globalConfigCache = data || {
-                storageMode: '', // 移除默认 'local'，留空迫使用户配置
-                s3: {},
-                webdav: {},
-                telegram: {}
-            };
-        } catch (e) {
-            console.error("Config Load Error:", e);
-            // 发生错误时给予空对象，避免系统崩溃，但暂存入缓存防止死循环重试
-            globalConfigCache = {}; 
+    async load(options = {}) {
+        const { force = false } = options;
+        if (!force && globalConfigCache && Date.now() < globalConfigExpiresAt) {
+            return globalConfigCache;
         }
-        return globalConfigCache;
+        if (inflightLoad) return inflightLoad;
+
+        inflightLoad = (async () => {
+            try {
+                const stored = await this.kv.get('config', { type: 'json' });
+                globalConfigCache = normalizeCacheEntry(stored);
+                globalConfigExpiresAt = Date.now() + CONFIG_CACHE_TTL;
+            } catch (e) {
+                console.error('Config Load Error:', e);
+                // 读取失败时不要永久缓存空对象：回退到默认值但只缓存很短时间
+                globalConfigCache = globalConfigCache || DEFAULT_CONFIG();
+                globalConfigExpiresAt = Date.now() + 3000;
+            } finally {
+                inflightLoad = null;
+            }
+            return globalConfigCache;
+        })();
+
+        return inflightLoad;
     }
 
     async save(newConfig) {
-        // 必须先加载现有配置以进行合并
         const current = await this.load();
-        
-        // 深度合并配置，防止覆盖未修改的字段
         const updated = {
             ...current,
             ...newConfig,
-            // 针对嵌套对象进行合并 (s3, webdav, telegram)
-            s3: { ...(current.s3 || {}), ...(newConfig.s3 || {}) },
-            webdav: { ...(current.webdav || {}), ...(newConfig.webdav || {}) },
-            telegram: { ...(current.telegram || {}), ...(newConfig.telegram || {}) }
+            // 未知字段直接合并；子对象逐字段处理
         };
 
-        // 写入 KV
+        for (const section of ['s3', 'webdav', 'telegram']) {
+            const incoming = newConfig[section];
+            if (incoming === undefined || incoming === null || typeof incoming !== 'object') continue;
+
+            const base = { ...(current[section] || {}) };
+            for (const [key, value] of Object.entries(incoming)) {
+                if (value === undefined) continue;
+                // 密码/密钥留空表示“保持原值”
+                if (SECRET_FIELDS.has(key) && value === '') continue;
+                base[key] = value;
+            }
+            updated[section] = base;
+        }
+
         await this.kv.put('config', JSON.stringify(updated));
-        
-        // [优化] 更新全局缓存，确保后续请求立即生效
-        globalConfigCache = updated;
+
+        globalConfigCache = normalizeCacheEntry(updated);
+        globalConfigExpiresAt = Date.now() + CONFIG_CACHE_TTL;
         return true;
     }
 }
