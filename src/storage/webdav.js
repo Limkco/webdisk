@@ -1,68 +1,118 @@
+// WebDAV 存储后端
+// - 路径逐段编码，避免整段 encodeURIComponent 造成的兼容性问题
+// - PROPFIND 优先使用 Depth: infinity，遇到不支持的服务端自动退化为 Depth: 1 递归
+// - 目录创建结果缓存，避免批量上传时重复 PROPFIND/MKCOL
+// - 对象名使用随机 ID，避免重命名后同名上传覆盖旧内容
+
+import { buildObjectKey } from './keys.js';
+
+function encodePath(path) {
+    return String(path).split('/').map(encodeURIComponent).join('/');
+}
+
+function safeDecode(value) {
+    try {
+        return decodeURIComponent(value);
+    } catch (e) {
+        return value;
+    }
+}
+
+function compactHeaders(headers) {
+    const out = {};
+    for (const [key, value] of Object.entries(headers || {})) {
+        if (value !== null && value !== undefined && value !== '') out[key] = String(value);
+    }
+    return out;
+}
+
 export class WebDAVStorage {
     constructor(config) {
-        // 安全檢查：防止 config 為空導致崩潰
-        if (!config) {
-            throw new Error("WebDAV 配置對象為空");
-        }
-        if (!config.endpoint) {
-            throw new Error("WebDAV Endpoint 未填寫，請進入後台設置");
-        }
+        if (!config) throw new Error('WebDAV 配置对象为空');
+        if (!config.endpoint) throw new Error('WebDAV Endpoint 未填写，请进入后台设置');
 
-        // 去除 endpoint 末尾的斜杠
-        this.endpoint = config.endpoint.endsWith('/') ? config.endpoint.slice(0, -1) : config.endpoint;
+        this.endpoint = String(config.endpoint).replace(/\/+$/, '');
         this.username = config.username || '';
         this.password = config.password || '';
-        
-        // 只有當有用戶名密碼時才生成 Auth Header
-        if (this.username || this.password) {
-            this.authHeader = 'Basic ' + btoa(`${this.username}:${this.password}`);
-        } else {
-            this.authHeader = null;
+        this.authHeader = (this.username || this.password)
+            ? 'Basic ' + btoa(`${this.username}:${this.password}`)
+            : null;
+        this.ensuredDirs = new Set();
+
+        try {
+            this.endpointPath = safeDecode(new URL(this.endpoint).pathname).replace(/\/+$/, '');
+        } catch (e) {
+            this.endpointPath = '';
         }
     }
 
-    async ensureDir(path) {
-        const parts = path.split('/').filter(p => p);
-        let currentUrl = this.endpoint;
-        
-        for (const part of parts) {
-            currentUrl += '/' + encodeURIComponent(part); 
-            
-            const headers = { 'Depth': '0' };
-            if (this.authHeader) headers['Authorization'] = this.authHeader;
+    authHeaders(extra = {}) {
+        return this.authHeader ? { ...extra, Authorization: this.authHeader } : { ...extra };
+    }
 
-            // 檢查目錄是否存在
-            const check = await fetch(currentUrl, {
+    urlFor(key) {
+        return `${this.endpoint}/${encodePath(key)}`;
+    }
+
+    // 目录 URL 需要以 "/" 结尾，否则不少 WebDAV 服务端会 301/404
+    dirUrl(dirPath) {
+        const normalized = String(dirPath || '').replace(/^\/+/, '').replace(/\/+$/, '');
+        return normalized ? `${this.endpoint}/${encodePath(normalized)}/` : `${this.endpoint}/`;
+    }
+
+    hrefToKey(href) {
+        let pathname = href || '';
+        try {
+            pathname = new URL(href, this.endpoint).pathname;
+        } catch (e) {
+            // 保持原始 href
+        }
+        pathname = safeDecode(pathname);
+
+        if (this.endpointPath && pathname.startsWith(this.endpointPath)) {
+            pathname = pathname.slice(this.endpointPath.length);
+        }
+        return pathname.replace(/^\/+/, '');
+    }
+
+    async ensureDir(dirPath) {
+        const parts = String(dirPath).split('/').filter(Boolean);
+        let current = '';
+
+        for (const part of parts) {
+            current = current ? `${current}/${part}` : part;
+            if (this.ensuredDirs.has(current)) continue;
+
+            const url = this.dirUrl(current);
+            const check = await fetch(url, {
                 method: 'PROPFIND',
-                headers: headers
+                headers: this.authHeaders({ Depth: '0' })
             });
-            
-            // 如果不存在，創建它
+
             if (check.status === 404) {
-                const mkHeaders = {};
-                if (this.authHeader) mkHeaders['Authorization'] = this.authHeader;
-                
-                await fetch(currentUrl, {
+                const created = await fetch(url, {
                     method: 'MKCOL',
-                    headers: mkHeaders
+                    headers: this.authHeaders()
                 });
+                if (!created.ok && created.status !== 405) {
+                    throw new Error(`WebDAV 创建目录失败: ${created.status} ${created.statusText}`);
+                }
+            } else if (!check.ok) {
+                throw new Error(`WebDAV 检查目录失败: ${check.status}`);
             }
+
+            this.ensuredDirs.add(current);
         }
     }
 
     async upload(file, fileName, contentType, userId, folderId) {
         const dirPath = `${userId}/${folderId}`;
         await this.ensureDir(dirPath);
-        
-        const key = `${dirPath}/${fileName}`;
-        const url = `${this.endpoint}/${userId}/${folderId}/${encodeURIComponent(fileName)}`;
-        
-        const headers = { 'Content-Type': contentType };
-        if (this.authHeader) headers['Authorization'] = this.authHeader;
 
-        const res = await fetch(url, {
+        const key = buildObjectKey(userId, folderId, fileName);
+        const res = await fetch(this.urlFor(key), {
             method: 'PUT',
-            headers: headers,
+            headers: this.authHeaders({ 'Content-Type': contentType || 'application/octet-stream' }),
             body: file
         });
 
@@ -71,21 +121,15 @@ export class WebDAVStorage {
         }
 
         return {
-            fileId: key, 
+            fileId: key,
             thumbId: null
         };
     }
 
     async download(fileId, userId) {
-        const encodedPath = fileId.split('/').map(encodeURIComponent).join('/');
-        const url = `${this.endpoint}/${encodedPath}`;
-
-        const headers = {};
-        if (this.authHeader) headers['Authorization'] = this.authHeader;
-
-        const res = await fetch(url, {
+        const res = await fetch(this.urlFor(fileId), {
             method: 'GET',
-            headers: headers
+            headers: this.authHeaders()
         });
 
         if (!res.ok) throw new Error(`WebDAV Download Failed: ${res.status}`);
@@ -93,148 +137,158 @@ export class WebDAVStorage {
         return {
             stream: res.body,
             contentType: res.headers.get('Content-Type') || 'application/octet-stream',
-            headers: {
+            headers: compactHeaders({
                 'Content-Length': res.headers.get('Content-Length'),
-                'ETag': res.headers.get('ETag')
-            }
+                'ETag': res.headers.get('ETag'),
+                'Last-Modified': res.headers.get('Last-Modified')
+            })
         };
     }
 
     async remove(files, folders, userId) {
-        const targets = files.map(f => f.file_id);
-        const dirsToCheck = new Set(); // [新增] 用於記錄需要檢查的父目錄
+        const targets = (files || []).map(f => f.file_id).filter(Boolean);
+        const dirsToCheck = new Set();
 
-        // 1. 收集所有需要檢查的父目錄 (保持原邏輯)
         for (const path of targets) {
             const lastSlash = path.lastIndexOf('/');
-            if (lastSlash !== -1) {
-                dirsToCheck.add(path.substring(0, lastSlash));
-            }
+            if (lastSlash !== -1) dirsToCheck.add(path.substring(0, lastSlash));
         }
 
-        // 2. [优化] 並發刪除文件 (替代原本的串行循環)
-        // 限制並發數為 5，避免觸發 WebDAV 服務器的頻率限制
         const CONCURRENT_LIMIT = 5;
-        
         for (let i = 0; i < targets.length; i += CONCURRENT_LIMIT) {
             const chunk = targets.slice(i, i + CONCURRENT_LIMIT);
-            
-            // 使用 Promise.all 等待這一批刪除完成
             await Promise.all(chunk.map(async (path) => {
-                const encodedPath = path.split('/').map(encodeURIComponent).join('/');
-                const url = `${this.endpoint}/${encodedPath}`;
-                
-                const headers = {};
-                if (this.authHeader) headers['Authorization'] = this.authHeader;
-
                 try {
-                    await fetch(url, {
+                    await fetch(this.urlFor(path), {
                         method: 'DELETE',
-                        headers: headers
+                        headers: this.authHeaders()
                     });
                 } catch (e) {
-                    // 記錄錯誤但不中斷整個流程
                     console.error(`WebDAV Delete Error (${path}):`, e);
                 }
             }));
         }
 
-        // 3. [保持原邏輯] 檢查並清理空目錄 (保持串行以確保穩定性)
         for (const dir of dirsToCheck) {
             await this.deleteDirIfEmpty(dir);
         }
     }
 
-    // [新增] 輔助方法：如果目錄為空則刪除
     async deleteDirIfEmpty(dirPath) {
         try {
-            const encodedPath = dirPath.split('/').map(encodeURIComponent).join('/');
-            const url = `${this.endpoint}/${encodedPath}`;
-            
-            const headers = { 'Depth': '1' }; // 只檢查下一級
-            if (this.authHeader) headers['Authorization'] = this.authHeader;
-
-            // 1. 檢查目錄內容
-            const res = await fetch(url, { method: 'PROPFIND', headers: headers });
-            if (!res.ok) return; // 目錄可能已經不存在
+            const url = this.dirUrl(dirPath);
+            const res = await fetch(url, {
+                method: 'PROPFIND',
+                headers: this.authHeaders({ Depth: '1' })
+            });
+            if (!res.ok) return;
 
             const text = await res.text();
-            
-            // 2. 計算 <D:response> 的數量
-            // 如果數量 <= 1，說明只有目錄自己，沒有子文件，可以刪除
-            const responseCount = (text.match(/<[Dd]:response/g) || []).length;
+            const responseCount = (text.match(/<(?:[A-Za-z0-9]+:)?response\b/gi) || []).length;
 
             if (responseCount <= 1) {
                 await fetch(url, {
                     method: 'DELETE',
-                    headers: this.authHeader ? { 'Authorization': this.authHeader } : {}
+                    headers: this.authHeaders()
                 });
             }
         } catch (e) {
-            // 忽略清理過程中的錯誤，避免影響主流程
-            console.warn(`清理空目錄失敗 ${dirPath}:`, e);
+            console.warn(`清理空目录失败 ${dirPath}:`, e);
         }
     }
 
-    async list(prefix) {
-        const url = `${this.endpoint}/${prefix}`;
-        
+    parsePropfindResponse(text) {
+        const items = [];
+        const blocks = text.match(/<(?:[A-Za-z0-9]+:)?response\b[\s\S]*?<\/(?:[A-Za-z0-9]+:)?response>/gi) || [];
+
+        for (const block of blocks) {
+            const hrefMatch = block.match(/<(?:[A-Za-z0-9]+:)?href>([\s\S]*?)<\/(?:[A-Za-z0-9]+:)?href>/i);
+            if (!hrefMatch) continue;
+
+            const isCollection = /<(?:[A-Za-z0-9]+:)?collection\b/i.test(block);
+            const sizeMatch = block.match(/<(?:[A-Za-z0-9]+:)?getcontentlength>(\d+)<\//i);
+            const dateMatch = block.match(/<(?:[A-Za-z0-9]+:)?getlastmodified>([\s\S]*?)<\//i);
+
+            const key = this.hrefToKey(hrefMatch[1].trim()).replace(/\/+$/, '');
+            if (!key) continue;
+
+            items.push({
+                key,
+                isCollection,
+                size: sizeMatch ? parseInt(sizeMatch[1], 10) : 0,
+                updatedAt: dateMatch && dateMatch[1] ? new Date(dateMatch[1]).getTime() : Date.now()
+            });
+        }
+        return items;
+    }
+
+    async propfind(dirPath, depth) {
+        const url = this.dirUrl(dirPath);
         const res = await fetch(url, {
             method: 'PROPFIND',
-            headers: {
-                'Authorization': this.authHeader || '',
-                'Depth': 'infinity'
-            }
+            headers: this.authHeaders({ Depth: depth })
         });
 
-        if (res.status === 404) return [];
-        if (!res.ok) throw new Error(`WebDAV PROPFIND failed: ${res.status}`);
+        if (res.status === 404) return { status: 404, text: '' };
+        if (!res.ok) {
+            const err = new Error(`WebDAV PROPFIND failed: ${res.status}`);
+            err.status = res.status;
+            throw err;
+        }
+        return { status: res.status, text: await res.text() };
+    }
 
-        const text = await res.text();
-        const files = [];
-        
-        const responses = text.split(/<D:response|<d:response/i);
-        
-        for (const resp of responses) {
-            if (!resp.trim()) continue;
+    async list(prefix) {
+        const normalizedPrefix = String(prefix || '').replace(/^\/+/, '').replace(/\/+$/, '');
 
-            let hrefMatch = resp.match(/<[Dd]:href>(.*?)<\/[Dd]:href>/);
-            let href = hrefMatch ? hrefMatch[1] : '';
-            href = decodeURIComponent(href);
-            
-            if (/<\/[Dd]:collection>|<[Dd]:collection\s*\/>/.test(resp)) {
-                continue;
-            }
+        try {
+            const { text } = await this.propfind(normalizedPrefix, 'infinity');
+            const items = this.parsePropfindResponse(text);
+            return items
+                .filter(item => !item.isCollection)
+                .filter(item => item.key && (normalizedPrefix === '' || item.key.startsWith(normalizedPrefix)))
+                .map(item => ({ fileId: item.key, size: item.size, updatedAt: item.updatedAt }));
+        } catch (e) {
+            // 许多 WebDAV 服务端（Nextcloud/SabreDAV 等）禁用 Depth: infinity
+            if (![400, 403, 405, 501].includes(e.status)) throw e;
+            return await this.listRecursive(normalizedPrefix);
+        }
+    }
 
-            const sizeMatch = resp.match(/<[Dd]:getcontentlength>(\d+)<\/[Dd]:getcontentlength>/);
-            const size = sizeMatch ? parseInt(sizeMatch[1]) : 0;
-            
-            const dateMatch = resp.match(/<[Dd]:getlastmodified>(.*?)<\/[Dd]:getlastmodified>/);
-            const dateStr = dateMatch ? dateMatch[1] : '';
-            const updatedAt = dateStr ? new Date(dateStr).getTime() : Date.now();
-            
-            let fileId = href;
+    async listRecursive(prefix) {
+        const results = [];
+        const queue = [prefix];
+        const visited = new Set();
+        let guard = 0;
+
+        while (queue.length > 0 && results.length < 50000 && guard < 5000) {
+            const dir = queue.shift();
+            const dirKey = String(dir || '').replace(/\/+$/, '');
+            if (visited.has(dirKey)) continue;
+            visited.add(dirKey);
+            guard++;
+
+            let response;
             try {
-                const endpointPath = new URL(this.endpoint).pathname;
-                if (endpointPath && endpointPath !== '/' && fileId.includes(endpointPath)) {
-                    fileId = fileId.substring(fileId.indexOf(endpointPath) + endpointPath.length);
-                }
-            } catch (e) {}
-            
-            if (fileId.startsWith('/')) fileId = fileId.substring(1);
-
-            if (prefix && !fileId.startsWith(prefix) && !fileId.startsWith(decodeURIComponent(prefix))) {
-                continue;
+                response = await this.propfind(dirKey, '1');
+            } catch (e) {
+                if (e.status === 404) continue;
+                throw e;
             }
+            if (response.status === 404) continue;
 
-            if (fileId) {
-                files.push({
-                    fileId: fileId,
-                    size: size,
-                    updatedAt: updatedAt
-                });
+            for (const item of this.parsePropfindResponse(response.text)) {
+                const key = item.key.replace(/\/+$/, '');
+                if (!key) continue;
+                if (prefix && !key.startsWith(prefix)) continue;
+
+                if (item.isCollection) {
+                    if (key !== dirKey) queue.push(key);
+                } else {
+                    results.push({ fileId: key, size: item.size, updatedAt: item.updatedAt });
+                }
             }
         }
-        return files;
+        return results;
     }
 }

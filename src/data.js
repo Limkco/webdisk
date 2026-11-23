@@ -58,19 +58,124 @@ function formatSize(bytes) {
     return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
 }
 
+// =================================================================================
+// 通用校验：安全的文件/文件夹名
+// - 禁止路径分隔符、控制字符、Windows 保留字符、"." / ".."
+// - 统一 NFC，去掉首尾空白，限制长度
+// =================================================================================
+const MAX_NAME_LENGTH = 200;
+const SQL_CHUNK_SIZE = 500;
+
+function chunkArray(items, size = SQL_CHUNK_SIZE) {
+    const out = [];
+    for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
+    return out;
+}
+
+export function sanitizeName(name) {
+    if (typeof name !== 'string') return null;
+
+    let value = name.normalize('NFC').replace(/[\u0000-\u001f\u007f]/g, '').trim();
+    // 路径分隔符与平台非法字符统一替换，避免存储 Key / ZIP 路径穿越
+    value = value.replace(/[\\/:*?"<>|]/g, '_');
+    value = value.replace(/\s+/g, ' ').trim();
+    value = value.replace(/^\.+$/, '_');
+
+    if (value.length > MAX_NAME_LENGTH) {
+        const dot = value.lastIndexOf('.');
+        const ext = dot > 0 ? value.slice(dot) : '';
+        value = value.slice(0, MAX_NAME_LENGTH - ext.length) + ext;
+    }
+
+    if (!value || value === '.' || value === '..') return null;
+    return value;
+}
+
+// 返回“最近的已锁定祖先目录”（含自身），用于统一访问控制。
+// 使用单条递归 CTE + 深度上限，避免脏数据形成环时无限递归。
+export async function findLockedAncestor(db, folderId, userId, maxDepth = 100) {
+    if (!folderId) return null;
+    return await db.get(
+        `
+        WITH RECURSIVE chain(id, parent_id, password, name, depth) AS (
+            SELECT id, parent_id, password, name, 0
+            FROM folders WHERE id = ? AND user_id = ?
+            UNION ALL
+            SELECT f.id, f.parent_id, f.password, f.name, chain.depth + 1
+            FROM folders f
+            JOIN chain ON f.id = chain.parent_id
+            WHERE f.user_id = ? AND chain.depth < ?
+        )
+        SELECT id, name FROM chain
+        WHERE password IS NOT NULL AND password != ''
+        ORDER BY depth ASC
+        LIMIT 1
+        `,
+        [folderId, userId, userId, maxDepth]
+    );
+}
+
+// 判断 nodeId 是否位于 ancestorId 的子树中（用于阻止把目录移动到自己的子孙里）
+export async function isDescendant(db, ancestorId, nodeId, userId, maxDepth = 100) {
+    if (!ancestorId || !nodeId) return false;
+    if (Number(ancestorId) === Number(nodeId)) return true;
+
+    const row = await db.get(
+        `
+        WITH RECURSIVE chain(id, parent_id, depth) AS (
+            SELECT id, parent_id, 0 FROM folders WHERE id = ? AND user_id = ?
+            UNION ALL
+            SELECT f.id, f.parent_id, chain.depth + 1
+            FROM folders f
+            JOIN chain ON f.id = chain.parent_id
+            WHERE f.user_id = ? AND chain.depth < ?
+        )
+        SELECT 1 AS found FROM chain WHERE id = ? LIMIT 1
+        `,
+        [nodeId, userId, userId, maxDepth, ancestorId]
+    );
+    return !!row;
+}
+
+// 检查一组目录（含全部子孙）中是否存在受密码保护的目录。
+// 删除 / 移动 / 合并前必须调用，避免绕过子目录锁。
+export async function findLockedDescendantName(db, folderIds, userId, maxDepth = 100) {
+    for (const folderId of (folderIds || [])) {
+        if (!folderId) continue;
+        const row = await db.get(
+            `
+            WITH RECURSIVE sub(id, parent_id, password, name, depth) AS (
+                SELECT id, parent_id, password, name, 0
+                FROM folders WHERE id = ? AND user_id = ?
+                UNION ALL
+                SELECT f.id, f.parent_id, f.password, f.name, sub.depth + 1
+                FROM folders f
+                JOIN sub ON f.parent_id = sub.id
+                WHERE f.user_id = ? AND sub.depth < ?
+            )
+            SELECT name FROM sub
+            WHERE password IS NOT NULL AND password != ''
+            LIMIT 1
+            `,
+            [folderId, userId, userId, maxDepth]
+        );
+        if (row) return row.name;
+    }
+    return null;
+}
+
 // 处理因“软删除”文件导致的唯一约束冲突
 async function handleTrashConflict(db, table, nameCol, parentCol, nameVal, parentVal, userId) {
+    const idCol = table === 'files' ? 'message_id' : 'id';
     const row = await db.get(
-        `SELECT id, message_id FROM ${table} WHERE ${nameCol} = ? AND ${parentCol} = ? AND user_id = ? AND deleted_at IS NOT NULL`,
+        `SELECT ${idCol} AS pk FROM ${table} WHERE ${nameCol} = ? AND ${parentCol} = ? AND user_id = ? AND deleted_at IS NOT NULL`,
         [nameVal, parentVal, userId]
     );
-    
+
     if (row) {
-        const trashName = `${nameVal}_deleted_${Date.now()}_${Math.floor(Math.random()*1000)}`;
-        const idCol = table === 'files' ? 'message_id' : 'id';
-        const idVal = table === 'files' ? row.message_id : row.id;
-        await db.run(`UPDATE ${table} SET ${nameCol} = ? WHERE ${idCol} = ?`, [trashName, idVal]);
-        return true; 
+        const trashName = `${nameVal}_deleted_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+        await db.run(`UPDATE ${table} SET ${nameCol} = ? WHERE ${idCol} = ?`, [trashName, row.pk]);
+        return true;
     }
     return false; 
 }
@@ -113,6 +218,44 @@ export async function deleteUser(db, userId) {
     const sql = `DELETE FROM users WHERE id = ? AND is_admin = 0`;
     const result = await db.run(sql, [userId]);
     return { success: true, changes: result.meta.changes };
+}
+
+export async function deleteAuthTokensForUser(db, userId, exceptToken = null) {
+    if (exceptToken) {
+        await db.run('DELETE FROM auth_tokens WHERE user_id = ? AND token != ?', [userId, exceptToken]);
+    } else {
+        await db.run('DELETE FROM auth_tokens WHERE user_id = ?', [userId]);
+    }
+    return { success: true };
+}
+
+// 删除用户及其全部数据（先清理存储对象，再删除数据库行）
+export async function deleteUserWithData(db, storage, userId) {
+    const user = await findUserById(db, userId);
+    if (!user) throw new Error('用户不存在');
+    if (user.is_admin) throw new Error('不能删除管理员账号');
+
+    const files = await db.all(
+        `SELECT ${SAFE_SELECT_MESSAGE_ID}, file_id, tg_message_id FROM files WHERE user_id = ?`,
+        [userId]
+    );
+    const folders = await db.all(`SELECT id FROM folders WHERE user_id = ?`, [userId]);
+
+    if (storage && storage.remove && files.length > 0) {
+        try {
+            await storage.remove(files, folders, userId);
+        } catch (e) {
+            // 存储清理失败不阻断数据库清理，但记录日志
+            console.error('删除用户时清理存储失败:', e);
+        }
+    }
+
+    await db.run(`DELETE FROM files WHERE user_id = ?`, [userId]);
+    await db.run(`DELETE FROM folders WHERE user_id = ?`, [userId]);
+    await db.run(`DELETE FROM auth_tokens WHERE user_id = ?`, [userId]);
+    await db.run(`DELETE FROM users WHERE id = ?`, [userId]);
+
+    return { success: true, deletedFiles: files.length, deletedFolders: folders.length };
 }
 
 // =================================================================================
@@ -167,9 +310,13 @@ export async function listAllUsersWithQuota(db) {
 }
 
 export async function setMaxStorageForUser(db, userId, maxBytes) {
-    const sql = `UPDATE users SET max_storage_bytes = ? WHERE id = ? AND is_admin = 0`; 
-    const result = await db.run(sql, [maxBytes, userId]);
-    return { success: true, changes: result.meta.changes };
+    const value = Number(maxBytes);
+    if (!Number.isFinite(value) || value < 0) {
+        throw new Error('配额必须是非负数字（0 表示无限制）');
+    }
+    const sql = `UPDATE users SET max_storage_bytes = ? WHERE id = ?`;
+    const result = await db.run(sql, [Math.floor(value), userId]);
+    return { success: result.meta.changes > 0, changes: result.meta.changes };
 }
 
 // =================================================================================
@@ -177,19 +324,21 @@ export async function setMaxStorageForUser(db, userId, maxBytes) {
 // =================================================================================
 
 export async function addFile(db, fileData, folderId = 1, userId, storageType) {
-    const { message_id, fileName, mimetype, file_id, thumb_file_id, tg_message_id, date, size } = fileData;
+    const { message_id, mimetype, file_id, thumb_file_id, tg_message_id, date, size } = fileData;
+    const fileName = sanitizeName(fileData.fileName);
+    if (!fileName) throw new Error('文件名无效');
     
     const sql = `INSERT INTO files (message_id, fileName, mimetype, file_id, thumb_file_id, tg_message_id, date, size, folder_id, user_id, storage_type, is_deleted)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`;
     
     try {
-        const result = await db.run(sql, [message_id, fileName, mimetype, file_id, thumb_file_id, tg_message_id || null, date, size, folderId, userId, storageType]);
+        const result = await db.run(sql, [message_id, fileName, mimetype, file_id, thumb_file_id ?? null, tg_message_id ?? null, date, size, folderId, userId, storageType]);
         return { success: true, id: result.meta.last_row_id || 0, fileId: message_id };
     } catch (err) {
         if (err.message && err.message.includes('UNIQUE')) {
             const resolved = await handleTrashConflict(db, 'files', 'fileName', 'folder_id', fileName, folderId, userId);
             if (resolved) {
-                const retryResult = await db.run(sql, [message_id, fileName, mimetype, file_id, thumb_file_id, tg_message_id || null, date, size, folderId, userId, storageType]);
+                const retryResult = await db.run(sql, [message_id, fileName, mimetype, file_id, thumb_file_id ?? null, tg_message_id ?? null, date, size, folderId, userId, storageType]);
                 return { success: true, id: retryResult.meta.last_row_id || 0, fileId: message_id };
             }
         }
@@ -198,6 +347,10 @@ export async function addFile(db, fileData, folderId = 1, userId, storageType) {
 }
 
 export async function updateFile(db, fileId, updates, userId) {
+    if (updates && updates.fileName !== undefined) {
+        updates = { ...updates, fileName: sanitizeName(updates.fileName) };
+        if (!updates.fileName) throw new Error('文件名无效');
+    }
     const fields = []; const values = [];
     const validKeys = ['fileName', 'mimetype', 'file_id', 'thumb_file_id', 'tg_message_id', 'size', 'date', 'message_id'];
     for (const key in updates) {
@@ -218,9 +371,13 @@ export async function updateFile(db, fileId, updates, userId) {
 
 export async function getFilesByIds(db, messageIds, userId) {
     if (!messageIds || messageIds.length === 0) return [];
-    const placeholders = messageIds.map(() => '?').join(',');
-    const sql = `SELECT ${SAFE_SELECT_MESSAGE_ID}, ${ALL_FILE_COLUMNS} FROM files WHERE message_id IN (${placeholders}) AND user_id = ?`;
-    return await db.all(sql, [...messageIds, userId]);
+    const results = [];
+    for (const chunk of chunkArray(messageIds)) {
+        const placeholders = chunk.map(() => '?').join(',');
+        const sql = `SELECT ${SAFE_SELECT_MESSAGE_ID}, ${ALL_FILE_COLUMNS} FROM files WHERE message_id IN (${placeholders}) AND user_id = ?`;
+        results.push(...await db.all(sql, [...chunk, userId]));
+    }
+    return results;
 }
 
 export async function checkFileExist(db, folderId, fileName, userId) {
@@ -236,6 +393,12 @@ export async function checkFileExist(db, folderId, fileName, userId) {
 // =================================================================================
 
 export async function createFolder(db, name, parentId, userId) {
+    // 根目录在数据库中以 "/" 作为名称，不能走 sanitizeName（会变成 "_"）
+    if (name !== '/') {
+        name = sanitizeName(name);
+        if (!name) throw new Error('文件夹名称无效');
+    }
+
     const sql = `INSERT INTO folders (name, parent_id, user_id, is_deleted) VALUES (?, ?, ?, 0)`;
     try {
         const result = await db.run(sql, [name, parentId, userId]);
@@ -271,12 +434,15 @@ export async function createFolder(db, name, parentId, userId) {
 }
 
 export async function getFolder(db, folderId, userId) {
-    return await db.get("SELECT * FROM folders WHERE id = ? AND user_id = ?", [folderId, userId]);
+    return await db.get(
+        "SELECT * FROM folders WHERE id = ? AND user_id = ? AND is_deleted = 0 AND deleted_at IS NULL",
+        [folderId, userId]
+    );
 }
 
 export async function getFolderContents(db, folderId, userId) {
-    const sqlFolders = `SELECT id, name, parent_id, 'folder' as type, (password IS NOT NULL AND password != '') as is_locked FROM folders WHERE parent_id = ? AND user_id = ? AND deleted_at IS NULL ORDER BY name ASC`;
-    const sqlFiles = `SELECT ${SAFE_SELECT_MESSAGE_ID}, ${ALL_FILE_COLUMNS}, ${SAFE_SELECT_ID_AS_TEXT}, fileName as name, 'file' as type FROM files WHERE folder_id = ? AND user_id = ? AND deleted_at IS NULL ORDER BY fileName ASC`;
+    const sqlFolders = `SELECT id, name, parent_id, 'folder' as type, (password IS NOT NULL AND password != '') as is_locked FROM folders WHERE parent_id = ? AND user_id = ? AND is_deleted = 0 AND deleted_at IS NULL ORDER BY name ASC`;
+    const sqlFiles = `SELECT ${SAFE_SELECT_MESSAGE_ID}, ${ALL_FILE_COLUMNS}, ${SAFE_SELECT_ID_AS_TEXT}, fileName as name, 'file' as type FROM files WHERE folder_id = ? AND user_id = ? AND is_deleted = 0 AND deleted_at IS NULL ORDER BY fileName ASC`;
     
     const folders = await db.all(sqlFolders, [folderId, userId]);
     const files = await db.all(sqlFiles, [folderId, userId]);
@@ -287,18 +453,59 @@ export async function getFolderContents(db, folderId, userId) {
     };
 }
 
+// 公开分享使用的字段白名单（绝不返回 user_id / file_id / tg_message_id 等内部字段）
+export async function getPublicFolderContents(db, folderId, userId) {
+    const sqlFolders = `
+        SELECT id, name, 'folder' as type
+        FROM folders
+        WHERE parent_id = ? AND user_id = ? AND deleted_at IS NULL AND is_deleted = 0
+          AND (password IS NULL OR password = '')
+        ORDER BY name ASC
+    `;
+    const sqlFiles = `
+        SELECT CAST(message_id AS TEXT) AS id,
+               fileName,
+               fileName AS name,
+               mimetype,
+               size,
+               date,
+               'file' as type
+        FROM files
+        WHERE folder_id = ? AND user_id = ? AND deleted_at IS NULL AND is_deleted = 0
+        ORDER BY fileName ASC
+    `;
+    const [folders, files] = await Promise.all([
+        db.all(sqlFolders, [folderId, userId]),
+        db.all(sqlFiles, [folderId, userId])
+    ]);
+    return { folders, files };
+}
+
 export async function getRootFolder(db, userId) {
-    return await db.get("SELECT id FROM folders WHERE user_id = ? AND parent_id IS NULL", [userId]);
+    return await db.get(
+        "SELECT id FROM folders WHERE user_id = ? AND parent_id IS NULL AND is_deleted = 0 AND deleted_at IS NULL ORDER BY id ASC LIMIT 1",
+        [userId]
+    );
 }
 
 export async function getFolderPath(db, folderId, userId) {
-    let pathArr = []; let currentId = folderId;
-    while (currentId) {
-        const folder = await db.get("SELECT id, name, parent_id FROM folders WHERE id = ? AND user_id = ?", [currentId, userId]);
-        if (folder) {
-            pathArr.unshift({ id: folder.id, name: folder.name, encrypted_id: encrypt ? encrypt(folder.id) : folder.id });
-            currentId = folder.parent_id;
-        } else { break; }
+    const pathArr = [];
+    const visited = new Set();
+    let currentId = folderId;
+    let depth = 0;
+
+    while (currentId && depth < 100 && !visited.has(currentId)) {
+        visited.add(currentId);
+        depth++;
+
+        const folder = await db.get(
+            "SELECT id, name, parent_id FROM folders WHERE id = ? AND user_id = ?",
+            [currentId, userId]
+        );
+        if (!folder) break;
+
+        pathArr.unshift({ id: folder.id, name: folder.name, encrypted_id: encrypt ? encrypt(folder.id) : folder.id });
+        currentId = folder.parent_id;
     }
     return pathArr;
 }
@@ -311,12 +518,13 @@ export async function isFolderPathLocked(db, folderId, userId) {
     if (!folderId) return false;
     const row = await db.get(
         `
-        WITH RECURSIVE anc(id, parent_id, is_locked) AS (
-            SELECT id, parent_id, (password IS NOT NULL AND password != '') as is_locked
+        WITH RECURSIVE anc(id, parent_id, is_locked, depth) AS (
+            SELECT id, parent_id, (password IS NOT NULL AND password != '') as is_locked, 0
             FROM folders WHERE id = ? AND user_id = ?
             UNION ALL
-            SELECT f.id, f.parent_id, (f.password IS NOT NULL AND f.password != '')
-            FROM folders f JOIN anc ON f.id = anc.parent_id WHERE f.user_id = ?
+            SELECT f.id, f.parent_id, (f.password IS NOT NULL AND f.password != ''), anc.depth + 1
+            FROM folders f JOIN anc ON f.id = anc.parent_id
+            WHERE f.user_id = ? AND anc.depth < 100
         )
         SELECT 1 AS locked FROM anc WHERE is_locked = 1 LIMIT 1
         `,
@@ -351,26 +559,28 @@ export async function getAllFolders(db, userId) {
 export async function searchItems(db, query, userId) {
     const searchQuery = `%${query}%`;
     const baseQuery = `
-        WITH RECURSIVE folder_ancestry(id, parent_id, is_locked, is_deleted) AS (
-            SELECT id, parent_id, (password IS NOT NULL AND password != '') as is_locked, is_deleted
+        WITH RECURSIVE folder_ancestry(id, parent_id, is_locked, is_deleted, depth) AS (
+            SELECT id, parent_id, (password IS NOT NULL AND password != '') as is_locked, is_deleted, 0
             FROM folders WHERE user_id = ?
             UNION ALL
-            SELECT fa.id, f.parent_id, (fa.is_locked OR (f.password IS NOT NULL AND f.password != '')), (fa.is_deleted OR f.is_deleted)
-            FROM folders f JOIN folder_ancestry fa ON f.id = fa.parent_id WHERE f.user_id = ?
+            SELECT fa.id, f.parent_id, (fa.is_locked OR (f.password IS NOT NULL AND f.password != '')), (fa.is_deleted OR f.is_deleted), fa.depth + 1
+            FROM folders f JOIN folder_ancestry fa ON f.id = fa.parent_id WHERE f.user_id = ? AND fa.depth < 100
         ),
         folder_status AS ( SELECT id, MAX(is_locked) as is_path_locked, MAX(is_deleted) as is_path_deleted FROM folder_ancestry GROUP BY id )
     `;
     const sqlFiles = baseQuery + `
         SELECT ${SAFE_SELECT_MESSAGE_ID}, ${ALL_FILE_COLUMNS}, ${SAFE_SELECT_ID_AS_TEXT}, f.fileName as name, 'file' as type
         FROM files f JOIN folder_status fs ON f.folder_id = fs.id
-        WHERE f.fileName LIKE ? AND f.user_id = ? AND fs.is_path_locked = 0 
+        WHERE f.fileName LIKE ? AND f.user_id = ? AND fs.is_path_locked = 0
+        AND fs.is_path_deleted = 0
         AND f.deleted_at IS NULL
         ORDER BY f.date DESC;
     `;
     const sqlFolders = baseQuery + `
         SELECT f.id, f.name, f.parent_id, 'folder' as type, (f.password IS NOT NULL AND f.password != '') as is_locked
         FROM folders f JOIN folder_status fs ON f.id = fs.id
-        WHERE f.name LIKE ? AND f.user_id = ? AND fs.is_path_locked = 0 
+        WHERE f.name LIKE ? AND f.user_id = ? AND fs.is_path_locked = 0
+        AND fs.is_path_deleted = 0
         AND f.deleted_at IS NULL
         AND f.parent_id IS NOT NULL
         ORDER BY f.name ASC;
@@ -391,15 +601,32 @@ export async function unifiedDelete(db, storage, itemId, itemType, userId, expli
     } else if (itemType === 'folder' && itemId) {
         checkIds = [itemId];
     }
-    
+
     if (checkIds.length > 0) {
-        const placeholders = checkIds.map(() => '?').join(',');
-        const locked = await db.all(
-            `SELECT name FROM folders WHERE id IN (${placeholders}) AND password IS NOT NULL AND password != '' AND user_id = ?`,
-            [...checkIds, userId]
-        );
-        if (locked.length > 0) {
-             throw new Error(`文件夹 "${locked[0].name}" 已加密保护，无法永久删除。请先移除密码。`);
+        for (const folderId of checkIds) {
+            const ancestor = await findLockedAncestor(db, folderId, userId);
+            if (ancestor) {
+                throw new Error(`文件夹 "${ancestor.name}" 已加密保护，无法永久删除。请先移除密码。`);
+            }
+        }
+        const lockedName = await findLockedDescendantName(db, checkIds, userId);
+        if (lockedName) {
+            throw new Error(`文件夹 "${lockedName}" 已加密保护，无法永久删除。请先移除密码。`);
+        }
+    }
+
+    if (explicitFileIds && explicitFileIds.length > 0) {
+        for (const chunk of chunkArray(explicitFileIds)) {
+            const placeholders = chunk.map(() => '?').join(',');
+            const rows = await db.all(
+                `SELECT fileName, folder_id FROM files WHERE message_id IN (${placeholders}) AND user_id = ?`,
+                [...chunk, userId]
+            );
+            for (const row of rows) {
+                if (row.folder_id && await isFolderPathLocked(db, row.folder_id, userId)) {
+                    throw new Error(`文件 "${row.fileName}" 位于已加密目录，无法永久删除。`);
+                }
+            }
         }
     }
 
@@ -435,15 +662,20 @@ export async function unifiedDelete(db, storage, itemId, itemType, userId, expli
 
 export async function getFolderDeletionData(db, folderId, userId) {
     let filesToDelete = []; let foldersToDeleteIds = [folderId];
-    async function findContentsRecursive(currentFolderId) {
+    const visited = new Set();
+    async function findContentsRecursive(currentFolderId, depth = 0) {
+        if (!currentFolderId || visited.has(currentFolderId) || depth > 100) return;
+        visited.add(currentFolderId);
+
         const sqlFiles = `SELECT ${SAFE_SELECT_MESSAGE_ID}, ${ALL_FILE_COLUMNS} FROM files WHERE folder_id = ? AND user_id = ?`;
         const files = await db.all(sqlFiles, [currentFolderId, userId]);
         filesToDelete.push(...files);
         const sqlFolders = `SELECT id FROM folders WHERE parent_id = ? AND user_id = ?`;
         const subFolders = await db.all(sqlFolders, [currentFolderId, userId]);
         for (const subFolder of subFolders) {
+            if (visited.has(subFolder.id)) continue;
             foldersToDeleteIds.push(subFolder.id);
-            await findContentsRecursive(subFolder.id);
+            await findContentsRecursive(subFolder.id, depth + 1);
         }
     }
     await findContentsRecursive(folderId);
@@ -453,26 +685,48 @@ export async function getFolderDeletionData(db, folderId, userId) {
 
 export async function executeDeletion(db, fileIds, folderIds, userId) {
     if (fileIds.length === 0 && folderIds.length === 0) return { success: true };
-    if (fileIds.length > 0) {
-        const place = fileIds.map(() => '?').join(',');
-        await db.run(`DELETE FROM files WHERE message_id IN (${place}) AND user_id = ?`, [...fileIds, userId]);
+
+    for (const chunk of chunkArray(fileIds)) {
+        const place = chunk.map(() => '?').join(',');
+        await db.run(`DELETE FROM files WHERE message_id IN (${place}) AND user_id = ?`, [...chunk, userId]);
     }
-    if (folderIds.length > 0) {
-        const place = Array.from(new Set(folderIds)).map(() => '?').join(',');
-        await db.run(`DELETE FROM folders WHERE id IN (${place}) AND user_id = ?`, [...new Set(folderIds), userId]);
+
+    const uniqueFolderIds = Array.from(new Set(folderIds));
+    for (const chunk of chunkArray(uniqueFolderIds)) {
+        const place = chunk.map(() => '?').join(',');
+        await db.run(`DELETE FROM folders WHERE id IN (${place}) AND user_id = ?`, [...chunk, userId]);
     }
     return { success: true };
 }
 
 export async function softDeleteItems(db, fileIds = [], folderIds = [], userId) {
     if (folderIds && folderIds.length > 0) {
-        const placeholders = folderIds.map(() => '?').join(',');
-        const locked = await db.all(
-            `SELECT name FROM folders WHERE id IN (${placeholders}) AND password IS NOT NULL AND password != '' AND user_id = ?`,
-            [...folderIds, userId]
-        );
-        if (locked.length > 0) {
-            throw new Error(`文件夹 "${locked[0].name}" 已加密保护，无法删除。请先移除密码（解密）。`);
+        // 祖先目录被锁定 → 不允许删除（避免删除加密目录内的内容）
+        for (const folderId of folderIds) {
+            const ancestor = await findLockedAncestor(db, folderId, userId);
+            if (ancestor) {
+                throw new Error(`文件夹 "${ancestor.name}" 已加密保护，无法删除。请先移除密码（解密）。`);
+            }
+        }
+        // 子树中存在锁定目录 → 同样不允许
+        const lockedName = await findLockedDescendantName(db, folderIds, userId);
+        if (lockedName) {
+            throw new Error(`文件夹 "${lockedName}" 已加密保护，无法删除。请先移除密码（解密）。`);
+        }
+    }
+
+    if (fileIds && fileIds.length > 0) {
+        for (const chunk of chunkArray(fileIds)) {
+            const placeholders = chunk.map(() => '?').join(',');
+            const rows = await db.all(
+                `SELECT fileName, folder_id FROM files WHERE message_id IN (${placeholders}) AND user_id = ? AND is_deleted = 0`,
+                [...chunk, userId]
+            );
+            for (const row of rows) {
+                if (row.folder_id && await isFolderPathLocked(db, row.folder_id, userId)) {
+                    throw new Error(`文件 "${row.fileName}" 位于已加密目录，无法删除。`);
+                }
+            }
         }
     }
 
@@ -491,13 +745,22 @@ export async function softDeleteItems(db, fileIds = [], folderIds = [], userId) 
     const finalFileIds = Array.from(targetFileIds);
     const finalFolderIds = Array.from(targetFolderIds);
 
+    // 软删除时同步撤销分享：避免“已删除文件仍可通过旧链接下载”
     if (finalFileIds.length > 0) {
         const place = finalFileIds.map(() => '?').join(',');
-        await db.run(`UPDATE files SET is_deleted = 1, deleted_at = ? WHERE message_id IN (${place}) AND user_id = ?`, [now, ...finalFileIds, userId]);
+        await db.run(
+            `UPDATE files SET is_deleted = 1, deleted_at = ?, share_token = NULL, share_expires_at = NULL, share_password = NULL
+             WHERE message_id IN (${place}) AND user_id = ?`,
+            [now, ...finalFileIds, userId]
+        );
     }
     if (finalFolderIds.length > 0) {
         const place = finalFolderIds.map(() => '?').join(',');
-        await db.run(`UPDATE folders SET is_deleted = 1, deleted_at = ? WHERE id IN (${place}) AND user_id = ?`, [now, ...finalFolderIds, userId]);
+        await db.run(
+            `UPDATE folders SET is_deleted = 1, deleted_at = ?, share_token = NULL, share_expires_at = NULL, share_password = NULL
+             WHERE id IN (${place}) AND user_id = ?`,
+            [now, ...finalFolderIds, userId]
+        );
     }
     return { success: true };
 }
@@ -505,7 +768,8 @@ export async function softDeleteItems(db, fileIds = [], folderIds = [], userId) 
 // ---------------------------------------------------------------------------------
 // 递归合并函数 (Internal Helper)
 // ---------------------------------------------------------------------------------
-async function mergeFolders(db, sourceId, targetId, userId, conflictMode) {
+async function mergeFolders(db, sourceId, targetId, userId, conflictMode, depth = 0) {
+    if (depth > 100 || sourceId === targetId) return;
     // 1. 合并文件
     const files = await db.all(`SELECT ${SAFE_SELECT_MESSAGE_ID}, fileName FROM files WHERE folder_id = ? AND user_id = ? AND deleted_at IS NULL`, [sourceId, userId]);
     
@@ -543,13 +807,13 @@ async function mergeFolders(db, sourceId, targetId, userId, conflictMode) {
         
         if (existing) {
             if (conflictMode === 'overwrite') {
-                await mergeFolders(db, folder.id, existing.id, userId, conflictMode);
-                
+                await mergeFolders(db, folder.id, existing.id, userId, conflictMode, depth + 1);
+
                 const remainingFiles = await db.get(`SELECT 1 FROM files WHERE folder_id = ? AND deleted_at IS NULL LIMIT 1`, [folder.id]);
                 const remainingFolders = await db.get(`SELECT 1 FROM folders WHERE parent_id = ? AND deleted_at IS NULL LIMIT 1`, [folder.id]);
                 
                 if (!remainingFiles && !remainingFolders) {
-                    await db.run(`DELETE FROM folders WHERE id = ?`, [folder.id]);
+                    await db.run(`DELETE FROM folders WHERE id = ? AND user_id = ?`, [folder.id, userId]);
                 }
             } else if (conflictMode === 'rename') {
                 const newName = await getUniqueName(db, targetId, folder.name, userId, 'folder');
@@ -573,15 +837,31 @@ async function mergeFolders(db, sourceId, targetId, userId, conflictMode) {
 // =================================================================================
 
 export async function moveItems(db, storage, fileIds = [], folderIds = [], targetFolderId, userId, conflictMode = 'rename') {
+    const targetId = parseInt(targetFolderId, 10);
+    if (!Number.isInteger(targetId)) throw new Error('无效的目标文件夹');
+
+    const target = await db.get(
+        "SELECT id FROM folders WHERE id = ? AND user_id = ? AND is_deleted = 0 AND deleted_at IS NULL",
+        [targetId, userId]
+    );
+    if (!target) throw new Error('目标文件夹不存在');
+
     // 1. 处理文件移动
     for (const fileId of fileIds) {
-        const file = await db.get("SELECT fileName, folder_id FROM files WHERE message_id = ? AND user_id = ?", [fileId, userId]);
-        if (!file || file.folder_id == targetFolderId) continue;
+        const file = await db.get(
+            "SELECT fileName, folder_id FROM files WHERE message_id = ? AND user_id = ? AND is_deleted = 0",
+            [fileId, userId]
+        );
+        if (!file) throw new Error('文件不存在或无权访问');
+        if (file.folder_id == targetId) continue;
+        if (await isFolderPathLocked(db, file.folder_id, userId)) {
+            throw new Error(`文件 "${file.fileName}" 位于已加密目录，无法移动`);
+        }
 
         let finalName = file.fileName;
         const existing = await db.get(
-            "SELECT message_id, fileName FROM files WHERE folder_id = ? AND fileName = ? AND user_id = ? AND deleted_at IS NULL", 
-            [targetFolderId, file.fileName, userId]
+            "SELECT message_id, fileName FROM files WHERE folder_id = ? AND fileName = ? AND user_id = ? AND deleted_at IS NULL",
+            [targetId, file.fileName, userId]
         );
 
         if (existing) {
@@ -592,16 +872,16 @@ export async function moveItems(db, storage, fileIds = [], folderIds = [], targe
             } else if (conflictMode === 'skip') {
                 continue; 
             } else {
-                finalName = await getUniqueName(db, targetFolderId, file.fileName, userId, 'file');
+                finalName = await getUniqueName(db, targetId, file.fileName, userId, 'file');
             }
         }
         
         try {
-            await db.run("UPDATE files SET folder_id = ?, fileName = ? WHERE message_id = ? AND user_id = ?", [targetFolderId, finalName, fileId, userId]);
+            await db.run("UPDATE files SET folder_id = ?, fileName = ? WHERE message_id = ? AND user_id = ?", [targetId, finalName, fileId, userId]);
         } catch (err) {
             if (err.message && err.message.includes('UNIQUE')) {
-                 const resolved = await handleTrashConflict(db, 'files', 'fileName', 'folder_id', finalName, targetFolderId, userId);
-                 if (resolved) await db.run("UPDATE files SET folder_id = ?, fileName = ? WHERE message_id = ? AND user_id = ?", [targetFolderId, finalName, fileId, userId]);
+                 const resolved = await handleTrashConflict(db, 'files', 'fileName', 'folder_id', finalName, targetId, userId);
+                 if (resolved) await db.run("UPDATE files SET folder_id = ?, fileName = ? WHERE message_id = ? AND user_id = ?", [targetId, finalName, fileId, userId]);
                  else throw err;
             } else throw err;
         }
@@ -609,13 +889,29 @@ export async function moveItems(db, storage, fileIds = [], folderIds = [], targe
 
     // 2. 处理文件夹移动
     for (const folderId of folderIds) {
-        if (folderId === targetFolderId) continue; 
-        const folder = await db.get("SELECT name, id FROM folders WHERE id = ? AND user_id = ?", [folderId, userId]);
-        if (!folder) continue;
+        const fid = parseInt(folderId, 10);
+        if (!Number.isInteger(fid)) throw new Error('无效的文件夹');
+        if (fid === targetId) continue;
+
+        const folder = await db.get(
+            "SELECT name, id, password FROM folders WHERE id = ? AND user_id = ? AND is_deleted = 0",
+            [fid, userId]
+        );
+        if (!folder) throw new Error('文件夹不存在或无权访问');
+
+        const sourceAncestor = await findLockedAncestor(db, fid, userId);
+        if (sourceAncestor) {
+            throw new Error(`文件夹 "${sourceAncestor.name}" 已加密，无法移动`);
+        }
+
+        // 阻止把目录移动到自身或自身的子孙目录中（否则会形成环）
+        if (await isDescendant(db, fid, targetId, userId)) {
+            throw new Error(`不能将文件夹 "${folder.name}" 移动到其自身或子目录中`);
+        }
 
         const existingFolder = await db.get(
             "SELECT id, name FROM folders WHERE parent_id = ? AND name = ? AND user_id = ? AND deleted_at IS NULL",
-            [targetFolderId, folder.name, userId]
+            [targetId, folder.name, userId]
         );
 
         if (existingFolder) {
@@ -625,21 +921,21 @@ export async function moveItems(db, storage, fileIds = [], folderIds = [], targe
                 const remainingFiles = await db.get(`SELECT 1 FROM files WHERE folder_id = ? AND deleted_at IS NULL LIMIT 1`, [folderId]);
                 const remainingFolders = await db.get(`SELECT 1 FROM folders WHERE parent_id = ? AND deleted_at IS NULL LIMIT 1`, [folderId]);
                 if (!remainingFiles && !remainingFolders) {
-                    await db.run(`DELETE FROM folders WHERE id = ?`, [folderId]);
+                    await db.run(`DELETE FROM folders WHERE id = ? AND user_id = ?`, [folderId, userId]);
                 }
             } else if (conflictMode === 'skip') {
                 continue; 
             } else {
-                const finalName = await getUniqueName(db, targetFolderId, folder.name, userId, 'folder');
-                await db.run("UPDATE folders SET parent_id = ?, name = ? WHERE id = ? AND user_id = ?", [targetFolderId, finalName, folderId, userId]);
+                const finalName = await getUniqueName(db, targetId, folder.name, userId, 'folder');
+                await db.run("UPDATE folders SET parent_id = ?, name = ? WHERE id = ? AND user_id = ?", [targetId, finalName, folderId, userId]);
             }
         } else {
              try {
-                await db.run("UPDATE folders SET parent_id = ? WHERE id = ? AND user_id = ?", [targetFolderId, folderId, userId]);
+                await db.run("UPDATE folders SET parent_id = ? WHERE id = ? AND user_id = ?", [targetId, folderId, userId]);
             } catch (err) {
                 if (err.message && err.message.includes('UNIQUE')) {
-                    const resolved = await handleTrashConflict(db, 'folders', 'name', 'parent_id', folder.name, targetFolderId, userId);
-                    if (resolved) await db.run("UPDATE folders SET parent_id = ? WHERE id = ? AND user_id = ?", [targetFolderId, folderId, userId]);
+                    const resolved = await handleTrashConflict(db, 'folders', 'name', 'parent_id', folder.name, targetId, userId);
+                    if (resolved) await db.run("UPDATE folders SET parent_id = ? WHERE id = ? AND user_id = ?", [targetId, folderId, userId]);
                     else throw err;
                 } else throw err;
             }
@@ -649,7 +945,8 @@ export async function moveItems(db, storage, fileIds = [], folderIds = [], targe
 }
 
 // 递归还原并合并 (Restore & Merge Helper)
-async function restoreAndMergeFolder(db, sourceId, targetId, userId, conflictMode) {
+async function restoreAndMergeFolder(db, sourceId, targetId, userId, conflictMode, depth = 0) {
+    if (depth > 100 || sourceId === targetId) return;
     const files = await db.all(`SELECT ${SAFE_SELECT_MESSAGE_ID}, fileName FROM files WHERE folder_id = ? AND user_id = ?`, [sourceId, userId]); 
     
     for (const file of files) {
@@ -678,8 +975,8 @@ async function restoreAndMergeFolder(db, sourceId, targetId, userId, conflictMod
         
         if (existing) {
              if (conflictMode === 'overwrite') {
-                 await restoreAndMergeFolder(db, folder.id, existing.id, userId, conflictMode);
-                 await db.run(`DELETE FROM folders WHERE id = ?`, [folder.id]);
+                 await restoreAndMergeFolder(db, folder.id, existing.id, userId, conflictMode, depth + 1);
+                 await db.run(`DELETE FROM folders WHERE id = ? AND user_id = ?`, [folder.id, userId]);
              } else if (conflictMode === 'rename') {
                  const newName = await getUniqueName(db, targetId, folder.name, userId, 'folder');
                  await db.run(`UPDATE folders SET is_deleted = 0, deleted_at = NULL, name = ?, parent_id = ? WHERE id = ? AND user_id = ?`, 
@@ -693,12 +990,14 @@ async function restoreAndMergeFolder(db, sourceId, targetId, userId, conflictMod
     }
 }
 
-async function cascadeRestore(db, folderId, userId) {
+async function cascadeRestore(db, folderId, userId, depth = 0) {
+    if (depth > 100) return;
     await db.run(`UPDATE files SET is_deleted = 0, deleted_at = NULL WHERE folder_id = ? AND user_id = ?`, [folderId, userId]);
     const subs = await db.all(`SELECT id FROM folders WHERE parent_id = ? AND user_id = ?`, [folderId, userId]);
-    for(const sub of subs) {
+    for (const sub of subs) {
+        if (sub.id === folderId) continue;
         await db.run(`UPDATE folders SET is_deleted = 0, deleted_at = NULL WHERE id = ? AND user_id = ?`, [sub.id, userId]);
-        await cascadeRestore(db, sub.id, userId);
+        await cascadeRestore(db, sub.id, userId, depth + 1);
     }
 }
 
@@ -741,7 +1040,7 @@ export async function checkRestoreConflicts(db, fileIds = [], folderIds = [], us
 
         let targetFolderId = file.folder_id;
         if (targetFolderId) {
-            const parent = await db.get("SELECT is_deleted FROM folders WHERE id = ?", [targetFolderId]);
+            const parent = await db.get("SELECT is_deleted FROM folders WHERE id = ? AND user_id = ?", [targetFolderId, userId]);
             if (!parent || parent.is_deleted) {
                 targetFolderId = rootId;
             }
@@ -767,12 +1066,13 @@ export async function restoreItems(db, storage, fileIds = [], folderIds = [], us
         if (!folder) continue;
 
         let targetParentId = folder.parent_id;
-        if (targetParentId) {
-             const parent = await db.get("SELECT is_deleted FROM folders WHERE id = ?", [targetParentId]);
-             if (!parent || parent.is_deleted) {
-                 const root = await getRootFolder(db, userId);
-                 targetParentId = root.id;
-             }
+        const parent = targetParentId
+            ? await db.get("SELECT is_deleted FROM folders WHERE id = ? AND user_id = ?", [targetParentId, userId])
+            : null;
+        if (!targetParentId || !parent || parent.is_deleted) {
+            const root = await getRootFolder(db, userId);
+            if (!root) throw new Error('根目录不存在，无法还原');
+            targetParentId = root.id;
         }
 
         const existingFolder = await db.get(
@@ -783,7 +1083,7 @@ export async function restoreItems(db, storage, fileIds = [], folderIds = [], us
         if (existingFolder) {
             if (conflictMode === 'overwrite') {
                 await restoreAndMergeFolder(db, id, existingFolder.id, userId, conflictMode);
-                await db.run(`DELETE FROM folders WHERE id = ?`, [id]);
+                await db.run(`DELETE FROM folders WHERE id = ? AND user_id = ?`, [id, userId]);
             } else if (conflictMode === 'skip') {
                 continue; 
             } else {
@@ -812,42 +1112,43 @@ export async function restoreItems(db, storage, fileIds = [], folderIds = [], us
         if (!file) continue;
 
         let targetFolderId = file.folder_id;
-        if (targetFolderId) {
-             const parent = await db.get("SELECT is_deleted FROM folders WHERE id = ?", [targetFolderId]);
-             if (!parent || parent.is_deleted) {
-                 const root = await getRootFolder(db, userId);
-                 targetFolderId = root.id;
-             }
+        const parent = targetFolderId
+            ? await db.get("SELECT is_deleted FROM folders WHERE id = ? AND user_id = ?", [targetFolderId, userId])
+            : null;
+        if (!targetFolderId || !parent || parent.is_deleted) {
+            const root = await getRootFolder(db, userId);
+            if (!root) throw new Error('根目录不存在，无法还原');
+            targetFolderId = root.id;
         }
 
         const existingFile = await db.get(
-            "SELECT message_id, fileName FROM files WHERE folder_id = ? AND fileName = ? AND user_id = ? AND deleted_at IS NULL", 
+            "SELECT message_id, fileName FROM files WHERE folder_id = ? AND fileName = ? AND user_id = ? AND deleted_at IS NULL",
             [targetFolderId, file.fileName, userId]
         );
 
         if (existingFile) {
             if (conflictMode === 'overwrite') {
                 const trashName = `${existingFile.fileName}_overwritten_${Date.now()}`;
-                await db.run("UPDATE files SET is_deleted = 1, deleted_at = ?, fileName = ? WHERE message_id = ?", 
-                    [Date.now(), trashName, existingFile.message_id]);
-                await db.run("UPDATE files SET is_deleted = 0, deleted_at = NULL, folder_id = ? WHERE message_id = ?", 
-                    [targetFolderId, id]);
+                await db.run("UPDATE files SET is_deleted = 1, deleted_at = ?, fileName = ? WHERE message_id = ? AND user_id = ?",
+                    [Date.now(), trashName, existingFile.message_id, userId]);
+                await db.run("UPDATE files SET is_deleted = 0, deleted_at = NULL, folder_id = ? WHERE message_id = ? AND user_id = ?",
+                    [targetFolderId, id, userId]);
             } else if (conflictMode === 'skip') {
                 continue; 
             } else {
                 const newName = await getUniqueName(db, targetFolderId, file.fileName, userId, 'file');
-                await db.run("UPDATE files SET fileName = ?, folder_id = ?, is_deleted = 0, deleted_at = NULL WHERE message_id = ?", 
-                    [newName, targetFolderId, id]);
+                await db.run("UPDATE files SET fileName = ?, folder_id = ?, is_deleted = 0, deleted_at = NULL WHERE message_id = ? AND user_id = ?",
+                    [newName, targetFolderId, id, userId]);
             }
         } else {
              try {
-                await db.run("UPDATE files SET folder_id = ?, is_deleted = 0, deleted_at = NULL WHERE message_id = ?", 
-                    [targetFolderId, id]);
+                await db.run("UPDATE files SET folder_id = ?, is_deleted = 0, deleted_at = NULL WHERE message_id = ? AND user_id = ?",
+                    [targetFolderId, id, userId]);
              } catch(e) {
                  if (e.message && e.message.includes('UNIQUE')) {
                      await handleTrashConflict(db, 'files', 'fileName', 'folder_id', file.fileName, targetFolderId, userId);
-                     await db.run("UPDATE files SET folder_id = ?, is_deleted = 0, deleted_at = NULL WHERE message_id = ?", 
-                        [targetFolderId, id]);
+                     await db.run("UPDATE files SET folder_id = ?, is_deleted = 0, deleted_at = NULL WHERE message_id = ? AND user_id = ?",
+                        [targetFolderId, id, userId]);
                  } else throw e;
              }
         }
@@ -904,19 +1205,27 @@ export async function emptyTrash(db, storage, userId) {
 // =================================================================================
 
 export async function createShareLink(db, itemId, itemType, expiresIn, userId, password = null, customExpiresAt = null) {
-    const tokenArray = new Uint8Array(8); crypto.getRandomValues(tokenArray);
+    if (!['file', 'folder'].includes(itemType)) throw new Error('无效的分享类型');
+    if (password && typeof password === 'string' && password.length > 128) throw new Error('分享密码过长');
+
+    const tokenArray = new Uint8Array(16); crypto.getRandomValues(tokenArray);
     const token = Array.from(tokenArray).map(b => b.toString(16).padStart(2, '0')).join('');
+
+    const now = Date.now();
+    const hour = 3600000;
+    const day = 24 * hour;
     let expiresAt = null;
+
     if (expiresIn !== '0') {
-        const now = Date.now();
-        if (expiresIn === 'custom' && customExpiresAt) expiresAt = parseInt(customExpiresAt, 10);
-        else {
-            const hour = 3600000; const day = 24 * hour;
-            if (expiresIn === '1h') expiresAt = now + hour;
-            else if (expiresIn === '24h') expiresAt = now + day;
-            else if (expiresIn === '7d') expiresAt = now + 7 * day;
-            else expiresAt = now + day;
-        }
+        if (expiresIn === 'custom' && customExpiresAt) {
+            const parsed = parseInt(customExpiresAt, 10);
+            if (!Number.isFinite(parsed) || parsed <= now) throw new Error('自定义过期时间必须晚于当前时间');
+            if (parsed > now + 365 * day) throw new Error('分享有效期不能超过 1 年');
+            expiresAt = parsed;
+        } else if (expiresIn === '1h') expiresAt = now + hour;
+        else if (expiresIn === '24h') expiresAt = now + day;
+        else if (expiresIn === '7d') expiresAt = now + 7 * day;
+        else expiresAt = now + day;
     }
     const table = itemType === 'folder' ? 'folders' : 'files';
     const idColumn = itemType === 'folder' ? 'id' : 'message_id';
@@ -929,14 +1238,22 @@ export async function createShareLink(db, itemId, itemType, expiresIn, userId, p
 }
 
 export async function getFileByShareToken(db, token) {
-    const row = await db.get(`SELECT ${SAFE_SELECT_MESSAGE_ID}, ${ALL_FILE_COLUMNS}, share_password, share_expires_at FROM files WHERE share_token = ?`, [token]);
+    const row = await db.get(
+        `SELECT ${SAFE_SELECT_MESSAGE_ID}, ${ALL_FILE_COLUMNS}, share_password, share_expires_at
+         FROM files
+         WHERE share_token = ? AND is_deleted = 0 AND deleted_at IS NULL`,
+        [token]
+    );
     if (!row) return null;
     if (row.share_expires_at && Date.now() > row.share_expires_at) return null;
     return row;
 }
 
 export async function getFolderByShareToken(db, token) {
-    const row = await db.get("SELECT * FROM folders WHERE share_token = ?", [token]);
+    const row = await db.get(
+        "SELECT * FROM folders WHERE share_token = ? AND is_deleted = 0 AND deleted_at IS NULL",
+        [token]
+    );
     if (!row) return null;
     if (row.share_expires_at && Date.now() > row.share_expires_at) return null;
     return row;
@@ -945,8 +1262,8 @@ export async function getFolderByShareToken(db, token) {
 export async function cancelShare(db, itemId, itemType, userId) {
     const table = itemType === 'folder' ? 'folders' : 'files';
     const idColumn = itemType === 'folder' ? 'id' : 'message_id';
-    await db.run(`UPDATE ${table} SET share_token = NULL, share_expires_at = NULL, share_password = NULL WHERE ${idColumn} = ? AND user_id = ?`, [itemId, userId]);
-    return { success: true };
+    const result = await db.run(`UPDATE ${table} SET share_token = NULL, share_expires_at = NULL, share_password = NULL WHERE ${idColumn} = ? AND user_id = ?`, [itemId, userId]);
+    return { success: result.meta.changes > 0, changes: result.meta.changes };
 }
 
 export async function getActiveShares(db, userId) {
@@ -954,13 +1271,15 @@ export async function getActiveShares(db, userId) {
     const files = await db.all(
         `SELECT ${SAFE_SELECT_ID_AS_TEXT}, fileName as name, 'file' as type, share_token, share_expires_at, folder_id as parent_id 
          FROM files 
-         WHERE share_token IS NOT NULL AND (share_expires_at IS NULL OR share_expires_at > ?) AND user_id = ?`, 
+         WHERE share_token IS NOT NULL AND (share_expires_at IS NULL OR share_expires_at > ?)
+           AND user_id = ? AND is_deleted = 0 AND deleted_at IS NULL`,
          [now, userId]
     );
     const folders = await db.all(
-        `SELECT id, name, 'folder' as type, share_token, share_expires_at, parent_id 
-         FROM folders 
-         WHERE share_token IS NOT NULL AND (share_expires_at IS NULL OR share_expires_at > ?) AND user_id = ?`, 
+        `SELECT id, name, 'folder' as type, share_token, share_expires_at, parent_id
+         FROM folders
+         WHERE share_token IS NOT NULL AND (share_expires_at IS NULL OR share_expires_at > ?)
+           AND user_id = ? AND is_deleted = 0 AND deleted_at IS NULL`,
          [now, userId]
     );
     
@@ -982,6 +1301,8 @@ export async function setFolderPassword(db, folderId, password, userId) {
 }
 
 export async function renameFile(db, storage, messageId, newFileName, userId) {
+    newFileName = sanitizeName(newFileName);
+    if (!newFileName) throw new Error('文件名无效');
     const file = await db.get("SELECT folder_id FROM files WHERE message_id = ? AND user_id = ?", [messageId, userId]);
     if (!file) throw new Error('File not found');
     try {
@@ -997,6 +1318,8 @@ export async function renameFile(db, storage, messageId, newFileName, userId) {
 }
 
 export async function renameFolder(db, storage, folderId, newFolderName, userId) {
+    newFolderName = sanitizeName(newFolderName);
+    if (!newFolderName) throw new Error('文件夹名称无效');
     const folder = await db.get("SELECT parent_id FROM folders WHERE id = ? AND user_id = ?", [folderId, userId]);
     if (!folder) throw new Error('Folder not found');
     try {
@@ -1004,8 +1327,12 @@ export async function renameFolder(db, storage, folderId, newFolderName, userId)
     } catch (err) {
         if (err.message && err.message.includes('UNIQUE')) {
             const resolved = await handleTrashConflict(db, 'folders', 'name', 'parent_id', newFolderName, folder.parent_id, userId);
-            if (resolved) await db.run(`UPDATE folders SET name = ? WHERE id = ? AND user_id = ?`, [newFolderName, folder.parent_id, userId]);
-            else throw err;
+            if (resolved) {
+                const retry = await db.run(`UPDATE folders SET name = ? WHERE id = ? AND user_id = ?`, [newFolderName, folderId, userId]);
+                if (!retry.meta.changes) throw new Error('重命名失败：目标不存在');
+            } else {
+                throw new Error('同级目录下已存在同名文件夹');
+            }
         } else throw err;
     }
     return { success: true };
@@ -1042,12 +1369,12 @@ export async function scanStorageAndImport(db, storage, userId, storageType, log
         let importCount = 0;
         let skipCount = 0;
         for (const remote of remoteFiles) {
-            const existing = await db.get("SELECT 1 FROM files WHERE file_id = ? AND user_id = ? AND deleted_at IS NULL", [remote.fileId, userId]);
+            const existing = await db.get("SELECT 1 FROM files WHERE file_id = ? AND user_id = ?", [remote.fileId, userId]);
             if (existing) { skipCount++; continue; }
             const fileName = path.basename(remote.fileId);
             if (!fileName || fileName.startsWith('.')) continue;
             const uniqueName = await getUniqueName(db, rootFolder.id, fileName, userId, 'file');
-            const messageId = (BigInt(Date.now()) * 1000n + BigInt(Math.floor(Math.random() * 1000))).toString();
+            const messageId = crypto.randomUUID();
             await addFile(db, {
                 message_id: messageId, fileName: uniqueName, mimetype: 'application/octet-stream', 
                 file_id: remote.fileId, thumb_file_id: null, date: remote.updatedAt || Date.now(), size: remote.size
@@ -1061,20 +1388,35 @@ export async function scanStorageAndImport(db, storage, userId, storageType, log
 
 export async function getShareFolderAllFiles(db, folderId, userId) {
     const filesList = [];
-    async function recurse(currentId, currentPath) {
-        const sqlFiles = `SELECT CAST(message_id AS TEXT) AS message_id, fileName, size, file_id, storage_type, thumb_file_id FROM files WHERE folder_id = ? AND user_id = ? AND deleted_at IS NULL`;
+    const visited = new Set();
+    const usedPaths = new Set();
+    async function recurse(currentId, currentPath, depth = 0) {
+        if (!currentId || visited.has(currentId) || depth > 100) return;
+        visited.add(currentId);
+        const sqlFiles = `SELECT CAST(message_id AS TEXT) AS message_id, fileName, size, date, file_id, storage_type, thumb_file_id FROM files WHERE folder_id = ? AND user_id = ? AND deleted_at IS NULL AND is_deleted = 0`;
         const files = await db.all(sqlFiles, [currentId, userId]);
         for (const f of files) {
-            filesList.push({
-                ...f,
-                zipPath: currentPath ? `${currentPath}/${f.fileName}` : f.fileName
-            });
+            const safeName = sanitizeName(f.fileName) || 'unnamed';
+            let zipPath = currentPath ? `${currentPath}/${safeName}` : safeName;
+            if (usedPaths.has(zipPath)) {
+                const dot = zipPath.lastIndexOf('.');
+                const base = dot > 0 ? zipPath.slice(0, dot) : zipPath;
+                const ext = dot > 0 ? zipPath.slice(dot) : '';
+                let n = 2;
+                while (usedPaths.has(`${base}_${n}${ext}`)) n++;
+                zipPath = `${base}_${n}${ext}`;
+            }
+            usedPaths.add(zipPath);
+            filesList.push({ ...f, zipPath });
         }
-        const sqlFolders = `SELECT id, name FROM folders WHERE parent_id = ? AND user_id = ? AND deleted_at IS NULL`;
+        const sqlFolders = `SELECT id, name, password FROM folders WHERE parent_id = ? AND user_id = ? AND deleted_at IS NULL AND is_deleted = 0`;
         const folders = await db.all(sqlFolders, [currentId, userId]);
         for (const f of folders) {
-            const nextPath = currentPath ? `${currentPath}/${f.name}` : f.name;
-            await recurse(f.id, nextPath);
+            // 加密子目录不进入公开分享的打包结果
+            if (f.password) continue;
+            const safeFolderName = sanitizeName(f.name) || 'unnamed';
+            const nextPath = currentPath ? `${currentPath}/${safeFolderName}` : safeFolderName;
+            await recurse(f.id, nextPath, depth + 1);
         }
     }
     await recurse(folderId, "");
@@ -1112,6 +1454,12 @@ export async function cleanupTrash(db, storage, retentionDays = 30) {
 
     for (const [userId, ops] of operations) {
         try {
+            // 若子树中存在加密目录，跳过该用户的本次清理（不能以“自动清理”为名绕过密码）
+            const lockedName = await findLockedDescendantName(db, ops.folders, userId);
+            if (lockedName) {
+                console.warn(`[AutoCleanup] User ${userId}: skipped, locked folder "${lockedName}" is in trash.`);
+                continue;
+            }
             await unifiedDelete(db, storage, null, null, userId, ops.files, ops.folders);
             console.log(`[AutoCleanup] User ${userId}: Cleaned ${ops.files.length} files, ${ops.folders.length} folders.`);
         } catch (e) {

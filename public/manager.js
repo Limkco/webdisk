@@ -45,7 +45,8 @@ function formatSize(bytes) {
 
 // 获取显示名称，将 "/" 转换为 "根目录"
 function getDisplayName(name) {
-    return (name === '/' || name === 'root') ? '根目录' : name;
+    // 根目录在数据库中的名称是 "/"；用户自己命名为 root 的文件夹应原样显示
+    return name === '/' ? '根目录' : name;
 }
 
 // =================================================================================
@@ -650,6 +651,12 @@ document.addEventListener('DOMContentLoaded', () => {
             // --- 核心修复：捕获 403 锁定错误 ---
             if (error.response && error.response.status === 403 && error.response.data.error === 'LOCKED') {
                 pendingUnlockFolderId = encryptedId;
+                // 清空上一目录的内容，避免在锁定目录下继续显示旧数据
+                items = [];
+                currentPath = [];
+                selectedItems.clear();
+                if (breadcrumb) breadcrumb.innerHTML = '';
+                if (itemGrid) itemGrid.innerHTML = '<div class="empty-state" style="text-align:center;padding:40px;color:#666;"><i class="fas fa-lock" style="font-size:40px;margin-bottom:12px;"></i><div>该文件夹已加密，请先解锁</div></div>';
                 if(unlockModal) {
                     unlockModal.style.display = 'block';
                     if(unlockPasswordInput) {
@@ -1716,6 +1723,9 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         if (queue.length === 0) return;
 
+        // 目标目录被加密且未解锁时，先提示而不是逐个文件失败
+        if (!rootId) { alert('请先选择目标目录'); return; }
+
         if(uploadModal) {
             // 关闭上传窗口，使用右下角任务栏显示进度
             uploadModal.style.display = 'none';
@@ -1734,6 +1744,11 @@ document.addEventListener('DOMContentLoaded', () => {
         let loadedBytesGlobal = 0;
         let successCount = 0;
         let failCount = 0;
+        const failedFiles = [];
+        const recordFailure = (name, reason) => {
+            failCount++;
+            failedFiles.push(`${name}${reason ? '（' + reason + '）' : ''}`);
+        };
         const pathCache = {}; pathCache[''] = rootId;
 
         for (let i = 0; i < queue.length; i++) {
@@ -1773,7 +1788,10 @@ document.addEventListener('DOMContentLoaded', () => {
                             }
                         }
                         
-                        if (conflictMode === 'cancel') { failCount += (queue.length - i); break; }
+                        if (conflictMode === 'cancel') {
+                            for (let k = i; k < queue.length; k++) recordFailure(queue[k].file.name, '已取消');
+                            break;
+                        }
                         if (conflictMode === 'skip') shouldUpload = false;
                     }
                 } catch (checkErr) {
@@ -1786,7 +1804,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     formData.append('files', file, file.name);
 
                     let currentFileLoaded = 0;
-                    await axios.post(`/upload?folderId=${targetFolderId || ''}&conflictMode=${conflictMode}`, formData, {
+                    const uploadRes = await axios.post(`/upload?folderId=${targetFolderId || ''}&conflictMode=${conflictMode}`, formData, {
                         headers: { 'Content-Type': 'multipart/form-data' },
                         onUploadProgress: (p) => {
                             const diff = p.loaded - currentFileLoaded;
@@ -1799,16 +1817,37 @@ document.addEventListener('DOMContentLoaded', () => {
                             }
                         }
                     });
-                    successCount++;
+
+                    // 后端会返回每个文件的实际结果，不能只看 HTTP 200
+                    const results = uploadRes.data && Array.isArray(uploadRes.data.results) ? uploadRes.data.results : [];
+                    if (uploadRes.data && uploadRes.data.success === false && results.length === 0) {
+                        recordFailure(file.name, uploadRes.data.message || '上传失败');
+                    } else if (results.length > 0) {
+                        const mine = results.find(r => r.name === file.name) || results[0];
+                        if (mine && mine.success) successCount++;
+                        else recordFailure(file.name, mine && mine.error ? mine.error : '上传失败');
+                    } else {
+                        successCount++;
+                    }
                 } else {
                     // 跳过也视为已处理
                 }
-            } catch (error) { failCount++; }
+            } catch (error) {
+                recordFailure(file.name, error.response?.data?.message || error.message || '网络错误');
+            }
         }
 
         let resultMsg = `上传结束。\n成功: ${successCount}\n失败: ${failCount}`;
-        if (failCount > 0) alert(resultMsg);
-        TaskManager.success('所有文件上传完成');
+        if (failedFiles.length > 0) {
+            resultMsg += `\n\n失败明细：\n` + failedFiles.slice(0, 10).join('\n');
+            if (failedFiles.length > 10) resultMsg += `\n... 其余 ${failedFiles.length - 10} 项`;
+        }
+        if (failCount > 0) {
+            alert(resultMsg);
+            TaskManager.error ? TaskManager.error('部分文件上传失败') : TaskManager.show('部分文件上传失败');
+        } else {
+            TaskManager.success('所有文件上传完成');
+        }
 
         setTimeout(() => {
             if(uploadForm) uploadForm.reset();

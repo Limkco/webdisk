@@ -4,7 +4,9 @@ export default class Database {
     }
 
     async initDB() {
-        // 用户表
+        // ---------------------------------------------------------------------
+        // 表结构（新安装）
+        // ---------------------------------------------------------------------
         await this.run(`
             CREATE TABLE IF NOT EXISTS users (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -15,7 +17,6 @@ export default class Database {
             );
         `);
 
-        // 文件夹表
         await this.run(`
             CREATE TABLE IF NOT EXISTS folders (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -33,8 +34,6 @@ export default class Database {
             );
         `);
 
-        // 文件表
-        // 注意：新安装用户会直接创建包含 tg_message_id 的表
         await this.run(`
             CREATE TABLE IF NOT EXISTS files (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -57,7 +56,6 @@ export default class Database {
             );
         `);
 
-        // Token 表
         await this.run(`
             CREATE TABLE IF NOT EXISTS auth_tokens (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -67,22 +65,73 @@ export default class Database {
             );
         `);
 
-        // [优化] 自动迁移逻辑：尝试添加 tg_message_id 列
-        // 针对旧版本升级的用户
-        try {
-            await this.run("ALTER TABLE files ADD COLUMN tg_message_id INTEGER");
-            console.log("Migration Success: Added tg_message_id column.");
-        } catch (e) {
-            // 只有当错误信息明确包含 "duplicate" (列重复) 时才忽略
-            // 否则抛出异常或打印错误，方便调试
-            if (e.message && (e.message.includes('duplicate') || e.message.includes('exists'))) {
-                // 列已存在，忽略
-            } else {
-                console.warn("Migration Warning (tg_message_id):", e.message);
+        // ---------------------------------------------------------------------
+        // 老版本升级：补齐缺失列（列已存在时忽略）
+        // ---------------------------------------------------------------------
+        const migrations = [
+            ['files', 'tg_message_id', 'INTEGER'],
+            ['files', 'thumb_file_id', 'TEXT'],
+            ['files', 'is_deleted', 'INTEGER DEFAULT 0'],
+            ['files', 'deleted_at', 'INTEGER'],
+            ['files', 'share_token', 'TEXT'],
+            ['files', 'share_expires_at', 'INTEGER'],
+            ['files', 'share_password', 'TEXT'],
+            ['folders', 'password', 'TEXT'],
+            ['folders', 'is_deleted', 'INTEGER DEFAULT 0'],
+            ['folders', 'deleted_at', 'INTEGER'],
+            ['folders', 'share_token', 'TEXT'],
+            ['folders', 'share_expires_at', 'INTEGER'],
+            ['folders', 'share_password', 'TEXT'],
+            ['folders', 'created_at', 'INTEGER'],
+            ['users', 'max_storage_bytes', 'INTEGER DEFAULT 1073741824']
+        ];
+
+        for (const [table, column, type] of migrations) {
+            // 先用 PRAGMA 判断列是否存在，避免每次启动都产生 “duplicate column” 错误日志
+            let exists = false;
+            try {
+                const columns = await this.all(`PRAGMA table_info(${table})`);
+                exists = columns.some(col => col.name === column);
+            } catch (e) {
+                // 某些环境不支持 PRAGMA，退回 ALTER + 忽略重复错误
+            }
+            if (exists) continue;
+
+            try {
+                await this.run(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+                console.log(`Migration: added ${table}.${column}`);
+            } catch (e) {
+                const message = String(e.message || '');
+                if (!/duplicate|exists/i.test(message)) {
+                    console.warn(`Migration Warning (${table}.${column}):`, message);
+                }
             }
         }
 
-        console.log("Database initialized.");
+        // ---------------------------------------------------------------------
+        // 索引（此前 schema.js 中定义但从未执行；现在真正创建）
+        // ---------------------------------------------------------------------
+        const indexes = [
+            'CREATE INDEX IF NOT EXISTS idx_files_folder ON files(folder_id)',
+            'CREATE INDEX IF NOT EXISTS idx_files_user ON files(user_id)',
+            'CREATE INDEX IF NOT EXISTS idx_files_deleted ON files(is_deleted)',
+            'CREATE INDEX IF NOT EXISTS idx_files_share ON files(share_token)',
+            'CREATE INDEX IF NOT EXISTS idx_folders_parent ON folders(parent_id)',
+            'CREATE INDEX IF NOT EXISTS idx_folders_user ON folders(user_id)',
+            'CREATE INDEX IF NOT EXISTS idx_folders_deleted ON folders(is_deleted)',
+            'CREATE INDEX IF NOT EXISTS idx_folders_share ON folders(share_token)',
+            'CREATE INDEX IF NOT EXISTS idx_auth_tokens_token ON auth_tokens(token)',
+            'CREATE INDEX IF NOT EXISTS idx_auth_tokens_user ON auth_tokens(user_id)'
+        ];
+        for (const sql of indexes) {
+            try {
+                await this.run(sql);
+            } catch (e) {
+                console.warn('Index creation failed:', e.message);
+            }
+        }
+
+        console.log('Database initialized.');
     }
 
     // 封装 D1 的 prepare 和 bind
@@ -122,7 +171,7 @@ export default class Database {
         try {
             return await this.d1.batch(statements);
         } catch (e) {
-            console.error("批量操作失败", e);
+            console.error('批量操作失败', e);
             throw e;
         }
     }

@@ -1,3 +1,14 @@
+const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;   // Bot API 上限
+const MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024; // getFile 上限
+
+function compactHeaders(headers) {
+    const out = {};
+    for (const [key, value] of Object.entries(headers || {})) {
+        if (value !== null && value !== undefined && value !== '') out[key] = String(value);
+    }
+    return out;
+}
+
 export class TelegramStorage {
     constructor(config) {
         this.botToken = config.botToken;
@@ -7,6 +18,10 @@ export class TelegramStorage {
     }
 
     async upload(file, fileName, contentType, userId, folderId) {
+        if (typeof file?.size === 'number' && file.size > MAX_UPLOAD_BYTES) {
+            throw new Error(`Telegram 单文件上传上限为 50 MB（当前 ${(file.size / 1024 / 1024).toFixed(1)} MB）`);
+        }
+
         const formData = new FormData();
         formData.append('chat_id', this.chatId);
         // 为了方便管理，可以在 caption 中添加元数据
@@ -43,11 +58,20 @@ export class TelegramStorage {
 
     async download(fileId, userId) {
         // 1. 获取 File Path
-        const res = await fetch(`${this.apiUrl}/getFile?file_id=${fileId}`);
-        const data = await res.json();
-        
+        const res = await fetch(`${this.apiUrl}/getFile?file_id=${encodeURIComponent(fileId)}`);
+        let data;
+        try {
+            data = await res.json();
+        } catch (e) {
+            throw new Error(`Telegram GetFile Error: HTTP ${res.status}`);
+        }
+
         if (!data.ok) throw new Error(`Telegram GetFile Error: ${data.description}`);
-        
+
+        if (data.result.file_size && data.result.file_size > MAX_DOWNLOAD_BYTES) {
+            throw new Error('Telegram Bot API 无法下载超过 20 MB 的文件，请改用 S3/WebDAV 存储');
+        }
+
         const filePath = data.result.file_path;
         const downloadUrl = `${this.fileUrl}/${filePath}`;
 
@@ -58,11 +82,10 @@ export class TelegramStorage {
         return {
             stream: fileRes.body,
             contentType: fileRes.headers.get('Content-Type') || 'application/octet-stream',
-            headers: {
+            headers: compactHeaders({
                 'Content-Length': fileRes.headers.get('Content-Length'),
-                // Telegram 不一定返回 ETag，这里留空或生成一个伪 ETag
-                'ETag': `tg-${fileId.substring(0, 10)}` 
-            }
+                'ETag': `"tg-${String(fileId).substring(0, 12)}"`
+            })
         };
     }
 

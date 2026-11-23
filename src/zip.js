@@ -21,7 +21,28 @@ function crc32(data, prev = 0) {
  * @param {string} userId - 用户 ID
  * @returns {ReadableStream}
  */
+function toDosDateTime(timestamp) {
+    const d = new Date(Number.isFinite(timestamp) && timestamp > 0 ? timestamp : Date.now());
+    if (isNaN(d.getTime())) return { time: 0, date: 33 }; // 1980-01-01
+
+    const year = Math.max(1980, Math.min(2107, d.getFullYear()));
+    const dosTime = (d.getHours() << 11) | (d.getMinutes() << 5) | Math.floor(d.getSeconds() / 2);
+    const dosDate = ((year - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate();
+    return { time: dosTime, date: dosDate };
+}
+
+const MAX_ZIP_ENTRIES = 65535;
+const MAX_ZIP_BYTES = 0xFFFFFFFF;
+
 export function createZipStream(files, storage, userId) {
+    if (files.length > MAX_ZIP_ENTRIES) {
+        throw new Error(`文件数量超过 ZIP 上限（${MAX_ZIP_ENTRIES}），请分批下载`);
+    }
+    const totalSize = files.reduce((sum, f) => sum + (Number(f.size) || 0), 0);
+    if (totalSize > MAX_ZIP_BYTES) {
+        throw new Error('打包内容超过 4 GB，ZIP 格式无法支持，请分批下载');
+    }
+
     const encoder = new TextEncoder();
     let fileIndex = 0;
     let centralDirectory = [];
@@ -61,6 +82,7 @@ export function createZipStream(files, storage, userId) {
 
             const file = files[fileIndex++];
             const fileNameBytes = encoder.encode(file.zipPath);
+            const dos = toDosDateTime(file.date);
             
             // 1. Local File Header
             // 使用 Data Descriptor (Bit 3)，因为我们流式传输时还没算出 CRC32
@@ -71,8 +93,8 @@ export function createZipStream(files, storage, userId) {
             view.setUint16(4, 0x000A, true); // Version needed
             view.setUint16(6, 0x0800, true); // Flags (Bit 3 set for Data Descriptor)
             view.setUint16(8, 0, true); // Compression (0 = Store)
-            // Time/Date 设为 0 或转换 file.date
-            view.setUint32(10, 0, true); 
+            view.setUint16(10, dos.time, true); // Last mod time
+            view.setUint16(12, dos.date, true); // Last mod date
             view.setUint32(14, 0, true); // CRC32 (later)
             view.setUint32(18, 0, true); // Compressed Size (later)
             view.setUint32(22, 0, true); // Uncompressed Size (later)
@@ -104,8 +126,10 @@ export function createZipStream(files, storage, userId) {
                     controller.enqueue(value);
                 }
             } catch (e) {
+                // 继续写入会产生 CRC 匹配空内容的“损坏文件”，必须中止整个响应
                 console.error(`Failed to zip file ${file.zipPath}:`, e);
-                // 即使出错也继续，只是这个文件内容可能为空或截断
+                controller.error(new Error(`打包失败：无法读取 ${file.zipPath}`));
+                return;
             }
 
             // 3. Data Descriptor
@@ -127,7 +151,8 @@ export function createZipStream(files, storage, userId) {
             cdView.setUint16(6, 0x000A, true); // Version needed
             cdView.setUint16(8, 0x0800, true); // Flags (Bit 3)
             cdView.setUint16(10, 0, true); // Compression (Store)
-            cdView.setUint32(12, 0, true); // Time
+            cdView.setUint16(12, dos.time, true); // Time
+            cdView.setUint16(14, dos.date, true); // Date
             cdView.setInt32(16, fileCrc, true); // CRC32
             cdView.setUint32(20, fileSize, true); // Compressed
             cdView.setUint32(24, fileSize, true); // Uncompressed
