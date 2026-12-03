@@ -397,3 +397,81 @@ body.auth-page {
 .sortable.active .sort-icon {
     color: var(--primary-color);
 }
+
+/* ==========================================================================
+   第二梯队功能：收藏 / 标签 / 批量重命名 / 版本历史 / 账户与安全 / 预览增强
+   ========================================================================== */
+.toolbar-divider { width: 1px; height: 24px; background: var(--border-color); align-self: center; }
+.toolbar .btn.active-view { background-color: #e3f2fd; border-color: #90caf9; color: var(--primary-color); }
+
+.grid-item { position: relative; }
+.star-badge { position: absolute; top: 6px; left: 8px; color: #f5b301; font-size: 14px; z-index: 2; }
+.tag-chips { display: flex; flex-wrap: wrap; gap: 3px; justify-content: center; margin-top: 4px; }
+.tag-chip { background: #eef3ff; color: #2b5fd9; border-radius: 10px; padding: 1px 7px; font-size: 10px; line-height: 1.5; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.list-row .star-badge { position: static; margin-right: 6px; font-size: 12px; }
+.list-row .tag-chips { justify-content: flex-start; margin-top: 2px; }
+.list-name-wrap { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+
+.qr-box { width: 170px; margin: 15px auto 0; }
+.qr-box svg { width: 100%; height: auto; display: block; }
+
+.batch-tools { display: grid; grid-template-columns: repeat(4, 1fr) auto; gap: 8px; margin-bottom: 12px; }
+.batch-tools .form-control { padding: 6px 8px; font-size: 0.85rem; }
+.batch-list { flex: 1; overflow: auto; border: 1px solid #eee; border-radius: 6px; min-height: 120px; }
+.batch-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; align-items: center; padding: 8px 10px; border-bottom: 1px solid #f1f1f1; font-size: 0.85rem; }
+.batch-row:last-child { border-bottom: none; }
+.batch-row .old-name { color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.batch-row input { padding: 6px 8px; font-size: 0.85rem; }
+.batch-row.changed input { border-color: var(--primary-color); background: #f4f9ff; }
+.batch-result { padding: 10px; font-size: 0.85rem; }
+.batch-result .ok { color: var(--success-color); }
+.batch-result .fail { color: var(--danger-color); }
+
+.versions-info { font-size: 0.85rem; color: var(--text-secondary); margin-bottom: 10px; }
+.versions-list { max-height: 50vh; overflow: auto; border: 1px solid #eee; border-radius: 6px; }
+.version-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; border-bottom: 1px solid #f1f1f1; font-size: 0.85rem; }
+.version-row:last-child { border-bottom: none; }
+.version-row .meta { color: var(--text-secondary); font-size: 0.78rem; }
+.version-row .actions { display: flex; gap: 6px; flex-shrink: 0; }
+.btn-sm { padding: 4px 10px; font-size: 0.8rem; }
+
+.tag-suggestions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.tag-suggestions .tag-chip, .tag-list .tag-chip { font-size: 12px; padding: 3px 10px; cursor: pointer; }
+.tag-list { display: flex; flex-wrap: wrap; gap: 8px; }
+.tag-list .tag-chip .count { color: #6b7fa8; margin-left: 4px; }
+
+.tab-bar { display: flex; gap: 4px; border-bottom: 1px solid #eee; margin-bottom: 15px; flex-wrap: wrap; }
+.tab-btn { background: none; border: none; border-bottom: 2px solid transparent; padding: 8px 14px; cursor: pointer; font-size: 0.9rem; color: var(--text-secondary); }
+.tab-btn.active { color: var(--primary-color); border-bottom-color: var(--primary-color); font-weight: 600; }
+.tab-body { flex: 1; overflow: auto; min-height: 200px; font-size: 0.88rem; }
+.data-table { width: 100%; border-collapse: collapse; }
+.data-table th, .data-table td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #f1f1f1; font-size: 0.82rem; vertical-align: top; }
+.data-table th { color: var(--text-secondary); font-weight: 600; background: #fafafa; position: sticky; top: 0; }
+.badge { display: inline-block; padding: 1px 7px; border-radius: 10px; font-size: 0.72rem; background: #eef3ff; color: #2b5fd9; }
+.badge-current { background: #e6f7ea; color: #1f8b3a; }
+.backup-codes { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; font-family: monospace; background: #f8f9fa; padding: 12px; border-radius: 6px; margin: 10px 0; }
+.usage-chart { display: flex; align-items: flex-end; gap: 4px; height: 140px; padding: 10px 4px 0; border-bottom: 1px solid #eee; }
+.usage-col { flex: 1; display: flex; flex-direction: column; justify-content: flex-end; align-items: center; height: 100%; min-width: 0; }
+.usage-bar { width: 100%; max-width: 18px; border-radius: 2px 2px 0 0; min-height: 1px; }
+.usage-bar.up { background: var(--primary-color); }
+.usage-bar.down { background: var(--success-color); }
+.usage-legend { display: flex; gap: 15px; font-size: 0.8rem; color: var(--text-secondary); margin: 8px 0; }
+.usage-legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; }
+.twofa-setup { text-align: center; }
+.twofa-setup .qr-box { margin: 12px auto; }
+.secret-code { font-family: monospace; background: #f8f9fa; padding: 6px 10px; border-radius: 4px; word-break: break-all; display: inline-block; }
+.section-note { color: var(--text-secondary); font-size: 0.82rem; margin: 6px 0 12px; }
+.inline-form { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 10px 0; }
+.inline-form .form-control { width: auto; flex: 1; min-width: 140px; padding: 7px 10px; }
+
+/* 预览：代码高亮与 Markdown */
+#modalContent .markdown-body { text-align: left; background: #fff; padding: 24px 32px; width: 100%; height: 100%; overflow: auto; line-height: 1.6; }
+#modalContent .markdown-body pre { background: #f6f8fa; padding: 14px; border-radius: 6px; height: auto; width: auto; overflow: auto; }
+#modalContent .markdown-body code { background: #f1f3f5; padding: 1px 4px; border-radius: 3px; font-size: 0.9em; }
+#modalContent .markdown-body pre code { background: none; padding: 0; }
+#modalContent .markdown-body img { max-width: 100%; height: auto; }
+#modalContent .markdown-body table { border-collapse: collapse; }
+#modalContent .markdown-body th, #modalContent .markdown-body td { border: 1px solid #ddd; padding: 6px 10px; }
+#modalContent .markdown-body blockquote { border-left: 4px solid #ddd; margin: 0; padding-left: 12px; color: #666; }
+#modalContent iframe { width: 100%; height: 100%; border: 0; }
+#modalContent .hljs { text-align: left; }

@@ -19,6 +19,7 @@ function crc32(data, prev = 0) {
  * @param {Array} files - 文件列表 [{ zipPath, size, file_id, ... }]
  * @param {Object} storage - 存储实例
  * @param {string} userId - 用户 ID
+ * @param {Function} [resolveStorage] - 可选：按文件行返回它实际所在的存储后端（切换后端后旧文件仍按原后端读取）
  * @returns {ReadableStream}
  */
 function toDosDateTime(timestamp) {
@@ -34,7 +35,7 @@ function toDosDateTime(timestamp) {
 const MAX_ZIP_ENTRIES = 65535;
 const MAX_ZIP_BYTES = 0xFFFFFFFF;
 
-export function createZipStream(files, storage, userId) {
+export function createZipStream(files, storage, userId, resolveStorage = null) {
     if (files.length > MAX_ZIP_ENTRIES) {
         throw new Error(`文件数量超过 ZIP 上限（${MAX_ZIP_ENTRIES}），请分批下载`);
     }
@@ -113,17 +114,21 @@ export function createZipStream(files, storage, userId) {
             let fileSize = 0;
 
             try {
-                // 获取文件流
-                const downloadResult = await storage.download(file.file_id || file.message_id, userId);
-                const reader = downloadResult.stream.getReader();
+                // 获取文件流。空文件（file_id 为空）在存储后端没有对象，
+                // 直接按 0 字节条目处理，避免整包因必然失败的下载而中断。
+                if (file.file_id) {
+                    const target = resolveStorage ? (resolveStorage(file) || storage) : storage;
+                    const downloadResult = await target.download(file.file_id, userId);
+                    const reader = downloadResult.stream.getReader();
 
-                while (true) {
-                    const { done, value } = await reader.read();
-                    if (done) break;
-                    fileCrc = crc32(value, fileCrc);
-                    fileSize += value.length;
-                    offset += value.length;
-                    controller.enqueue(value);
+                    while (true) {
+                        const { done, value } = await reader.read();
+                        if (done) break;
+                        fileCrc = crc32(value, fileCrc);
+                        fileSize += value.length;
+                        offset += value.length;
+                        controller.enqueue(value);
+                    }
                 }
             } catch (e) {
                 // 继续写入会产生 CRC 匹配空内容的“损坏文件”，必须中止整个响应

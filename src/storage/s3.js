@@ -68,19 +68,88 @@ export class S3Storage {
         };
     }
 
-    async download(fileId, userId) {
-        const res = await this.client.fetch(this.objectUrl(fileId), { method: 'GET' });
-        if (!res.ok) throw new Error(`S3 Download Error: ${res.status}`);
+    async download(fileId, userId, options = {}) {
+        const headers = {};
+        if (options.range) headers.Range = options.range;
+        const res = await this.client.fetch(this.objectUrl(fileId), { method: 'GET', headers });
+        // 416：Range 越界，交给调用方按原状态返回
+        if (res.status === 416) {
+            return {
+                stream: null,
+                status: 416,
+                contentType: null,
+                headers: compactHeaders({ 'Content-Range': res.headers.get('Content-Range'), 'Accept-Ranges': 'bytes' })
+            };
+        }
+        // 206 Partial Content 是 Range 请求的正常响应
+        if (!res.ok && res.status !== 206) throw new Error(`S3 Download Error: ${res.status}`);
 
         return {
             stream: res.body,
+            status: res.status,
             contentType: res.headers.get('Content-Type') || 'application/octet-stream',
             headers: compactHeaders({
                 'Content-Length': res.headers.get('Content-Length'),
+                'Content-Range': res.headers.get('Content-Range'),
+                'Accept-Ranges': res.headers.get('Accept-Ranges') || 'bytes',
                 'ETag': res.headers.get('ETag'),
                 'Last-Modified': res.headers.get('Last-Modified')
             })
         };
+    }
+
+    // 仅查询对象元信息（提交直传结果时用于确认对象确实存在及其大小）
+    async head(fileId) {
+        const res = await this.client.fetch(this.objectUrl(fileId), { method: 'HEAD' });
+        if (!res.ok) return null;
+        return {
+            size: Number(res.headers.get('Content-Length') || 0),
+            contentType: res.headers.get('Content-Type') || null
+        };
+    }
+
+    // 预签名下载：浏览器直接连 S3，不经过 Worker（突破流量与时长限制）
+    async presignDownload(fileId, { expires = 3600, filename = null, contentType = null } = {}) {
+        const url = new URL(this.objectUrl(fileId));
+        url.searchParams.set('X-Amz-Expires', String(Math.max(1, Math.min(expires, 7 * 24 * 3600))));
+        if (filename) url.searchParams.set('response-content-disposition', `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`);
+        if (contentType) url.searchParams.set('response-content-type', contentType);
+        const signed = await this.client.sign(url.toString(), { method: 'GET', aws: { signQuery: true } });
+        return signed.url;
+    }
+
+    // 预签名上传：客户端用 PUT 直接把文件写到 S3
+    async presignUpload(fileId, { expires = 3600 } = {}) {
+        const url = new URL(this.objectUrl(fileId));
+        url.searchParams.set('X-Amz-Expires', String(Math.max(1, Math.min(expires, 7 * 24 * 3600))));
+        // Content-Type 属于 UNSIGNABLE_HEADERS，不会被签名，浏览器可自行设置
+        const signed = await this.client.sign(url.toString(), { method: 'PUT', aws: { signQuery: true } });
+        return signed.url;
+    }
+
+    // 连接测试：只列出 1 个对象，验证 endpoint / 凭据 / 桶名是否正确
+    async test() {
+        const params = new URLSearchParams({ 'list-type': '2', 'max-keys': '1' });
+        const url = `${this.endpoint}/${encodeURIComponent(this.bucketName)}?${params.toString()}`;
+        const res = await this.client.fetch(url, { method: 'GET' });
+        if (!res.ok) {
+            const text = await res.text().catch(() => '');
+            throw new Error(`S3 连接失败: HTTP ${res.status} ${text.slice(0, 200)}`.trim());
+        }
+        return { ok: true, message: `S3 连接成功（存储桶: ${this.bucketName}）` };
+    }
+
+    // 服务端复制对象（WebDAV COPY、版本恢复等场景）
+    async copy(sourceKey, targetKey) {
+        const res = await this.client.fetch(this.objectUrl(targetKey), {
+            method: 'PUT',
+            headers: { 'x-amz-copy-source': `/${encodeURIComponent(this.bucketName)}/${encodeKey(sourceKey)}` }
+        });
+        if (!res.ok) {
+            const text = await res.text().catch(() => '');
+            throw new Error(`S3 Copy Failed: ${res.status} ${text}`.trim());
+        }
+        return { fileId: targetKey, thumbId: null };
     }
 
     async remove(files, folders, userId) {

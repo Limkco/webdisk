@@ -74,6 +74,11 @@ document.addEventListener('DOMContentLoaded', () => {
     // 临时存储当前正在尝试解锁的文件夹 ID
     let pendingUnlockFolderId = null; 
 
+    // Shift 范围选择：记录上一次点击的项目
+    let lastClickedId = null;
+    // 虚拟视图（收藏 / 最近 / 标签）；为 null 时表示普通目录视图
+    let virtualView = null;
+
     // --- DOM 引用 ---
     const itemGrid = document.getElementById('itemGrid');
     const itemListView = document.getElementById('itemListView');
@@ -172,6 +177,15 @@ document.addEventListener('DOMContentLoaded', () => {
     const unlockModal = document.getElementById('unlockModal');
     const unlockForm = document.getElementById('unlockForm');
     const unlockPasswordInput = document.getElementById('unlockPasswordInput');
+
+    // 第二梯队功能 DOM（收藏 / 标签 / 版本 / 批量重命名 / 分享增强 / 账户）
+    const starBtn = document.getElementById('starBtn');
+    const tagsBtn = document.getElementById('tagsBtn');
+    const versionsBtn = document.getElementById('versionsBtn');
+    const batchRenameBtn = document.getElementById('batchRenameBtn');
+    const shareMaxDownloadsInput = document.getElementById('shareMaxDownloadsInput');
+    const shareQrContainer = document.getElementById('shareQrContainer');
+    const accountBtn = document.getElementById('accountBtn');
 
     // --- 函数定义区 ---
 
@@ -376,11 +390,24 @@ document.addEventListener('DOMContentLoaded', () => {
             setDisplay('shareBtn', isSingle);
             setDisplay('moveBtn', true); 
             setDisplay('lockBtn', isSingle && firstType === 'folder');
+            setDisplay('batchRenameBtn', !isSingle);
+            setDisplay('starBtn', true);
+            setDisplay('tagsBtn', isSingle && firstType === 'file');
+            setDisplay('versionsBtn', isSingle && firstType === 'file');
+
+            const starEl = document.getElementById('starBtn');
+            if (starEl) {
+                const firstItem = items.find(i => getItemId(i) === Array.from(selectedItems)[0]);
+                starEl.innerHTML = firstItem && firstItem.starred
+                    ? '<i class="fas fa-star" style="color:#f5b301;"></i> 取消收藏'
+                    : '<i class="fas fa-star"></i> 收藏';
+            }
             
             const delBtn = document.getElementById('deleteBtn');
             if (delBtn) delBtn.innerHTML = '<i class="fas fa-trash-alt"></i> 删除';
         } else {
-            globalActions.forEach(el => el.style.display = 'flex');
+            // 收藏 / 最近 / 标签等虚拟视图里没有“当前目录”，因此不提供新建/上传入口
+            globalActions.forEach(el => el.style.display = virtualView ? 'none' : 'flex');
             itemActions.forEach(el => el.style.display = 'none');
         }
         
@@ -442,9 +469,15 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         }
 
+        const tags = item.tags ? String(item.tags).split(',').filter(Boolean) : [];
+        const tagsHtml = tags.length
+            ? `<div class="tag-chips">${tags.map(t => `<span class="tag-chip">${escapeHtml(t)}</span>`).join('')}</div>`
+            : '';
+
         div.innerHTML = `
+            ${!isTrashMode && item.starred ? '<i class="fas fa-star star-badge" title="已收藏"></i>' : ''}
             <div class="item-icon">${iconContent}${item.is_locked ? '<i class="fas fa-lock lock-badge"></i>' : ''}</div>
-            <div class="item-info"><h5 title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</h5></div>
+            <div class="item-info"><h5 title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</h5>${tagsHtml}</div>
             ${isMultiSelectMode ? '<div class="select-checkbox"><i class="fas fa-check"></i></div>' : ''}
         `;
         if (selectedItems.has(getItemId(item))) div.classList.add('selected');
@@ -465,9 +498,20 @@ document.addEventListener('DOMContentLoaded', () => {
         const dateStr = item.date ? new Date(item.date).toLocaleString() : (item.deleted_at ? new Date(item.deleted_at).toLocaleString() : '-');
         const sizeStr = item.size !== undefined ? formatSize(item.size) : '-';
 
+        const tags = item.tags ? String(item.tags).split(',').filter(Boolean) : [];
+        const tagsHtml = tags.length
+            ? `<div class="tag-chips">${tags.map(t => `<span class="tag-chip">${escapeHtml(t)}</span>`).join('')}</div>`
+            : '';
+
         tr.innerHTML = `
             <td><div class="list-icon"><i class="${iconClass}" style="color: ${item.type === 'folder' ? '#fbc02d' : '#555'}"></i></div></td>
-            <td><div class="list-name" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</div></td>
+            <td>
+                <div class="list-name-wrap">
+                    ${!isTrashMode && item.starred ? '<i class="fas fa-star star-badge" title="已收藏"></i>' : ''}
+                    <div class="list-name" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</div>
+                </div>
+                ${tagsHtml}
+            </td>
             <td>${sizeStr}</td>
             <td>${dateStr}</td>
         `;
@@ -627,6 +671,9 @@ document.addEventListener('DOMContentLoaded', () => {
     async function loadFolder(encryptedId) {
         if (!encryptedId && !isTrashMode) return;
         isTrashMode = false;
+        virtualView = null;
+        lastClickedId = null;
+        updateViewButtons();
         if(trashBanner) trashBanner.style.display = 'none';
         selectedItems.clear();
         updateContextMenuState(false);
@@ -680,6 +727,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
     async function loadTrash() {
         isTrashMode = true;
+        virtualView = null;
+        lastClickedId = null;
+        updateViewButtons();
         currentFolderId = null;
         selectedItems.clear();
         updateContextMenuState(false);
@@ -711,8 +761,31 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
+    // 让 DOM 上的选中样式与 selectedItems 保持一致
+    function syncSelectionClasses() {
+        document.querySelectorAll('.grid-item[data-id], .list-row[data-id]').forEach(node => {
+            node.classList.toggle('selected', selectedItems.has(node.dataset.id));
+        });
+    }
+
     function handleItemClick(e, item, el) {
         const id = getItemId(item);
+
+        // Shift + 点击：选中上一次点击到本次点击之间的连续范围
+        if (e.shiftKey && lastClickedId && !isTrashMode) {
+            const order = items.map(getItemId);
+            const from = order.indexOf(lastClickedId);
+            const to = order.indexOf(id);
+            if (from !== -1 && to !== -1) {
+                if (!e.ctrlKey && !isMultiSelectMode) selectedItems.clear();
+                for (let k = Math.min(from, to); k <= Math.max(from, to); k++) selectedItems.add(order[k]);
+                syncSelectionClasses();
+                lastClickedId = id;
+                updateContextMenuState(true);
+                return;
+            }
+        }
+
         if (e.ctrlKey || isMultiSelectMode) {
             if (selectedItems.has(id)) { selectedItems.delete(id); el.classList.remove('selected'); } 
             else { selectedItems.add(id); el.classList.add('selected'); }
@@ -720,6 +793,7 @@ document.addEventListener('DOMContentLoaded', () => {
             document.querySelectorAll('.selected').forEach(x => x.classList.remove('selected'));
             selectedItems.clear(); selectedItems.add(id); el.classList.add('selected');
         }
+        lastClickedId = id;
         updateContextMenuState(true);
     }
 
@@ -732,7 +806,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const ext = item.name ? item.name.split('.').pop().toLowerCase() : '';
             if (['txt', 'md', 'js', 'html', 'css', 'json', 'xml', 'py', 'java', 'c', 'cpp', 'h', 'log', 'ini', 'conf'].includes(ext)) {
                  window.open(`/editor.html?id=${item.message_id}&name=${encodeURIComponent(item.name)}`, '_blank');
-            } else { window.open(`/download/proxy/${item.message_id}`, '_blank'); }
+            } else { downloadSingleFile(item); }
         }
     }
 
@@ -894,7 +968,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (name && name.trim()) {
             try {
                 await axios.post('/api/folder/create', { name: name.trim(), parentId: currentFolderId });
-                loadFolder(currentFolderId);
+                reloadCurrentView();
             } catch (error) { alert('创建失败'); }
         }
     });
@@ -907,8 +981,8 @@ document.addEventListener('DOMContentLoaded', () => {
         await executeUpload([fileObj], currentFolderId);
     });
 
-    // 正常模式：普通移入回收站删除
-    if (deleteBtn) deleteBtn.addEventListener('click', async () => {
+    // 正常模式：移入回收站（按钮与 Delete 快捷键共用）
+    async function executeSoftDelete() {
         if (selectedItems.size === 0) return;
         if (!confirm(`确定要删除选中的 ${selectedItems.size} 个项目吗？`)) return;
         const files = []; const folders = [];
@@ -921,25 +995,28 @@ document.addEventListener('DOMContentLoaded', () => {
             TaskManager.show('正在删除...', 'fas fa-trash');
             await axios.post('/api/delete', { files, folders, permanent: false }); 
             selectedItems.clear(); 
-            loadFolder(currentFolderId); 
+            reloadCurrentView(); 
             updateQuota(); 
             TaskManager.success('删除成功');
         } catch (error) { 
             TaskManager.error('删除失败'); 
-            alert('删除失败'); 
+            alert('删除失败');
         }
-    });
+    }
+    if (deleteBtn) deleteBtn.addEventListener('click', executeSoftDelete);
 
-    if(renameBtn) renameBtn.addEventListener('click', async () => {
+    // 重命名（按钮与 F2 快捷键共用）
+    async function startRename() {
         if (selectedItems.size !== 1) return;
         const idStr = Array.from(selectedItems)[0]; const [type, id] = parseItemId(idStr); const item = items.find(i => getItemId(i) === idStr);
         if (!item) return;
         const newName = prompt('重命名:', item.name);
         if (newName && newName !== item.name) {
-            try { await axios.post('/api/rename', { type, id, name: newName }); loadFolder(currentFolderId); } catch (error) { alert('重命名失败'); }
+            try { await axios.post('/api/rename', { type, id, name: newName }); reloadCurrentView(); } catch (error) { alert('重命名失败: ' + (error.response?.data?.message || error.message)); }
         }
-    });
-    
+    }
+    if(renameBtn) renameBtn.addEventListener('click', startRename);
+
     if(downloadBtn) downloadBtn.addEventListener('click', async () => {
         if (selectedItems.size === 0) return;
 
@@ -961,7 +1038,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const item = selectedList[0].item;
             TaskManager.show('正在请求下载...', 'fas fa-download');
             setTimeout(() => TaskManager.success('下载已开始'), 1500);
-            window.open(`/download/proxy/${item.message_id}`, '_blank');
+            downloadSingleFile(item);
             return;
         }
 
@@ -1171,30 +1248,13 @@ document.addEventListener('DOMContentLoaded', () => {
          }
     });
     
-    if(previewBtn) previewBtn.addEventListener('click', async () => {
+    if(previewBtn) previewBtn.addEventListener('click', () => {
         if (selectedItems.size !== 1) return;
-        const idStr = Array.from(selectedItems)[0]; const [type, id] = parseItemId(idStr); const item = items.find(i => getItemId(i) === idStr);
+        const idStr = Array.from(selectedItems)[0];
+        const [type] = parseItemId(idStr);
+        const item = items.find(i => getItemId(i) === idStr);
         if (!item || type !== 'file') return;
-        const ext = item.name.split('.').pop().toLowerCase();
-        const downloadUrl = `/download/proxy/${id}`;
-        
-        TaskManager.show('正在加载预览...', 'fas fa-eye');
-        let content = '';
-        if (['jpg','jpeg','png','gif','webp','svg'].includes(ext)) content = `<img src="${downloadUrl}" style="max-width:100%; max-height:80vh;">`;
-        else if (['mp4','webm'].includes(ext)) content = `<video src="${downloadUrl}" controls style="max-width:100%; max-height:80vh;"></video>`;
-        else if (['mp3','wav','ogg','flac'].includes(ext)) content = `<audio src="${downloadUrl}" controls></audio>`;
-        else if (['txt','md','json','js','css','html','xml','log'].includes(ext)) {
-             try {
-                 if(modalContent) modalContent.innerHTML = '<p>正在加载...</p>'; 
-                 if(previewModal) previewModal.style.display = 'flex';
-                 const res = await axios.get(downloadUrl, { responseType: 'text' });
-                 content = `<pre>${escapeHtml(res.data)}</pre>`;
-             } catch(e) { content = `<p style="color:red">无法预览: ${e.message}</p>`; }
-        } else content = `<div class="no-preview"><i class="fas fa-file" style="font-size:48px;margin-bottom:20px;"></i><p>不支持预览</p><a href="${downloadUrl}" class="upload-link-btn">下载文件</a></div>`;
-        
-        TaskManager.success('预览就绪');
-        if(modalContent) modalContent.innerHTML = content; 
-        if(previewModal) previewModal.style.display = 'flex';
+        openPreview(item);
     });
     if(closePreviewBtn) closePreviewBtn.onclick = () => previewModal.style.display = 'none';
     
@@ -1238,7 +1298,7 @@ document.addEventListener('DOMContentLoaded', () => {
             } else {
                 alert('文件夹加密成功。');
             }
-            loadFolder(currentFolderId); 
+            reloadCurrentView(); 
         } catch (e) { 
             alert('操作失败: ' + (e.response?.data?.message || e.message)); 
         }
@@ -1252,7 +1312,7 @@ document.addEventListener('DOMContentLoaded', () => {
     });
     
     if(searchForm) searchForm.addEventListener('submit', async (e) => {
-        e.preventDefault(); const q = searchInput.value.trim(); if(!q) return loadFolder(currentFolderId);
+        e.preventDefault(); const q = searchInput.value.trim(); if(!q) return reloadCurrentView();
         try {
             const res = await axios.get(`/api/search?q=${encodeURIComponent(q)}`);
             items = [...res.data.folders, ...res.data.files];
@@ -1283,6 +1343,8 @@ document.addEventListener('DOMContentLoaded', () => {
             if(shareOptions) shareOptions.style.display = 'block';
             if(shareResult) shareResult.style.display = 'none';
             if(sharePasswordInput) sharePasswordInput.value = '';
+            if(shareMaxDownloadsInput) shareMaxDownloadsInput.value = '';
+            if(shareQrContainer) shareQrContainer.innerHTML = '';
             if(expiresInSelect) expiresInSelect.value = '24h';
             if(customExpiresInput) customExpiresInput.style.display = 'none';
         });
@@ -1300,6 +1362,11 @@ document.addEventListener('DOMContentLoaded', () => {
         const [type, id] = parseItemId(itemStr); 
         const password = sharePasswordInput ? sharePasswordInput.value : '';
         const expiresIn = expiresInSelect ? expiresInSelect.value : '24h';
+        const maxDownloadsRaw = shareMaxDownloadsInput ? shareMaxDownloadsInput.value.trim() : '';
+        const maxDownloads = maxDownloadsRaw ? parseInt(maxDownloadsRaw, 10) : null;
+        if (maxDownloadsRaw && (!Number.isInteger(maxDownloads) || maxDownloads < 1)) {
+            return alert('下载次数上限必须是正整数');
+        }
         
         let customExpiresAt = null;
         if (expiresIn === 'custom' && customExpiresInput) {
@@ -1311,13 +1378,14 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             confirmShareBtn.disabled = true;
             confirmShareBtn.textContent = '生成中...';
-            const res = await axios.post('/api/share/create', { itemId: id, itemType: type, expiresIn, password, customExpiresAt });
+            const res = await axios.post('/api/share/create', { itemId: id, itemType: type, expiresIn, password, customExpiresAt, maxDownloads });
             if (res.data.success) {
                 if(shareOptions) shareOptions.style.display = 'none';
                 if(shareResult) shareResult.style.display = 'block';
                 const fullLink = window.location.origin + res.data.link;
                 if(shareLinkContainer) shareLinkContainer.textContent = fullLink;
                 if(copyLinkBtn) copyLinkBtn.dataset.link = fullLink;
+                if(shareQrContainer) shareQrContainer.innerHTML = renderQrSvg(fullLink);
             } else { alert('生成失败: ' + res.data.message); }
         } catch (e) { alert('请求失败: ' + e.message); } 
         finally { confirmShareBtn.disabled = false; confirmShareBtn.textContent = '生成链接'; }
@@ -1481,7 +1549,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 
                 selectedItems.clear();
                 // 无论成功失败，都刷新当前视图以显示最新状态
-                loadFolderCallback(currentFolderId);
+                loadFolderCallback();
             }
         },
 
@@ -1598,7 +1666,7 @@ document.addEventListener('DOMContentLoaded', () => {
         confirmMoveBtn.textContent = '处理中...';
         
         // 启动智能移动
-        await SmartMover.start(selectedItems, selectedMoveTargetId, items, loadFolder);
+        await SmartMover.start(selectedItems, selectedMoveTargetId, items, reloadCurrentView);
     });
 
 
@@ -1712,6 +1780,122 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     // ----------------------------------------------------
 
+    // =================================================================================
+    // 上传：并发 + 失败重试 + S3 预签名直传 + 客户端缩略图
+    // =================================================================================
+    const UPLOAD_CONCURRENCY = 3;                    // 同时上传的文件数
+    const UPLOAD_MAX_RETRIES = 2;                    // 网络抖动 / 5xx 时的重试次数
+    const DIRECT_UPLOAD_MIN_BYTES = 4 * 1024 * 1024; // ≥ 4 MB 优先走 S3 直传（不经过 Worker）
+    const PROXY_UPLOAD_MAX_BYTES = 95 * 1024 * 1024; // Worker 单次请求体上限
+
+    const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+    function isRetryableError(error) {
+        const status = error && error.response && error.response.status;
+        if (status) return status >= 500 || status === 429 || status === 408;
+        return true; // 没有响应：网络错误 / 超时
+    }
+
+    async function withRetry(fn, label) {
+        let lastError;
+        for (let attempt = 0; attempt <= UPLOAD_MAX_RETRIES; attempt++) {
+            try {
+                return await fn(attempt);
+            } catch (error) {
+                lastError = error;
+                if (error.message === 'UNSUPPORTED' || !isRetryableError(error) || attempt === UPLOAD_MAX_RETRIES) break;
+                const delay = 800 * Math.pow(2, attempt);
+                TaskManager.show(`${label} 失败，${delay / 1000} 秒后重试 (${attempt + 1}/${UPLOAD_MAX_RETRIES})`, 'fas fa-redo');
+                await sleep(delay);
+            }
+        }
+        throw lastError;
+    }
+
+    // 客户端生成图片缩略图（后端会单独存为 thumb 对象，网格预览不再加载原图）
+    async function createImageThumbnail(file, maxSize = 256) {
+        if (!file.type || !file.type.startsWith('image/') || file.type === 'image/svg+xml' || file.size === 0) return null;
+        if (typeof createImageBitmap !== 'function') return null;
+        try {
+            let bitmap;
+            try {
+                bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
+            } catch (e) {
+                bitmap = await createImageBitmap(file);
+            }
+            const scale = Math.min(1, maxSize / Math.max(bitmap.width, bitmap.height));
+            const width = Math.max(1, Math.round(bitmap.width * scale));
+            const height = Math.max(1, Math.round(bitmap.height * scale));
+            const canvas = document.createElement('canvas');
+            canvas.width = width;
+            canvas.height = height;
+            canvas.getContext('2d').drawImage(bitmap, 0, 0, width, height);
+            if (bitmap.close) bitmap.close();
+            return await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.82));
+        } catch (e) {
+            return null;
+        }
+    }
+
+    // 预签名直传：浏览器用 PUT 直接把文件写到 S3
+    function putToSignedUrl(url, file, onProgress) {
+        return new Promise((resolve, reject) => {
+            const xhr = new XMLHttpRequest();
+            xhr.open('PUT', url, true);
+            xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
+            xhr.upload.onprogress = onProgress;
+            xhr.onload = () => (xhr.status >= 200 && xhr.status < 300)
+                ? resolve()
+                : reject(new Error(`直传失败 (HTTP ${xhr.status})`));
+            xhr.onerror = () => reject(new Error('直传网络错误（请确认存储桶已配置 CORS）'));
+            xhr.send(file);
+        });
+    }
+
+    async function uploadViaPresign(file, folderId, conflictMode, onProgress) {
+        const presign = await axios.post('/api/upload/presign', {
+            folderId,
+            fileName: file.name,
+            size: file.size,
+            contentType: file.type || 'application/octet-stream',
+            conflictMode
+        });
+        if (!presign.data || !presign.data.supported) throw new Error('UNSUPPORTED');
+
+        await putToSignedUrl(presign.data.url, file, onProgress);
+
+        const done = await axios.post('/api/upload/complete', {
+            folderId,
+            key: presign.data.key,
+            ticket: presign.data.ticket,
+            name: presign.data.name,
+            contentType: file.type || 'application/octet-stream',
+            conflictMode
+        });
+        if (!done.data || !done.data.success) throw new Error((done.data && done.data.message) || '保存文件记录失败');
+    }
+
+    // 代理上传：文件经过 Worker（适合小文件，以及不支持直传的后端）
+    async function uploadViaProxy(file, folderId, conflictMode, onProgress) {
+        const formData = new FormData();
+        formData.append('files', file, file.name);
+        const thumb = await createImageThumbnail(file);
+        if (thumb) formData.append('thumb_0', thumb, 'thumb.jpg');
+
+        const res = await axios.post(`/upload?folderId=${encodeURIComponent(folderId)}&conflictMode=${conflictMode}`, formData, {
+            headers: { 'Content-Type': 'multipart/form-data' },
+            onUploadProgress: onProgress
+        });
+
+        // 后端会返回每个文件的实际结果，不能只看 HTTP 200
+        const results = res.data && Array.isArray(res.data.results) ? res.data.results : [];
+        if (res.data && res.data.success === false && results.length === 0) throw new Error(res.data.message || '上传失败');
+        if (results.length > 0) {
+            const mine = results.find(r => r.name === file.name) || results[0];
+            if (!mine || !mine.success) throw new Error((mine && mine.error) || '上传失败');
+        }
+    }
+
     async function executeUpload(inputItems, targetEncryptedId) {
         if (!inputItems || inputItems.length === 0) return alert('请选择至少一个文件');
         const rootId = targetEncryptedId || currentFolderId;
@@ -1730,10 +1914,10 @@ document.addEventListener('DOMContentLoaded', () => {
             // 关闭上传窗口，使用右下角任务栏显示进度
             uploadModal.style.display = 'none';
         }
-        
+
         if(document.getElementById('uploadForm')) document.getElementById('uploadForm').style.display = 'block';
         if(progressArea) progressArea.style.display = 'none';
-        
+
         TaskManager.show('准备上传...', 'fas fa-cloud-upload-alt');
 
         // 重置冲突解决状态
@@ -1741,9 +1925,10 @@ document.addEventListener('DOMContentLoaded', () => {
         conflictResolutionState.choice = null;
 
         const totalBytes = queue.reduce((acc, item) => acc + item.file.size, 0);
-        let loadedBytesGlobal = 0;
+        const progressByIndex = new Array(queue.length).fill(0);
         let successCount = 0;
         let failCount = 0;
+        let started = 0;
         const failedFiles = [];
         const recordFailure = (name, reason) => {
             failCount++;
@@ -1751,12 +1936,21 @@ document.addEventListener('DOMContentLoaded', () => {
         };
         const pathCache = {}; pathCache[''] = rootId;
 
+        const reportProgress = (index, loaded, label) => {
+            progressByIndex[index] = loaded;
+            const loadedGlobal = progressByIndex.reduce((a, b) => a + b, 0);
+            const percent = totalBytes > 0 ? Math.min(100, Math.round((loadedGlobal * 100) / totalBytes)) : 0;
+            TaskManager.update(percent, label);
+        };
+
+        // ---------- 阶段一（串行）：解析目录、验重、让用户决定冲突 ----------
+        const plan = [];
         for (let i = 0; i < queue.length; i++) {
             const item = queue[i];
             const file = item.file;
             const relPath = item.path || '';
             let targetFolderId = rootId;
-            const statusMsg = `[${i + 1}/${queue.length}] 上传: ${file.name}`;
+            const statusMsg = `[${i + 1}/${queue.length}] 准备: ${file.name}`;
             if(uploadStatusText) uploadStatusText.textContent = statusMsg;
             TaskManager.show(statusMsg, 'fas fa-file-upload');
 
@@ -1764,20 +1958,17 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (pathCache[relPath]) targetFolderId = pathCache[relPath];
                 else { targetFolderId = await ensureRemotePath(relPath, rootId); pathCache[relPath] = targetFolderId; }
 
-                // 新逻辑：先验重
-                let conflictMode = 'rename'; 
+                let conflictMode = 'rename';
                 let shouldUpload = true;
 
                 try {
-                    // 发起后端检查
                     const checkRes = await axios.post('/api/file/check', {
                         folderId: targetFolderId, 
                         fileName: file.name
                     });
-                    
+
                     if (checkRes.data.exists) {
-                         // 如果存在，处理冲突逻辑
-                         if (conflictResolutionState.applyToAll && conflictResolutionState.choice) {
+                        if (conflictResolutionState.applyToAll && conflictResolutionState.choice) {
                             conflictMode = conflictResolutionState.choice;
                         } else {
                             const result = await showConflictModal(`目标位置已存在文件: "${file.name}"`);
@@ -1787,7 +1978,7 @@ document.addEventListener('DOMContentLoaded', () => {
                                 conflictResolutionState.choice = conflictMode;
                             }
                         }
-                        
+
                         if (conflictMode === 'cancel') {
                             for (let k = i; k < queue.length; k++) recordFailure(queue[k].file.name, '已取消');
                             break;
@@ -1796,45 +1987,55 @@ document.addEventListener('DOMContentLoaded', () => {
                     }
                 } catch (checkErr) {
                     console.warn('验重请求失败，将尝试直接重命名上传:', checkErr);
-                    // 如果验重接口挂了，默认继续上传（后端默认是 rename）
                 }
 
-                if (shouldUpload) {
-                    const formData = new FormData();
-                    formData.append('files', file, file.name);
-
-                    let currentFileLoaded = 0;
-                    const uploadRes = await axios.post(`/upload?folderId=${targetFolderId || ''}&conflictMode=${conflictMode}`, formData, {
-                        headers: { 'Content-Type': 'multipart/form-data' },
-                        onUploadProgress: (p) => {
-                            const diff = p.loaded - currentFileLoaded;
-                            currentFileLoaded = p.loaded;
-                            loadedBytesGlobal += diff;
-                            if (totalBytes > 0 && progressBar) {
-                                const percent = Math.min(100, Math.round((loadedBytesGlobal * 100) / totalBytes));
-                                // 仅更新悬浮窗进度
-                                TaskManager.update(percent, statusMsg); 
-                            }
-                        }
-                    });
-
-                    // 后端会返回每个文件的实际结果，不能只看 HTTP 200
-                    const results = uploadRes.data && Array.isArray(uploadRes.data.results) ? uploadRes.data.results : [];
-                    if (uploadRes.data && uploadRes.data.success === false && results.length === 0) {
-                        recordFailure(file.name, uploadRes.data.message || '上传失败');
-                    } else if (results.length > 0) {
-                        const mine = results.find(r => r.name === file.name) || results[0];
-                        if (mine && mine.success) successCount++;
-                        else recordFailure(file.name, mine && mine.error ? mine.error : '上传失败');
-                    } else {
-                        successCount++;
-                    }
-                } else {
-                    // 跳过也视为已处理
-                }
+                if (shouldUpload) plan.push({ index: i, file, targetFolderId, conflictMode });
             } catch (error) {
                 recordFailure(file.name, error.response?.data?.message || error.message || '网络错误');
             }
+        }
+
+        // ---------- 阶段二（并发）：真正上传，失败自动重试 ----------
+        let cursor = 0;
+        const runWorker = async () => {
+            while (cursor < plan.length) {
+                const task = plan[cursor++];
+                const { index, file, targetFolderId, conflictMode } = task;
+                const label = `[${++started}/${plan.length}] 上传: ${file.name}`;
+                if(uploadStatusText) uploadStatusText.textContent = label;
+                TaskManager.show(label, 'fas fa-cloud-upload-alt');
+
+                const onProgress = (evt) => reportProgress(index, evt.loaded || 0, label);
+                try {
+                    let done = false;
+                    if (file.size >= DIRECT_UPLOAD_MIN_BYTES) {
+                        try {
+                            await withRetry(() => uploadViaPresign(file, targetFolderId, conflictMode, onProgress), file.name);
+                            done = true;
+                        } catch (directError) {
+                            // 后端不支持直传，或直传失败但文件不大：回退到代理上传
+                            if (directError.message === 'UNSUPPORTED' || file.size <= PROXY_UPLOAD_MAX_BYTES) {
+                                console.warn('直传不可用，改用代理上传:', directError.message);
+                            } else {
+                                throw directError;
+                            }
+                        }
+                    }
+                    if (!done) {
+                        await withRetry(() => uploadViaProxy(file, targetFolderId, conflictMode, onProgress), file.name);
+                    }
+                    progressByIndex[index] = file.size;
+                    successCount++;
+                } catch (error) {
+                    recordFailure(file.name, error.response?.data?.message || error.message || '网络错误');
+                }
+            }
+        };
+
+        if (plan.length > 0) {
+            const workers = [];
+            for (let w = 0; w < Math.min(UPLOAD_CONCURRENCY, plan.length); w++) workers.push(runWorker());
+            await Promise.all(workers);
         }
 
         let resultMsg = `上传结束。\n成功: ${successCount}\n失败: ${failCount}`;
@@ -1852,7 +2053,7 @@ document.addEventListener('DOMContentLoaded', () => {
         setTimeout(() => {
             if(uploadForm) uploadForm.reset();
             if(uploadStatusText) uploadStatusText.textContent = '';
-            loadFolder(currentFolderId);
+            reloadCurrentView();
             updateQuota();
         }, 1000);
     }
@@ -2019,6 +2220,805 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
+    // =================================================================================
+    // 第二梯队功能：直链下载 / 预览增强 / 收藏 / 标签 / 批量重命名 / 版本 / 账户
+    // =================================================================================
+
+    // ---------- 通用小工具 ----------
+    function showModal(id) { const el = document.getElementById(id); if (el) el.style.display = 'block'; }
+    function hideModal(id) { const el = document.getElementById(id); if (el) el.style.display = 'none'; }
+    function isAnyModalOpen() {
+        return Array.from(document.querySelectorAll('.modal')).some(m => m.style.display && m.style.display !== 'none');
+    }
+    function selectedEntries() {
+        return Array.from(selectedItems).map(idStr => {
+            const [type, id] = parseItemId(idStr);
+            return { type, id, idStr, item: items.find(i => getItemId(i) === idStr) };
+        }).filter(entry => entry.item);
+    }
+    function makeButton(label, className, onClick) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = className;
+        button.textContent = label;
+        button.addEventListener('click', onClick);
+        return button;
+    }
+    function errorMessage(e) {
+        return (e && e.response && e.response.data && e.response.data.message) || (e && e.message) || '未知错误';
+    }
+
+    function renderQrSvg(text) {
+        try {
+            if (typeof qrcode !== 'function') return '';
+            const qr = qrcode(0, 'M');
+            qr.addData(text);
+            qr.make();
+            return qr.createSvgTag({ scalable: true, margin: 2 });
+        } catch (e) {
+            console.warn('二维码生成失败:', e);
+            return '';
+        }
+    }
+
+    // ---------- 下载：优先 S3 预签名直链，不支持时回退到代理 ----------
+    function triggerDownload(url, name) {
+        const link = document.createElement('a');
+        link.href = url;
+        if (name) link.download = name;
+        link.rel = 'noopener';
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+    }
+
+    async function downloadSingleFile(item) {
+        if (!item || item.type !== 'file') return;
+        try {
+            const res = await axios.get(`/api/file/presign/${encodeURIComponent(item.message_id)}`);
+            if (res.data && res.data.supported && res.data.url) {
+                triggerDownload(res.data.url, item.name);
+                return;
+            }
+        } catch (e) {
+            // 后端不支持直链或生成失败：回退到代理下载
+        }
+        triggerDownload(`/download/proxy/${encodeURIComponent(item.message_id)}`, item.name);
+    }
+
+    // ---------- 预览：代码高亮 / Markdown / PDF / 音视频流 ----------
+    const HLJS_LANG_ALIASES = {
+        h: 'c', hpp: 'cpp', cc: 'cpp', js: 'javascript', mjs: 'javascript', ts: 'typescript',
+        py: 'python', rb: 'ruby', yml: 'yaml', sh: 'bash', zsh: 'bash', html: 'xml', htm: 'xml',
+        svg: 'xml', md: 'markdown', conf: 'ini', log: 'plaintext', txt: 'plaintext',
+        cs: 'csharp', rs: 'rust', kt: 'kotlin'
+    };
+    const TEXT_PREVIEW_EXTENSIONS = [
+        'txt','md','markdown','js','mjs','ts','tsx','jsx','html','htm','css','scss','less','json','xml','svg',
+        'py','java','c','cpp','h','hpp','go','rs','rb','php','sh','bash','zsh','sql','yaml','yml','toml',
+        'ini','conf','log','vue','kt','swift','lua','pl','diff','patch','csv'
+    ];
+
+    function renderCodeHtml(text, ext) {
+        if (typeof hljs === 'undefined') return `<pre>${escapeHtml(text)}</pre>`;
+        const language = HLJS_LANG_ALIASES[ext] || ext;
+        try {
+            if (hljs.getLanguage(language)) {
+                return `<pre><code class="hljs">${hljs.highlight(text, { language, ignoreIllegals: true }).value}</code></pre>`;
+            }
+            return `<pre><code class="hljs">${hljs.highlightAuto(text).value}</code></pre>`;
+        } catch (e) {
+            return `<pre>${escapeHtml(text)}</pre>`;
+        }
+    }
+
+    function renderMarkdownHtml(text) {
+        if (typeof marked === 'undefined' || typeof DOMPurify === 'undefined') return `<pre>${escapeHtml(text)}</pre>`;
+        try {
+            return `<div class="markdown-body">${DOMPurify.sanitize(marked.parse(text))}</div>`;
+        } catch (e) {
+            return `<pre>${escapeHtml(text)}</pre>`;
+        }
+    }
+
+    async function openPreview(item) {
+        const ext = item.name ? item.name.split('.').pop().toLowerCase() : '';
+        const mimetype = item.mimetype || '';
+        const previewUrl = `/api/file/preview/${encodeURIComponent(item.message_id)}`;
+        const downloadUrl = `/download/proxy/${encodeURIComponent(item.message_id)}`;
+
+        TaskManager.show('正在加载预览...', 'fas fa-eye');
+        if (modalContent) modalContent.innerHTML = '<p>正在加载...</p>';
+        if (previewModal) previewModal.style.display = 'flex';
+
+        let content = '';
+        try {
+            if (['jpg','jpeg','png','gif','webp','svg','bmp','ico','avif'].includes(ext) || mimetype.startsWith('image/')) {
+                content = `<img src="${previewUrl}" alt="${escapeHtml(item.name)}">`;
+            } else if (['mp4','webm','mov','m4v','ogv'].includes(ext) || mimetype.startsWith('video/')) {
+                content = `<video src="${previewUrl}" controls preload="metadata" style="max-width:100%; max-height:100%;"></video>`;
+            } else if (['mp3','wav','ogg','flac','m4a','aac','opus'].includes(ext) || mimetype.startsWith('audio/')) {
+                content = `<div style="padding:40px; text-align:center;">
+                    <i class="fas fa-file-audio" style="font-size:64px; color:#007bff;"></i>
+                    <p style="margin:20px 0;">${escapeHtml(item.name)}</p>
+                    <audio src="${previewUrl}" controls></audio>
+                </div>`;
+            } else if (ext === 'pdf' || mimetype === 'application/pdf') {
+                content = `<iframe src="${previewUrl}" title="${escapeHtml(item.name)}"></iframe>`;
+            } else if (TEXT_PREVIEW_EXTENSIONS.includes(ext) || mimetype.startsWith('text/')) {
+                const res = await axios.get(previewUrl, { responseType: 'text', transformResponse: [(data) => data] });
+                const text = typeof res.data === 'string' ? res.data : String(res.data ?? '');
+                content = (ext === 'md' || ext === 'markdown') ? renderMarkdownHtml(text) : renderCodeHtml(text, ext);
+            } else {
+                content = `<div class="no-preview"><i class="fas fa-file" style="font-size:48px;margin-bottom:20px;"></i><p>不支持预览此类型</p><a href="${downloadUrl}" class="upload-link-btn">下载文件</a></div>`;
+            }
+            TaskManager.success('预览就绪');
+        } catch (e) {
+            content = `<p style="color:#dc3545;">无法预览: ${escapeHtml(errorMessage(e))}</p>`;
+            TaskManager.error('预览失败');
+        }
+        if (modalContent) modalContent.innerHTML = content;
+    }
+
+    // ---------- 虚拟视图：收藏 / 最近 / 标签 ----------
+    const VIRTUAL_VIEWS = {
+        starred: { title: '收藏', icon: 'fas fa-star', url: '/api/items/starred' },
+        recent: { title: '最近访问', icon: 'fas fa-clock', url: '/api/items/recent' },
+        tag: { title: '标签', icon: 'fas fa-tags', url: '/api/items/tag' }
+    };
+
+    function updateViewButtons() {
+        const map = { starred: 'starredViewBtn', recent: 'recentViewBtn', tag: 'tagsViewBtn' };
+        Object.entries(map).forEach(([kind, id]) => {
+            const el = document.getElementById(id);
+            if (el) el.classList.toggle('active-view', !!virtualView && virtualView.kind === kind);
+        });
+    }
+
+    async function loadVirtualView(kind, tag = null) {
+        const view = VIRTUAL_VIEWS[kind];
+        if (!view) return;
+
+        isTrashMode = false;
+        virtualView = { kind, tag };
+        currentFolderId = null;
+        lastClickedId = null;
+        selectedItems.clear();
+        updateContextMenuState(false);
+        updateViewButtons();
+        if (trashBanner) trashBanner.style.display = 'none';
+
+        if (breadcrumb) {
+            breadcrumb.innerHTML = `<span><i class="${view.icon}"></i> ${view.title}${tag ? '：' + escapeHtml(tag) : ''}</span>
+                <a href="#" id="exitVirtualLink" style="margin-left:15px; font-size:0.9rem; color:#007bff; text-decoration:none; cursor:pointer;">
+                    <i class="fas fa-sign-out-alt"></i> 返回根目录
+                </a>`;
+            const exitLink = document.getElementById('exitVirtualLink');
+            if (exitLink) exitLink.onclick = (e) => { e.preventDefault(); window.location.href = '/'; };
+        }
+
+        try {
+            const url = kind === 'tag' ? `${view.url}?tag=${encodeURIComponent(tag || '')}` : view.url;
+            const res = await axios.get(url);
+            items = [...(res.data.folders || []), ...(res.data.files || [])];
+            renderItems(items);
+        } catch (e) {
+            if (itemGrid) itemGrid.innerHTML = `<div class="error-msg" style="text-align:center; padding:20px; color:#dc3545;">加载失败: ${escapeHtml(errorMessage(e))}</div>`;
+        }
+    }
+
+    // 普通目录视图与虚拟视图的统一刷新入口
+    function reloadCurrentView() {
+        if (virtualView) return loadVirtualView(virtualView.kind, virtualView.tag);
+        return loadFolder(currentFolderId);
+    }
+
+    // ---------- 收藏 ----------
+    async function toggleStar() {
+        const targets = selectedEntries();
+        if (targets.length === 0) return;
+        const next = !targets[0].item.starred;
+        TaskManager.show(next ? '正在收藏...' : '正在取消收藏...', 'fas fa-star');
+
+        let failed = 0;
+        for (const target of targets) {
+            try {
+                await axios.post('/api/item/meta', { itemType: target.type, itemId: target.id, starred: next });
+            } catch (e) {
+                failed++;
+            }
+        }
+        if (failed > 0) TaskManager.error(`${failed} 个项目操作失败`);
+        else TaskManager.success(next ? '已收藏' : '已取消收藏');
+        selectedItems.clear();
+        reloadCurrentView();
+    }
+
+    // ---------- 标签 ----------
+    let tagsTargetId = null;
+
+    async function loadTagSuggestions() {
+        const box = document.getElementById('tagsSuggestions');
+        if (!box) return;
+        try {
+            const res = await axios.get('/api/tags');
+            const tags = res.data.tags || [];
+            box.innerHTML = '';
+            if (tags.length === 0) {
+                box.innerHTML = '<span class="section-note">还没有任何标签</span>';
+                return;
+            }
+            tags.forEach(tag => {
+                const chip = document.createElement('span');
+                chip.className = 'tag-chip';
+                chip.textContent = tag.name;
+                chip.addEventListener('click', () => {
+                    const input = document.getElementById('tagsInput');
+                    const current = input.value.split(/[，,]/).map(v => v.trim()).filter(Boolean);
+                    if (!current.includes(tag.name)) current.push(tag.name);
+                    input.value = current.join(', ');
+                });
+                box.appendChild(chip);
+            });
+        } catch (e) {
+            box.innerHTML = '';
+        }
+    }
+
+    function openTagsModal() {
+        const entries = selectedEntries();
+        if (entries.length !== 1 || entries[0].type !== 'file') return;
+        const { id, item } = entries[0];
+        tagsTargetId = id;
+        const input = document.getElementById('tagsInput');
+        if (input) {
+            input.value = item.tags ? String(item.tags).split(',').join(', ') : '';
+            input.focus();
+        }
+        showModal('tagsModal');
+        loadTagSuggestions();
+    }
+
+    async function saveTags() {
+        if (!tagsTargetId) return;
+        const raw = document.getElementById('tagsInput').value;
+        try {
+            await axios.post('/api/item/meta', { itemType: 'file', itemId: tagsTargetId, tags: raw });
+            hideModal('tagsModal');
+            TaskManager.success('标签已更新');
+            reloadCurrentView();
+        } catch (e) {
+            alert('保存失败: ' + errorMessage(e));
+        }
+    }
+
+    async function openTagList() {
+        const body = document.getElementById('tagListBody');
+        if (!body) return;
+        showModal('tagListModal');
+        body.innerHTML = '加载中...';
+        try {
+            const res = await axios.get('/api/tags');
+            const tags = res.data.tags || [];
+            if (tags.length === 0) {
+                body.innerHTML = '<p class="section-note">还没有任何标签。在文件上右键 → “标签” 即可添加。</p>';
+                return;
+            }
+            const list = document.createElement('div');
+            list.className = 'tag-list';
+            tags.forEach(tag => {
+                const chip = document.createElement('span');
+                chip.className = 'tag-chip';
+                chip.innerHTML = `${escapeHtml(tag.name)}<span class="count">${tag.count}</span>`;
+                chip.addEventListener('click', () => {
+                    hideModal('tagListModal');
+                    loadVirtualView('tag', tag.name);
+                });
+                list.appendChild(chip);
+            });
+            body.innerHTML = '';
+            body.appendChild(list);
+        } catch (e) {
+            body.innerHTML = `<p style="color:#dc3545;">加载失败: ${escapeHtml(errorMessage(e))}</p>`;
+        }
+    }
+
+    // ---------- 批量重命名 ----------
+    let batchRows = [];
+
+    function openBatchRename() {
+        const entries = selectedEntries();
+        if (entries.length < 2) return alert('请选择至少 2 个项目');
+        const list = document.getElementById('batchRenameList');
+        if (!list) return;
+
+        batchRows = [];
+        list.innerHTML = '';
+        entries.forEach(({ type, id, item }) => {
+            const row = document.createElement('div');
+            row.className = 'batch-row';
+
+            const oldName = document.createElement('div');
+            oldName.className = 'old-name';
+            oldName.title = item.name;
+            oldName.innerHTML = `<i class="${getIconClass(item)}"></i> ${escapeHtml(item.name)}`;
+
+            const input = document.createElement('input');
+            input.type = 'text';
+            input.className = 'form-control';
+            input.value = item.name;
+            input.dataset.original = item.name;
+            input.addEventListener('input', () => row.classList.toggle('changed', input.value !== input.dataset.original));
+
+            row.appendChild(oldName);
+            row.appendChild(input);
+            list.appendChild(row);
+            batchRows.push({ type, id, input });
+        });
+
+        ['batchPrefix', 'batchSuffix', 'batchFind', 'batchReplace'].forEach(id => {
+            const el = document.getElementById(id);
+            if (el) el.value = '';
+        });
+        showModal('batchRenameModal');
+    }
+
+    // 把“前缀 / 后缀 / 查找替换”一次性应用到列表中的所有名称
+    function applyBatchTools() {
+        const prefix = document.getElementById('batchPrefix').value;
+        const suffix = document.getElementById('batchSuffix').value;
+        const find = document.getElementById('batchFind').value;
+        const replace = document.getElementById('batchReplace').value;
+        batchRows.forEach(({ input }) => {
+            let name = input.dataset.original;
+            if (find) name = name.split(find).join(replace);
+            name = prefix + name + suffix;
+            input.value = name;
+            input.dispatchEvent(new Event('input'));
+        });
+    }
+
+    async function submitBatchRename() {
+        const payload = batchRows
+            .filter(row => row.input.value !== row.input.dataset.original)
+            .map(row => ({ type: row.type, id: row.id, name: row.input.value }));
+        if (payload.length === 0) return alert('没有需要重命名的项目（名称未修改）');
+
+        const confirmBtn = document.getElementById('confirmBatchRenameBtn');
+        confirmBtn.disabled = true;
+        try {
+            const res = await axios.post('/api/rename/batch', { items: payload });
+            const results = res.data.results || [];
+            const failed = results.filter(r => !r.success);
+            const list = document.getElementById('batchRenameList');
+            list.innerHTML = `<div class="batch-result">
+                <p class="ok">成功 ${results.length - failed.length} 项，失败 ${failed.length} 项</p>
+                ${failed.map(r => `<p class="fail">${escapeHtml(r.name || String(r.id || ''))}：${escapeHtml(r.message || '失败')}</p>`).join('')}
+            </div>`;
+            if (failed.length === 0) setTimeout(() => hideModal('batchRenameModal'), 800);
+            selectedItems.clear();
+            reloadCurrentView();
+        } catch (e) {
+            alert('批量重命名失败: ' + errorMessage(e));
+        } finally {
+            confirmBtn.disabled = false;
+        }
+    }
+
+    // ---------- 历史版本 ----------
+    let versionsFile = null;
+
+    async function openVersions() {
+        const entries = selectedEntries();
+        if (entries.length !== 1 || entries[0].type !== 'file') return;
+        versionsFile = { id: entries[0].id, name: entries[0].item.name };
+        showModal('versionsModal');
+        await loadVersions();
+    }
+
+    async function loadVersions() {
+        const list = document.getElementById('versionsList');
+        const info = document.getElementById('versionsInfo');
+        const clearBtn = document.getElementById('clearVersionsBtn');
+        if (!versionsFile || !list) return;
+
+        list.innerHTML = '加载中...';
+        try {
+            const res = await axios.get(`/api/file/versions?messageId=${encodeURIComponent(versionsFile.id)}`);
+            const versions = res.data.versions || [];
+            const current = res.data.current || {};
+            info.textContent = `当前版本：${formatSize(current.size)}，${current.date ? new Date(current.date).toLocaleString() : '未知时间'}。最多保留最近 ${res.data.maxVersions} 个历史版本。`;
+            if (clearBtn) clearBtn.style.display = versions.length ? '' : 'none';
+
+            if (versions.length === 0) {
+                list.innerHTML = '<div class="batch-result">暂无历史版本。覆盖上传或在线编辑保存后，旧内容会自动出现在这里。</div>';
+                return;
+            }
+
+            list.innerHTML = '';
+            versions.forEach((version, index) => {
+                const row = document.createElement('div');
+                row.className = 'version-row';
+
+                const meta = document.createElement('div');
+                meta.innerHTML = `<div>版本 ${versions.length - index} · ${formatSize(version.size)}</div>
+                    <div class="meta">${new Date(version.createdAt).toLocaleString()}${version.storageType ? ' · ' + escapeHtml(version.storageType) : ''}</div>`;
+
+                const actions = document.createElement('div');
+                actions.className = 'actions';
+                actions.appendChild(makeButton('下载', 'btn btn-sm', () => {
+                    window.open(`/api/file/version/download?messageId=${encodeURIComponent(versionsFile.id)}&versionId=${version.id}`, '_blank');
+                }));
+                actions.appendChild(makeButton('恢复', 'btn btn-sm primary-btn', () => restoreVersion(version.id)));
+                actions.appendChild(makeButton('删除', 'btn btn-sm danger-btn', () => deleteVersion(version.id)));
+
+                row.appendChild(meta);
+                row.appendChild(actions);
+                list.appendChild(row);
+            });
+        } catch (e) {
+            list.innerHTML = `<div class="batch-result fail">加载失败: ${escapeHtml(errorMessage(e))}</div>`;
+        }
+    }
+
+    async function restoreVersion(versionId) {
+        if (!versionsFile) return;
+        if (!confirm('确定恢复到此版本？当前内容会作为新版本保留。')) return;
+        try {
+            await axios.post('/api/file/version/restore', { messageId: versionsFile.id, versionId });
+            TaskManager.success('已恢复');
+            hideModal('versionsModal');
+            reloadCurrentView();
+            updateQuota();
+        } catch (e) {
+            alert('恢复失败: ' + errorMessage(e));
+        }
+    }
+
+    async function deleteVersion(versionId) {
+        if (!versionsFile) return;
+        if (!confirm('确定删除此历史版本？此操作无法撤销。')) return;
+        try {
+            await axios.post('/api/file/version/delete', { messageId: versionsFile.id, versionId });
+            await loadVersions();
+            updateQuota();
+        } catch (e) {
+            alert('删除失败: ' + errorMessage(e));
+        }
+    }
+
+    async function clearVersions() {
+        if (!versionsFile) return;
+        if (!confirm('确定清空全部历史版本？此操作无法撤销。')) return;
+        try {
+            await axios.post('/api/file/versions/clear', { messageId: versionsFile.id });
+            await loadVersions();
+            updateQuota();
+        } catch (e) {
+            alert('清空失败: ' + errorMessage(e));
+        }
+    }
+
+    // ---------- 账户与安全：会话 / 两步验证 / 用量 / 操作记录 ----------
+    let accountTab = 'sessions';
+
+    function openAccountModal(tab) {
+        showModal('accountModal');
+        switchAccountTab(tab || accountTab);
+    }
+
+    function switchAccountTab(tab) {
+        accountTab = tab;
+        document.querySelectorAll('#accountTabs .tab-btn').forEach(button => {
+            button.classList.toggle('active', button.dataset.tab === tab);
+        });
+        const body = document.getElementById('accountTabBody');
+        if (!body) return;
+        body.innerHTML = '加载中...';
+        if (tab === 'sessions') renderSessions(body);
+        else if (tab === 'twofa') renderTwoFactor(body);
+        else if (tab === 'usage') renderUsage(body);
+        else renderAuditLog(body);
+    }
+
+    function summarizeUserAgent(ua) {
+        if (!ua) return '未知设备';
+        const browser = /Edg\//.test(ua) ? 'Edge'
+            : /Chrome\//.test(ua) ? 'Chrome'
+            : /Firefox\//.test(ua) ? 'Firefox'
+            : /Safari\//.test(ua) ? 'Safari'
+            : '浏览器';
+        const os = /Windows/.test(ua) ? 'Windows'
+            : /Android/.test(ua) ? 'Android'
+            : /iPhone|iPad/.test(ua) ? 'iOS'
+            : /Mac OS X/.test(ua) ? 'macOS'
+            : /Linux/.test(ua) ? 'Linux'
+            : '';
+        return os ? `${browser} · ${os}` : browser;
+    }
+
+    async function renderSessions(body) {
+        try {
+            const res = await axios.get('/api/sessions');
+            const sessions = res.data.sessions || [];
+            body.innerHTML = `
+                <p class="section-note">共 ${sessions.length} 个登录会话。发现陌生设备时请立即撤销。</p>
+                <div style="margin-bottom:10px;"><button type="button" class="btn btn-sm danger-btn" id="revokeOthersBtn">撤销其他会话</button></div>
+                <table class="data-table">
+                    <thead><tr><th>设备</th><th>IP</th><th>登录时间</th><th>过期时间</th><th></th></tr></thead>
+                    <tbody>
+                        ${sessions.map(session => `
+                            <tr>
+                                <td>${escapeHtml(summarizeUserAgent(session.userAgent))}${session.current ? ' <span class="badge badge-current">当前</span>' : ''}</td>
+                                <td>${escapeHtml(session.ip || '-')}</td>
+                                <td>${session.createdAt ? new Date(session.createdAt).toLocaleString() : '-'}</td>
+                                <td>${new Date(session.expiresAt).toLocaleString()}</td>
+                                <td>${session.current ? '' : `<button type="button" class="btn btn-sm danger-btn" data-session-id="${session.id}">撤销</button>`}</td>
+                            </tr>`).join('')}
+                    </tbody>
+                </table>`;
+
+            const revokeOthers = document.getElementById('revokeOthersBtn');
+            if (revokeOthers) revokeOthers.addEventListener('click', async () => {
+                if (!confirm('确定撤销除当前设备外的全部会话？')) return;
+                try {
+                    await axios.post('/api/sessions/revoke-others');
+                    renderSessions(body);
+                } catch (e) {
+                    alert('操作失败: ' + errorMessage(e));
+                }
+            });
+
+            body.querySelectorAll('[data-session-id]').forEach(button => {
+                button.addEventListener('click', async () => {
+                    try {
+                        await axios.delete(`/api/sessions/${button.dataset.sessionId}`);
+                        renderSessions(body);
+                    } catch (e) {
+                        alert('撤销失败: ' + errorMessage(e));
+                    }
+                });
+            });
+        } catch (e) {
+            body.innerHTML = `<p style="color:#dc3545;">加载失败: ${escapeHtml(errorMessage(e))}</p>`;
+        }
+    }
+
+    function showBackupCodes(container, codes) {
+        container.innerHTML = `
+            <p><strong>请立即保存恢复码</strong>（只显示这一次）：</p>
+            <div class="backup-codes">${codes.map(code => `<span>${escapeHtml(code)}</span>`).join('')}</div>
+            <button type="button" class="btn btn-sm" id="copyBackupCodesBtn">复制恢复码</button>`;
+        const copyBtn = document.getElementById('copyBackupCodesBtn');
+        if (copyBtn) copyBtn.addEventListener('click', () => {
+            navigator.clipboard.writeText(codes.join('\n')).then(() => { copyBtn.textContent = '已复制'; });
+        });
+    }
+
+    async function renderTwoFactor(body) {
+        try {
+            const res = await axios.get('/api/2fa/status');
+            if (res.data.enabled) {
+                body.innerHTML = `
+                    <p>两步验证 <span class="badge badge-current">已开启</span>，剩余恢复码 ${res.data.backupCodesLeft} 个。</p>
+                    <div class="inline-form">
+                        <input type="password" id="twofaPassword" class="form-control" placeholder="当前密码">
+                        <input type="text" id="twofaCode" class="form-control" placeholder="验证码 / 恢复码">
+                        <button type="button" class="btn danger-btn" id="twofaDisableBtn">关闭两步验证</button>
+                    </div>
+                    <div class="inline-form">
+                        <input type="password" id="twofaRegenPassword" class="form-control" placeholder="当前密码">
+                        <button type="button" class="btn" id="twofaRegenBtn">重新生成恢复码</button>
+                    </div>
+                    <div id="twofaResult"></div>`;
+
+                document.getElementById('twofaDisableBtn').addEventListener('click', async () => {
+                    const password = document.getElementById('twofaPassword').value;
+                    const code = document.getElementById('twofaCode').value.trim();
+                    if (!password || !code) return alert('请输入当前密码和验证码（或恢复码）');
+                    try {
+                        await axios.post('/api/2fa/disable', { password, code });
+                        renderTwoFactor(body);
+                    } catch (e) {
+                        alert('关闭失败: ' + errorMessage(e));
+                    }
+                });
+
+                document.getElementById('twofaRegenBtn').addEventListener('click', async () => {
+                    const password = document.getElementById('twofaRegenPassword').value;
+                    if (!password) return alert('请输入当前密码');
+                    try {
+                        const regen = await axios.post('/api/2fa/backup-codes', { password });
+                        showBackupCodes(document.getElementById('twofaResult'), regen.data.backupCodes || []);
+                    } catch (e) {
+                        alert('生成失败: ' + errorMessage(e));
+                    }
+                });
+                return;
+            }
+
+            body.innerHTML = `
+                <p>两步验证未开启。开启后，登录时除了密码还需要输入身份验证器应用生成的 6 位验证码。</p>
+                <div class="inline-form">
+                    <input type="password" id="twofaPassword" class="form-control" placeholder="当前密码">
+                    <button type="button" class="btn primary-btn" id="twofaSetupBtn">开始设置</button>
+                </div>
+                <div id="twofaResult"></div>`;
+
+            document.getElementById('twofaSetupBtn').addEventListener('click', async () => {
+                const password = document.getElementById('twofaPassword').value;
+                if (!password) return alert('请输入当前密码');
+                try {
+                    const setup = await axios.post('/api/2fa/setup', { password });
+                    const result = document.getElementById('twofaResult');
+                    result.innerHTML = `
+                        <div class="twofa-setup">
+                            <p>用身份验证器应用（Google Authenticator / 1Password 等）扫描二维码，或手动输入密钥：</p>
+                            <div class="qr-box">${renderQrSvg(setup.data.otpauthUri)}</div>
+                            <div class="secret-code">${escapeHtml(setup.data.secret)}</div>
+                            <div class="inline-form" style="justify-content:center;">
+                                <input type="text" id="twofaCode" class="form-control" placeholder="输入 6 位验证码" inputmode="numeric" maxlength="6">
+                                <button type="button" class="btn primary-btn" id="twofaEnableBtn">验证并开启</button>
+                            </div>
+                        </div>`;
+                    document.getElementById('twofaEnableBtn').addEventListener('click', async () => {
+                        const code = document.getElementById('twofaCode').value.trim();
+                        if (!code) return alert('请输入验证码');
+                        try {
+                            const enabled = await axios.post('/api/2fa/enable', { code });
+                            body.innerHTML = '<p>两步验证 <span class="badge badge-current">已开启</span>。</p><div id="twofaResult"></div>';
+                            showBackupCodes(document.getElementById('twofaResult'), enabled.data.backupCodes || []);
+                        } catch (e) {
+                            alert('开启失败: ' + errorMessage(e));
+                        }
+                    });
+                } catch (e) {
+                    alert('设置失败: ' + errorMessage(e));
+                }
+            });
+        } catch (e) {
+            body.innerHTML = `<p style="color:#dc3545;">加载失败: ${escapeHtml(errorMessage(e))}</p>`;
+        }
+    }
+
+    async function renderUsage(body) {
+        try {
+            const res = await axios.get('/api/user/metrics?days=14');
+            const series = res.data.series || [];
+            const totals = series.reduce((acc, day) => {
+                acc.upload += day.upload || 0;
+                acc.uploadBytes += day.uploadBytes || 0;
+                acc.download += day.download || 0;
+                acc.downloadBytes += day.downloadBytes || 0;
+                acc.shareDownload += day.shareDownload || 0;
+                return acc;
+            }, { upload: 0, uploadBytes: 0, download: 0, downloadBytes: 0, shareDownload: 0 });
+
+            const maxBytes = Math.max(1, ...series.map(day => Math.max(day.uploadBytes || 0, day.downloadBytes || 0)));
+            const columns = series.map(day => {
+                const up = Math.round(((day.uploadBytes || 0) / maxBytes) * 100);
+                const down = Math.round(((day.downloadBytes || 0) / maxBytes) * 100);
+                return `<div class="usage-col" title="${day.day}&#10;上传 ${formatSize(day.uploadBytes || 0)}（${day.upload || 0} 次）&#10;下载 ${formatSize(day.downloadBytes || 0)}（${day.download || 0} 次）">
+                    <div style="display:flex; align-items:flex-end; gap:2px; height:100%;">
+                        <div class="usage-bar up" style="height:${up}%"></div>
+                        <div class="usage-bar down" style="height:${down}%"></div>
+                    </div>
+                </div>`;
+            }).join('');
+
+            body.innerHTML = `
+                <p class="section-note">最近 14 天：上传 ${totals.upload} 次 / ${formatSize(totals.uploadBytes)}，下载 ${totals.download} 次 / ${formatSize(totals.downloadBytes)}，分享下载 ${totals.shareDownload} 次。</p>
+                <div class="usage-legend">
+                    <span><i style="background:var(--primary-color);"></i>上传</span>
+                    <span><i style="background:var(--success-color);"></i>下载</span>
+                </div>
+                <div class="usage-chart">${columns}</div>
+                <div style="display:flex; justify-content:space-between; font-size:0.75rem; color:#999; margin-top:4px;">
+                    <span>${series.length ? series[0].day : ''}</span><span>${series.length ? series[series.length - 1].day : ''}</span>
+                </div>`;
+        } catch (e) {
+            body.innerHTML = `<p style="color:#dc3545;">加载失败: ${escapeHtml(errorMessage(e))}</p>`;
+        }
+    }
+
+    async function renderAuditLog(body) {
+        try {
+            const res = await axios.get('/api/user/audit?limit=50');
+            const logs = res.data.logs || [];
+            if (logs.length === 0) {
+                body.innerHTML = '<p class="section-note">暂无操作记录。</p>';
+                return;
+            }
+            body.innerHTML = `
+                <table class="data-table">
+                    <thead><tr><th>时间</th><th>操作</th><th>对象</th><th>详情</th><th>IP</th></tr></thead>
+                    <tbody>
+                        ${logs.map(log => `
+                            <tr>
+                                <td>${new Date(log.created_at).toLocaleString()}</td>
+                                <td>${escapeHtml(log.action)}</td>
+                                <td>${escapeHtml(log.target || '-')}</td>
+                                <td>${escapeHtml(log.detail || '-')}</td>
+                                <td>${escapeHtml(log.ip || '-')}</td>
+                            </tr>`).join('')}
+                    </tbody>
+                </table>`;
+        } catch (e) {
+            body.innerHTML = `<p style="color:#dc3545;">加载失败: ${escapeHtml(errorMessage(e))}</p>`;
+        }
+    }
+
+    // ---------- 事件绑定 ----------
+    if (starBtn) starBtn.addEventListener('click', toggleStar);
+    if (tagsBtn) tagsBtn.addEventListener('click', openTagsModal);
+    if (versionsBtn) versionsBtn.addEventListener('click', openVersions);
+    if (batchRenameBtn) batchRenameBtn.addEventListener('click', openBatchRename);
+
+    const starredViewBtn = document.getElementById('starredViewBtn');
+    if (starredViewBtn) starredViewBtn.addEventListener('click', () => loadVirtualView('starred'));
+    const recentViewBtn = document.getElementById('recentViewBtn');
+    if (recentViewBtn) recentViewBtn.addEventListener('click', () => loadVirtualView('recent'));
+    const tagsViewBtn = document.getElementById('tagsViewBtn');
+    if (tagsViewBtn) tagsViewBtn.addEventListener('click', openTagList);
+
+    const bindClose = (buttonId, modalId) => {
+        const button = document.getElementById(buttonId);
+        if (button) button.addEventListener('click', () => hideModal(modalId));
+    };
+    bindClose('closeBatchRenameBtn', 'batchRenameModal');
+    bindClose('cancelBatchRenameBtn', 'batchRenameModal');
+    bindClose('closeVersionsBtn', 'versionsModal');
+    bindClose('closeVersionsBtn2', 'versionsModal');
+    bindClose('closeTagsBtn', 'tagsModal');
+    bindClose('cancelTagsBtn', 'tagsModal');
+    bindClose('closeTagListBtn', 'tagListModal');
+    bindClose('closeAccountBtn', 'accountModal');
+
+    const batchApplyToolsBtn = document.getElementById('batchApplyToolsBtn');
+    if (batchApplyToolsBtn) batchApplyToolsBtn.addEventListener('click', applyBatchTools);
+    const confirmBatchRenameBtn = document.getElementById('confirmBatchRenameBtn');
+    if (confirmBatchRenameBtn) confirmBatchRenameBtn.addEventListener('click', submitBatchRename);
+    const confirmTagsBtn = document.getElementById('confirmTagsBtn');
+    if (confirmTagsBtn) confirmTagsBtn.addEventListener('click', saveTags);
+    const tagsInput = document.getElementById('tagsInput');
+    if (tagsInput) tagsInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); saveTags(); } });
+    const clearVersionsBtn = document.getElementById('clearVersionsBtn');
+    if (clearVersionsBtn) clearVersionsBtn.addEventListener('click', clearVersions);
+
+    if (accountBtn) accountBtn.addEventListener('click', () => openAccountModal());
+    document.querySelectorAll('#accountTabs .tab-btn').forEach(button => {
+        button.addEventListener('click', () => switchAccountTab(button.dataset.tab));
+    });
+
+    // 键盘快捷键：Ctrl+A 全选、Delete 删除、F2 重命名、Esc 取消选择
+    document.addEventListener('keydown', (e) => {
+        const target = e.target;
+        const tag = ((target && target.tagName) || '').toLowerCase();
+        if (tag === 'input' || tag === 'textarea' || tag === 'select' || (target && target.isContentEditable)) return;
+        if (isAnyModalOpen()) return;
+
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+            e.preventDefault();
+            items.forEach(item => selectedItems.add(getItemId(item)));
+            syncSelectionClasses();
+            updateContextMenuState(true);
+        } else if (e.key === 'Delete') {
+            if (selectedItems.size === 0) return;
+            e.preventDefault();
+            if (isTrashMode) executeDeleteForever();
+            else executeSoftDelete();
+        } else if (e.key === 'F2') {
+            if (selectedItems.size !== 1) return;
+            e.preventDefault();
+            startRename();
+        } else if (e.key === 'Escape') {
+            selectedItems.clear();
+            syncSelectionClasses();
+            updateContextMenuState(false);
+            if (contextMenu) contextMenu.style.display = 'none';
+        }
+    });
+
     // --- 初始化调用 (放在最后) ---
     const initPath = window.location.pathname.split('/');
     if (initPath[1] === 'view' && initPath[2] && initPath[2] !== 'null') {
@@ -2028,4 +3028,12 @@ document.addEventListener('keydown', (e) => {
     updateViewModeUI();
     loadFolder(currentFolderId);
     updateQuota();
+
+    // 管理员显示后台入口
+    axios.get('/api/user/me').then(res => {
+        if (res.data && res.data.isAdmin) {
+            const adminBtn = document.getElementById('adminBtn');
+            if (adminBtn) adminBtn.style.display = '';
+        }
+    }).catch(() => {});
 });

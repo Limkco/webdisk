@@ -126,23 +126,72 @@ export class WebDAVStorage {
         };
     }
 
-    async download(fileId, userId) {
+    async download(fileId, userId, options = {}) {
         const res = await fetch(this.urlFor(fileId), {
             method: 'GET',
-            headers: this.authHeaders()
+            headers: this.authHeaders(options.range ? { Range: options.range } : {})
         });
 
-        if (!res.ok) throw new Error(`WebDAV Download Failed: ${res.status}`);
+        // 416：Range 越界，交给调用方按原状态返回
+        if (res.status === 416) {
+            return {
+                stream: null,
+                status: 416,
+                contentType: null,
+                headers: compactHeaders({ 'Content-Range': res.headers.get('Content-Range'), 'Accept-Ranges': 'bytes' })
+            };
+        }
+        // 206 Partial Content 是 Range 请求的正常响应
+        if (!res.ok && res.status !== 206) throw new Error(`WebDAV Download Failed: ${res.status}`);
 
         return {
             stream: res.body,
+            status: res.status,
             contentType: res.headers.get('Content-Type') || 'application/octet-stream',
             headers: compactHeaders({
                 'Content-Length': res.headers.get('Content-Length'),
+                'Content-Range': res.headers.get('Content-Range'),
+                'Accept-Ranges': res.headers.get('Accept-Ranges') || 'bytes',
                 'ETag': res.headers.get('ETag'),
                 'Last-Modified': res.headers.get('Last-Modified')
             })
         };
+    }
+
+    // 仅查询对象元信息（提交直传结果时用于确认对象确实存在及其大小）
+    async head(fileId) {
+        const res = await fetch(this.urlFor(fileId), { method: 'HEAD', headers: this.authHeaders() });
+        if (!res.ok) return null;
+        return {
+            size: Number(res.headers.get('Content-Length') || 0),
+            contentType: res.headers.get('Content-Type') || null
+        };
+    }
+
+    // 连接测试：对根目录做一次 Depth: 0 的 PROPFIND
+    async test() {
+        const res = await fetch(this.dirUrl(''), {
+            method: 'PROPFIND',
+            headers: this.authHeaders({ Depth: '0' })
+        });
+        if (res.status === 401 || res.status === 403) {
+            throw new Error(`WebDAV 认证失败: HTTP ${res.status}`);
+        }
+        if (!res.ok && res.status !== 207) {
+            throw new Error(`WebDAV 连接失败: HTTP ${res.status}`);
+        }
+        return { ok: true, message: 'WebDAV 连接成功' };
+    }
+
+    // 服务端复制对象（WebDAV COPY、版本恢复等场景）
+    // WebDAV COPY 的语义是：把 Request-URI 指向的资源复制到 Destination 指向的位置
+    async copy(sourceKey, targetKey) {
+        const res = await fetch(this.urlFor(sourceKey), {
+            method: 'COPY',
+            headers: this.authHeaders({ Destination: this.urlFor(targetKey), Overwrite: 'T' })
+        });
+        if (!res.ok) throw new Error(`WebDAV Copy Failed: ${res.status} ${res.statusText}`);
+        return { fileId: targetKey, thumbId: null };
     }
 
     async remove(files, folders, userId) {

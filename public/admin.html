@@ -71,9 +71,17 @@
                 <option value="s3">S3 兼容存储 (AWS, MinIO, OSS 等)</option>
                 <option value="webdav">WebDAV (Alist, Nextcloud 等)</option>
                 <option value="telegram">Telegram Bot (无限容量)</option>
+                <option value="r2" id="r2Option">Cloudflare R2 (需绑定 R2 存储桶)</option>
             </select>
         </div>
-        <button class="btn primary-btn" onclick="saveStorageMode()"><i class="fas fa-save"></i> 保存并应用模式</button>
+        <div style="display:flex; gap:10px; flex-wrap:wrap;">
+            <button class="btn primary-btn" onclick="saveStorageMode()"><i class="fas fa-save"></i> 保存并应用模式</button>
+            <button class="btn" onclick="testStorage(storageSelect.value)"><i class="fas fa-plug"></i> 测试所选后端连接</button>
+        </div>
+        <div id="r2Hint" style="display:none; margin-top:12px; font-size:0.85rem; color:#856404; background:#fff8e1; border:1px solid #ffe08a; border-radius:4px; padding:10px;">
+            R2 模式直接使用 Worker 的 R2 绑定，无需填写密钥。请在 <code>wrangler.toml</code> 中添加
+            <code>[[r2_buckets]] binding = "R2"</code> 后重新部署。R2 绑定不支持预签名直传，大文件仍通过 Worker 上传（单次上限 95 MB）。
+        </div>
     </div>
 
     <div class="section" id="s3Section" style="display:none;">
@@ -106,7 +114,10 @@
             <label>Public URL (自定义域名/CDN，选填):</label>
             <input type="text" id="s3PublicUrl" class="form-control" placeholder="https://cdn.example.com">
         </div>
-        <button class="btn primary-btn" onclick="saveS3()"><i class="fas fa-save"></i> 保存 S3 配置</button>
+        <div style="display:flex; gap:10px; flex-wrap:wrap;">
+            <button class="btn primary-btn" onclick="saveS3()"><i class="fas fa-save"></i> 保存 S3 配置</button>
+            <button class="btn" onclick="testStorage('s3')"><i class="fas fa-plug"></i> 测试 S3 连接</button>
+        </div>
     </div>
 
     <div class="section" id="webdavSection" style="display:none;">
@@ -126,7 +137,10 @@
                 <input type="password" id="webdavPass" class="form-control">
             </div>
         </div>
-        <button class="btn primary-btn" onclick="saveWebDAV()"><i class="fas fa-save"></i> 保存 WebDAV 配置</button>
+        <div style="display:flex; gap:10px; flex-wrap:wrap;">
+            <button class="btn primary-btn" onclick="saveWebDAV()"><i class="fas fa-save"></i> 保存 WebDAV 配置</button>
+            <button class="btn" onclick="testStorage('webdav')"><i class="fas fa-plug"></i> 测试 WebDAV 连接</button>
+        </div>
     </div>
 
     <div class="section" id="telegramSection" style="display:none;">
@@ -139,7 +153,10 @@
             <label>Chat ID (频道或个人ID):</label>
             <input type="text" id="tgChatId" class="form-control" placeholder="-1001234567890">
         </div>
-        <button class="btn primary-btn" onclick="saveTelegram()"><i class="fas fa-save"></i> 保存 Telegram 配置</button>
+        <div style="display:flex; gap:10px; flex-wrap:wrap;">
+            <button class="btn primary-btn" onclick="saveTelegram()"><i class="fas fa-save"></i> 保存 Telegram 配置</button>
+            <button class="btn" onclick="testStorage('telegram')"><i class="fas fa-plug"></i> 测试 Telegram 连接</button>
+        </div>
     </div>
 
     <div class="section">
@@ -200,6 +217,88 @@
         <div id="scanLog" style="background:#333; color:#0f0; padding:10px; font-family:monospace; height:150px; overflow-y:auto; display:none; border-radius:4px; font-size:0.8rem;"></div>
     </div>
 
+    <div class="section">
+        <h3><i class="fas fa-balance-scale"></i> 存储对账</h3>
+        <p style="font-size:0.85rem; color:#666; margin-top:0;">检查数据库记录与存储后端中的对象是否一致：找出“记录存在但对象丢失”的文件，以及“对象存在但没有任何记录引用”的孤儿对象。</p>
+        <div class="form-row" style="align-items:flex-end;">
+            <div class="form-group">
+                <label>用户:</label>
+                <select id="reconcileUserSelect" class="form-control"></select>
+            </div>
+            <div class="form-group" style="flex:0 0 auto;">
+                <label class="checkbox-label" style="display:flex; align-items:center; gap:6px; font-size:0.85rem; cursor:pointer;">
+                    <input type="checkbox" id="reconcileDeleteOrphans"> 同时删除孤儿对象
+                </label>
+            </div>
+            <div class="form-group" style="flex:0 0 auto;">
+                <button class="btn primary-btn" onclick="runReconcile()"><i class="fas fa-search"></i> 开始对账</button>
+            </div>
+        </div>
+        <div id="reconcileResult" style="font-size:0.85rem;"></div>
+    </div>
+
+    <div class="section">
+        <h3><i class="fas fa-ticket-alt"></i> 邀请码</h3>
+        <p style="font-size:0.85rem; color:#666; margin-top:0;">未开启自由注册（环境变量 ALLOW_REGISTRATION=true）时，新用户必须凭邀请码注册。</p>
+        <div class="form-row" style="align-items:flex-end;">
+            <div class="form-group">
+                <label>可使用次数:</label>
+                <input type="number" id="inviteMaxUses" class="form-control" value="1" min="1" max="1000">
+            </div>
+            <div class="form-group">
+                <label>有效天数 (0 = 永久):</label>
+                <input type="number" id="inviteExpiresDays" class="form-control" value="7" min="0" max="365">
+            </div>
+            <div class="form-group" style="flex:0 0 auto;">
+                <button class="btn success-btn" onclick="createInvite()"><i class="fas fa-plus"></i> 生成邀请码</button>
+            </div>
+        </div>
+        <div id="inviteList" style="border:1px solid #eee; border-radius:4px; max-height:260px; overflow-y:auto;"></div>
+    </div>
+
+    <div class="section">
+        <h3><i class="fas fa-chart-bar"></i> 用量统计</h3>
+        <div class="form-row" style="align-items:flex-end;">
+            <div class="form-group">
+                <label>统计范围:</label>
+                <select id="metricsDays" class="form-control" onchange="loadMetrics()">
+                    <option value="7">最近 7 天</option>
+                    <option value="14" selected>最近 14 天</option>
+                    <option value="30">最近 30 天</option>
+                </select>
+            </div>
+            <div class="form-group">
+                <label>用户:</label>
+                <select id="metricsUserSelect" class="form-control" onchange="loadMetrics()"><option value="">全部用户</option></select>
+            </div>
+            <div class="form-group" style="flex:0 0 auto;">
+                <button class="btn" onclick="loadMetrics()"><i class="fas fa-sync"></i> 刷新</button>
+            </div>
+        </div>
+        <div id="metricsSummary" style="font-size:0.85rem; color:#555; margin-bottom:8px;"></div>
+        <div class="usage-chart" id="metricsChart"></div>
+        <div id="metricsUsers" style="margin-top:14px;"></div>
+    </div>
+
+    <div class="section">
+        <h3><i class="fas fa-clipboard-list"></i> 审计日志</h3>
+        <div class="form-row" style="align-items:flex-end;">
+            <div class="form-group">
+                <label>用户:</label>
+                <select id="auditUserSelect" class="form-control"><option value="">全部用户</option></select>
+            </div>
+            <div class="form-group" style="flex:0 0 auto;">
+                <button class="btn" onclick="loadAudit()"><i class="fas fa-sync"></i> 刷新</button>
+            </div>
+        </div>
+        <div style="max-height:340px; overflow:auto; border:1px solid #eee; border-radius:4px;">
+            <table class="data-table" id="auditTable">
+                <thead><tr><th>时间</th><th>用户</th><th>操作</th><th>对象</th><th>详情</th><th>IP</th></tr></thead>
+                <tbody></tbody>
+            </table>
+        </div>
+    </div>
+
 </div>
 
 <div id="statusMsg" class="status-msg"></div>
@@ -237,6 +336,8 @@
         webdavSection.style.display = mode === 'webdav' ? 'block' : 'none';
         s3Section.style.display = mode === 's3' ? 'block' : 'none';
         telegramSection.style.display = mode === 'telegram' ? 'block' : 'none';
+        const r2Hint = document.getElementById('r2Hint');
+        if (r2Hint) r2Hint.style.display = mode === 'r2' ? 'block' : 'none';
     }
 
     function showMsg(text, type = 'success') {
@@ -251,7 +352,8 @@
         const map = {
             's3': 'S3 兼容存储',
             'webdav': 'WebDAV',
-            'telegram': 'Telegram Bot'
+            'telegram': 'Telegram Bot',
+            'r2': 'Cloudflare R2'
         };
         return map[mode] || '未知';
     }
@@ -262,6 +364,11 @@
             try {
                 const res = await axios.get('/api/admin/storage-mode');
                 const mode = res.data.mode;
+                const r2Option = document.getElementById('r2Option');
+                if (r2Option) {
+                    r2Option.disabled = !res.data.r2Bound;
+                    r2Option.textContent = res.data.r2Bound ? 'Cloudflare R2' : 'Cloudflare R2 (未绑定 R2 存储桶)';
+                }
                 if (mode) {
                     storageSelect.value = mode;
                     currentModeLabel.textContent = `(当前: ${getModeName(mode)})`;
@@ -307,7 +414,12 @@
             } catch(e) {}
 
             // 加载用户列表
-            loadUsers();
+            await loadUsers();
+
+            // 第二梯队功能
+            loadInvites();
+            loadMetrics();
+            loadAudit();
 
         } catch (e) {
             console.error(e);
@@ -376,6 +488,9 @@
         const listEl = document.getElementById('userList');
         const quotaSel = document.getElementById('quotaUserSelect');
         const scanSel = document.getElementById('scanUserSelect');
+        document.getElementById('reconcileUserSelect').innerHTML = '';
+        document.getElementById('metricsUserSelect').innerHTML = '<option value="">全部用户</option>';
+        document.getElementById('auditUserSelect').innerHTML = '<option value="">全部用户</option>';
         
         try {
             const res = await axios.get('/api/admin/users-with-quota');
@@ -419,6 +534,13 @@
                 pwBtn.addEventListener('click', () => changePassword(u.id, u.username));
                 actions.appendChild(pwBtn);
 
+                const kickBtn = document.createElement('button');
+                kickBtn.className = 'btn';
+                kickBtn.style.cssText = 'padding:2px 8px;font-size:0.8rem;margin-right:5px;background:#6c757d;color:#fff;';
+                kickBtn.innerHTML = '<i class="fas fa-sign-out-alt"></i> 强制下线';
+                kickBtn.addEventListener('click', () => revokeSessions(u.id, u.username));
+                actions.appendChild(kickBtn);
+
                 if (!u.is_admin) {
                     const delBtn = document.createElement('button');
                     delBtn.className = 'btn danger-btn';
@@ -435,6 +557,9 @@
                 const op = new Option(u.username, u.id);
                 quotaSel.add(op.cloneNode(true));
                 scanSel.add(op);
+                document.getElementById('reconcileUserSelect').add(op.cloneNode(true));
+                document.getElementById('metricsUserSelect').add(op.cloneNode(true));
+                document.getElementById('auditUserSelect').add(op.cloneNode(true));
             });
         } catch (e) { listEl.textContent = '加载用户列表失败'; }
     }
@@ -466,7 +591,7 @@
     }
 
     async function delUser(id) {
-        if(!confirm('确定要删除该用户吗？其文件将被保留在数据库中（孤立）。')) return;
+        if(!confirm('确定要删除该用户吗？该用户的全部文件、分享链接、历史版本与存储对象都会被删除，且无法撤销。')) return;
         try {
             await axios.post('/api/admin/delete-user', { userId: id });
             showMsg('用户已删除');
@@ -527,6 +652,246 @@
         const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
         const i = Math.floor(Math.log(bytes) / Math.log(k));
         return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
+    }
+</script>
+
+<script>
+    // =========================================================================
+    // 第二梯队：连接测试 / 存储对账 / 邀请码 / 用量统计 / 审计日志 / 强制下线
+    // =========================================================================
+
+    function esc(text) {
+        return String(text ?? '').replace(/[&<>"']/g, ch => ({
+            '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;'
+        }[ch]));
+    }
+
+    async function testStorage(mode) {
+        if (!mode) return showMsg('请先选择一个存储后端', 'error');
+        const payload = { mode };
+        if (mode === 's3') {
+            payload.s3 = {
+                endpoint: document.getElementById('s3Endpoint').value.trim(),
+                region: document.getElementById('s3Region').value.trim(),
+                bucketName: document.getElementById('s3Bucket').value.trim(),
+                accessKeyId: document.getElementById('s3AccessKey').value.trim(),
+                secretAccessKey: document.getElementById('s3SecretKey').value.trim()
+            };
+        } else if (mode === 'webdav') {
+            payload.webdav = {
+                endpoint: document.getElementById('webdavEndpoint').value.trim(),
+                username: document.getElementById('webdavUser').value.trim(),
+                password: document.getElementById('webdavPass').value.trim()
+            };
+        } else if (mode === 'telegram') {
+            payload.telegram = {
+                botToken: document.getElementById('tgBotToken').value.trim(),
+                chatId: document.getElementById('tgChatId').value.trim()
+            };
+        }
+
+        showMsg('正在测试连接...', 'success');
+        try {
+            const res = await axios.post('/api/admin/storage-test', payload);
+            showMsg(`${res.data.message}（${res.data.latencyMs} ms）`, 'success');
+        } catch (e) {
+            showMsg('连接失败: ' + (e.response?.data?.message || e.message), 'error');
+        }
+    }
+
+    async function runReconcile() {
+        const userId = document.getElementById('reconcileUserSelect').value;
+        const deleteOrphans = document.getElementById('reconcileDeleteOrphans').checked;
+        const box = document.getElementById('reconcileResult');
+        box.innerHTML = '正在对账，请稍候...';
+        try {
+            const res = await axios.post('/api/admin/reconcile', { userId: userId || undefined, deleteOrphans });
+            const r = res.data.report;
+            box.innerHTML = `
+                <p>后端：<strong>${esc(r.storageType)}</strong>，检查了 ${r.checked} 个文件${r.truncated ? '（已达单次上限，结果可能不完整）' : ''}。</p>
+                <p style="color:${r.missing.length ? '#dc3545' : '#28a745'};">记录存在但对象缺失：${r.missing.length} 个</p>
+                ${r.missing.slice(0, 20).map(m => `<div style="color:#dc3545;">· ${esc(m.fileName)}（${esc(m.error || '对象不存在')}）</div>`).join('')}
+                <p style="color:${r.orphans.length ? '#856404' : '#28a745'};">孤儿对象：${r.orphans.length} 个${res.data.removedOrphans ? `（已删除 ${res.data.removedOrphans} 个）` : ''}</p>
+                ${r.orphans.slice(0, 20).map(o => `<div style="color:#856404;">· ${esc(o.fileId)}（${formatSize(o.size)}）</div>`).join('')}
+                ${r.orphanScan !== 'ok' ? `<p style="color:#856404;">孤儿扫描未完成：${esc(r.orphanScan)}</p>` : ''}`;
+        } catch (e) {
+            box.innerHTML = `<span style="color:#dc3545;">对账失败: ${esc(e.response?.data?.message || e.message)}</span>`;
+        }
+    }
+
+    async function loadInvites() {
+        const box = document.getElementById('inviteList');
+        try {
+            const res = await axios.get('/api/admin/invites');
+            const invites = res.data.invites || [];
+            if (invites.length === 0) {
+                box.innerHTML = '<div style="padding:10px; color:#999; text-align:center;">暂无邀请码</div>';
+                return;
+            }
+            box.innerHTML = '';
+            invites.forEach(invite => {
+                const row = document.createElement('div');
+                row.className = 'user-list-item';
+
+                const info = document.createElement('div');
+                info.className = 'user-info';
+                const code = document.createElement('code');
+                code.style.fontSize = '1rem';
+                code.textContent = invite.code;
+                info.appendChild(code);
+
+                const usage = document.createElement('span');
+                usage.className = 'badge';
+                usage.textContent = `已用 ${invite.usedCount} / ${invite.maxUses}`;
+                info.appendChild(usage);
+
+                const expiry = document.createElement('span');
+                expiry.style.cssText = 'font-size:0.8rem;color:#999;';
+                expiry.textContent = invite.expired
+                    ? '已过期'
+                    : (invite.expiresAt ? '有效期至 ' + new Date(invite.expiresAt).toLocaleString() : '永久有效');
+                info.appendChild(expiry);
+
+                const actions = document.createElement('div');
+                const copyBtn = document.createElement('button');
+                copyBtn.className = 'btn';
+                copyBtn.style.cssText = 'padding:2px 8px;font-size:0.8rem;margin-right:5px;';
+                copyBtn.innerHTML = '<i class="fas fa-copy"></i> 复制';
+                copyBtn.addEventListener('click', async () => {
+                    try {
+                        await navigator.clipboard.writeText(invite.code);
+                        copyBtn.innerHTML = '<i class="fas fa-check"></i> 已复制';
+                        setTimeout(() => { copyBtn.innerHTML = '<i class="fas fa-copy"></i> 复制'; }, 1500);
+                    } catch (e) {
+                        alert('复制失败，请手动复制');
+                    }
+                });
+                actions.appendChild(copyBtn);
+
+                const revokeBtn = document.createElement('button');
+                revokeBtn.className = 'btn danger-btn';
+                revokeBtn.style.cssText = 'padding:2px 8px;font-size:0.8rem;';
+                revokeBtn.innerHTML = '<i class="fas fa-times"></i> 作废';
+                revokeBtn.addEventListener('click', async () => {
+                    if (!confirm(`确定作废邀请码 ${invite.code}？`)) return;
+                    try {
+                        await axios.delete('/api/admin/invites/' + encodeURIComponent(invite.code));
+                        loadInvites();
+                    } catch (e) {
+                        showMsg('作废失败: ' + (e.response?.data?.message || e.message), 'error');
+                    }
+                });
+                actions.appendChild(revokeBtn);
+
+                row.appendChild(info);
+                row.appendChild(actions);
+                box.appendChild(row);
+            });
+        } catch (e) {
+            box.innerHTML = '<div style="padding:10px; color:#dc3545;">加载邀请码失败</div>';
+        }
+    }
+
+    async function createInvite() {
+        const maxUses = parseInt(document.getElementById('inviteMaxUses').value, 10);
+        const expiresInDays = parseInt(document.getElementById('inviteExpiresDays').value, 10);
+        try {
+            const res = await axios.post('/api/admin/invites', { maxUses, expiresInDays });
+            showMsg('邀请码已生成: ' + res.data.invite.code);
+            loadInvites();
+        } catch (e) {
+            showMsg('生成失败: ' + (e.response?.data?.message || e.message), 'error');
+        }
+    }
+
+    async function loadMetrics() {
+        const days = document.getElementById('metricsDays').value;
+        const userId = document.getElementById('metricsUserSelect').value;
+        const summary = document.getElementById('metricsSummary');
+        const chart = document.getElementById('metricsChart');
+        const usersBox = document.getElementById('metricsUsers');
+        try {
+            const res = await axios.get(`/api/admin/metrics?days=${encodeURIComponent(days)}${userId ? '&userId=' + encodeURIComponent(userId) : ''}`);
+            const series = res.data.series || [];
+            const totals = series.reduce((acc, day) => {
+                acc.upload += day.upload || 0;
+                acc.uploadBytes += day.uploadBytes || 0;
+                acc.download += day.download || 0;
+                acc.downloadBytes += day.downloadBytes || 0;
+                acc.shareDownload += day.shareDownload || 0;
+                return acc;
+            }, { upload: 0, uploadBytes: 0, download: 0, downloadBytes: 0, shareDownload: 0 });
+
+            summary.innerHTML = `上传 ${totals.upload} 次 / ${formatSize(totals.uploadBytes)}，下载 ${totals.download} 次 / ${formatSize(totals.downloadBytes)}，分享下载 ${totals.shareDownload} 次
+                <span style="margin-left:12px;"><i style="display:inline-block;width:10px;height:10px;background:#007bff;border-radius:2px;"></i> 上传</span>
+                <span style="margin-left:8px;"><i style="display:inline-block;width:10px;height:10px;background:#28a745;border-radius:2px;"></i> 下载</span>`;
+
+            const maxBytes = Math.max(1, ...series.map(day => Math.max(day.uploadBytes || 0, day.downloadBytes || 0)));
+            chart.innerHTML = series.map(day => {
+                const up = Math.round(((day.uploadBytes || 0) / maxBytes) * 100);
+                const down = Math.round(((day.downloadBytes || 0) / maxBytes) * 100);
+                return `<div class="usage-col" title="${day.day}&#10;上传 ${formatSize(day.uploadBytes || 0)}（${day.upload || 0} 次）&#10;下载 ${formatSize(day.downloadBytes || 0)}（${day.download || 0} 次）">
+                    <div style="display:flex; align-items:flex-end; gap:2px; height:100%;">
+                        <div class="usage-bar up" style="height:${up}%"></div>
+                        <div class="usage-bar down" style="height:${down}%"></div>
+                    </div>
+                </div>`;
+            }).join('');
+
+            const users = res.data.users || [];
+            usersBox.innerHTML = `
+                <table class="data-table">
+                    <thead><tr><th>用户</th><th>角色</th><th>已用空间</th><th>配额</th><th>使用率</th></tr></thead>
+                    <tbody>
+                        ${users.map(u => `
+                            <tr>
+                                <td>${esc(u.username)}</td>
+                                <td>${u.isAdmin ? '管理员' : '用户'}</td>
+                                <td>${formatSize(u.usedBytes)}</td>
+                                <td>${u.maxBytes == 0 ? '无限' : formatSize(u.maxBytes)}</td>
+                                <td>${u.maxBytes > 0 ? Math.min(100, Math.round((u.usedBytes / u.maxBytes) * 100)) + '%' : '-'}</td>
+                            </tr>`).join('')}
+                    </tbody>
+                </table>`;
+        } catch (e) {
+            summary.innerHTML = '<span style="color:#dc3545;">加载统计失败: ' + esc(e.response?.data?.message || e.message) + '</span>';
+            chart.innerHTML = '';
+            usersBox.innerHTML = '';
+        }
+    }
+
+    async function loadAudit() {
+        const userId = document.getElementById('auditUserSelect').value;
+        const tbody = document.querySelector('#auditTable tbody');
+        try {
+            const res = await axios.get(`/api/admin/audit?limit=200${userId ? '&userId=' + encodeURIComponent(userId) : ''}`);
+            const logs = res.data.logs || [];
+            if (logs.length === 0) {
+                tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:#999;">暂无记录</td></tr>';
+                return;
+            }
+            tbody.innerHTML = logs.map(log => `
+                <tr>
+                    <td>${new Date(log.created_at).toLocaleString()}</td>
+                    <td>${esc(log.username || '-')}</td>
+                    <td>${esc(log.action)}</td>
+                    <td>${esc(log.target || '-')}</td>
+                    <td>${esc(log.detail || '-')}</td>
+                    <td>${esc(log.ip || '-')}</td>
+                </tr>`).join('');
+        } catch (e) {
+            tbody.innerHTML = `<tr><td colspan="6" style="color:#dc3545;">加载失败: ${esc(e.response?.data?.message || e.message)}</td></tr>`;
+        }
+    }
+
+    async function revokeSessions(userId, username) {
+        if (!confirm(`确定让用户 "${username}" 的全部设备强制下线？`)) return;
+        try {
+            await axios.post('/api/admin/revoke-sessions', { userId });
+            showMsg(`用户 ${username} 已强制下线`);
+        } catch (e) {
+            showMsg('操作失败: ' + (e.response?.data?.message || e.message), 'error');
+        }
     }
 </script>
 

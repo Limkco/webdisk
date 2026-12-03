@@ -6,23 +6,46 @@
     <title>分享管理</title>
     <link rel="stylesheet" href="/vendor/fontawesome/css/all.min.css">
     <link rel="stylesheet" href="/manager.css">
+    <style>
+        body { background: #f4f6f8; margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; }
+        .container { max-width: 1150px; margin: 0 auto; padding: 24px 16px 60px; }
+        .main-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; flex-wrap: wrap; gap: 10px; }
+        .main-header h1 { margin: 0; font-size: 22px; }
+        .card { background: #fff; padding: 20px; border-radius: 8px; box-shadow: 0 1px 3px rgba(0,0,0,.08); overflow-x: auto; }
+        table { width: 100%; border-collapse: collapse; font-size: 14px; }
+        th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid #eee; vertical-align: middle; }
+        th { background: #f8f9fa; color: #555; font-weight: 600; white-space: nowrap; }
+        .link-input { width: 230px; padding: 5px 8px; border: 1px solid #ddd; border-radius: 4px; font-size: 12px; color: #333; }
+        .btn-sm { padding: 4px 10px; font-size: 12px; margin-right: 4px; }
+        .badge { display: inline-block; padding: 1px 7px; border-radius: 10px; font-size: 12px; background: #eef3ff; color: #2b5fd9; }
+        .badge-expired { background: #fdecea; color: #c0392b; }
+        .badge-ok { background: #e6f7ea; color: #1f8b3a; }
+        .muted { color: #888; font-size: 12px; }
+        #qrModal { position: fixed; inset: 0; background: rgba(0,0,0,.55); display: none; align-items: center; justify-content: center; z-index: 100; }
+        #qrModal.open { display: flex; }
+        #qrModal .box { background: #fff; border-radius: 10px; padding: 24px 28px; text-align: center; width: 260px; }
+        #qrModal .box svg { width: 200px; height: 200px; }
+        #qrModal .close { margin-top: 14px; }
+    </style>
 </head>
 <body>
     <div class="container">
         <header class="main-header">
-            <h1>分享管理</h1>
+            <h1><i class="fas fa-share-alt-square"></i> 分享管理</h1>
             <a href="/" class="upload-link-btn"><i class="fas fa-arrow-left"></i> 返回文件管理器</a>
         </header>
 
-        <div class="table-container" style="background-color: white; padding: 20px; border-radius: 8px; box-shadow: var(--shadow); overflow-x: auto;">
+        <div class="card">
             <p id="loading-message">正在加载分享列表...</p>
-            <table id="sharesTable" class="shares-table" style="display:none;">
+            <table id="sharesTable" style="display:none;">
                 <thead>
                     <tr>
-                        <th>文件名</th>
+                        <th>名称</th>
                         <th>分享链接</th>
+                        <th>访问密码</th>
                         <th>过期时间</th>
-                        <th style="width: 100px;">位置</th>
+                        <th>访问 / 下载</th>
+                        <th>创建时间</th>
                         <th>操作</th>
                     </tr>
                 </thead>
@@ -30,7 +53,17 @@
             </table>
         </div>
     </div>
+
+    <div id="qrModal">
+        <div class="box">
+            <div id="qrBox"></div>
+            <p class="muted" id="qrLink" style="word-break:break-all;margin:10px 0 0;"></p>
+            <button class="btn btn-sm close" id="closeQrBtn">关闭</button>
+        </div>
+    </div>
+
     <script src="/vendor/axios/axios.min.js"></script>
+    <script src="/vendor/qrcode/qrcode.js"></script>
     <script src="/shares.js"></script>
 </body>
 </html>
