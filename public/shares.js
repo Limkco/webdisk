@@ -1,4 +1,11 @@
 // public/shares.js - 分享链接管理（同一项目可有多条链接，独立统计与撤销）
+
+// 点击链接输入框时全选：事件委托代替内联 onclick（配合 CSP script-src 'self'）
+document.addEventListener('click', (e) => {
+    const el = e.target instanceof Element ? e.target.closest('[data-select-on-click]') : null;
+    if (el && typeof el.select === 'function') el.select();
+});
+
 document.addEventListener('DOMContentLoaded', () => {
     const sharesTable = document.getElementById('sharesTable');
     const sharesTableBody = document.getElementById('sharesTableBody');
@@ -63,6 +70,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 const usage = item.maxDownloads
                     ? `${item.downloadCount || 0} / ${item.maxDownloads}`
                     : `${item.downloadCount || 0} / 不限`;
+                // 下载次数已用完：链接还能打开，但已经无法继续下载
+                const exhaustedBadge = item.exhausted ? ' <span class="badge badge-expired">已用完</span>' : '';
 
                 tr.innerHTML = `
                     <td>
@@ -71,12 +80,12 @@ document.addEventListener('DOMContentLoaded', () => {
                         </div>
                     </td>
                     <td>
-                        <input type="text" class="link-input" value="${escapeHtml(shareLink)}" readonly onclick="this.select()">
+                        <input type="text" class="link-input" value="${escapeHtml(shareLink)}" readonly data-select-on-click>
                         <button class="btn btn-sm copy-btn" data-link="${escapeHtml(shareLink)}"><i class="fas fa-copy"></i> 复制</button>
                     </td>
                     <td>${item.hasPassword ? '<span class="badge"><i class="fas fa-lock"></i> 已设置</span>' : '<span class="muted">公开</span>'}</td>
                     <td>${expiresText}</td>
-                    <td><span class="badge"><i class="fas fa-eye"></i> ${item.viewCount || 0}</span> <span class="badge"><i class="fas fa-download"></i> ${escapeHtml(usage)}</span></td>
+                    <td><span class="badge"><i class="fas fa-eye"></i> ${item.viewCount || 0}</span> <span class="badge"><i class="fas fa-download"></i> ${escapeHtml(usage)}</span>${exhaustedBadge}</td>
                     <td class="muted">${item.createdAt ? escapeHtml(new Date(item.createdAt).toLocaleString()) : '-'}</td>
                     <td>
                         <button class="btn btn-sm qr-btn" data-link="${escapeHtml(shareLink)}"><i class="fas fa-qrcode"></i> 二维码</button>

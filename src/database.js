@@ -228,6 +228,7 @@ export default class Database {
         const indexes = [
             'CREATE INDEX IF NOT EXISTS idx_files_folder ON files(folder_id)',
             'CREATE INDEX IF NOT EXISTS idx_files_user ON files(user_id)',
+            'CREATE INDEX IF NOT EXISTS idx_files_message ON files(message_id)',
             'CREATE INDEX IF NOT EXISTS idx_files_deleted ON files(is_deleted)',
             'CREATE INDEX IF NOT EXISTS idx_files_share ON files(share_token)',
             'CREATE INDEX IF NOT EXISTS idx_files_starred ON files(user_id, starred)',

@@ -21,7 +21,7 @@
 <body>
     <!-- 顶部导航栏 -->
     <div class="navbar">
-        <div class="brand" onclick="window.location.href='/'" style="cursor: pointer;" title="回到首页">
+        <div class="brand" data-action="go" data-arg="/" style="cursor: pointer;" title="回到首页">
             <i class="fas fa-cloud"></i> 主页
         </div>
         <div class="search-box">
@@ -32,8 +32,8 @@
         </div>
         <div class="user-controls">
             <button id="accountBtn" class="icon-btn" title="账户与安全"><i class="fas fa-user-shield"></i></button>
-            <button id="adminBtn" class="icon-btn" title="管理后台" style="display:none;" onclick="window.location.href='/admin'"><i class="fas fa-cogs"></i></button>
-            <button id="shareMgrBtn" class="icon-btn" title="分享管理" onclick="window.location.href='/shares'"><i class="fas fa-share-alt-square"></i></button>
+            <button id="adminBtn" class="icon-btn" title="管理后台" style="display:none;" data-action="go" data-arg="/admin"><i class="fas fa-cogs"></i></button>
+            <button id="shareMgrBtn" class="icon-btn" title="分享管理" data-action="go" data-arg="/shares"><i class="fas fa-share-alt-square"></i></button>
             <button id="changePasswordBtn" class="icon-btn" title="修改密码"><i class="fas fa-key"></i></button>
             <button id="trashBtn" class="icon-btn" title="回收站"><i class="fas fa-trash"></i></button>
             <button id="logoutBtn" class="icon-btn" title="退出登录"><i class="fas fa-sign-out-alt"></i></button>
@@ -54,7 +54,7 @@
     <div class="toolbar">
         <div class="left-tools normal-mode-btn">
             <button id="showUploadModalBtn" class="btn primary-btn"><i class="fas fa-cloud-upload-alt"></i> 上传文件</button>
-            <button onclick="location.reload()" class="btn"><i class="fas fa-sync-alt"></i> 刷新</button>
+            <button data-action="reload" class="btn"><i class="fas fa-sync-alt"></i> 刷新</button>
             <span class="toolbar-divider"></span>
             <button id="starredViewBtn" class="btn" title="查看收藏"><i class="fas fa-star"></i> 收藏</button>
             <button id="recentViewBtn" class="btn" title="最近访问的文件"><i class="fas fa-clock"></i> 最近</button>
@@ -293,7 +293,7 @@
             </div>
             <h3>此文件夹已加密</h3>
             <p style="color: #666; margin-bottom: 20px;">请输入密码以访问内容。</p>
-            <form id="unlockForm" onsubmit="event.preventDefault();">
+            <form id="unlockForm">
                 <div class="form-group">
                     <input type="password" id="unlockPasswordInput" class="form-control" placeholder="请输入密码" required autofocus>
                 </div>

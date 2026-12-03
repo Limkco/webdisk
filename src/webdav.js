@@ -2,6 +2,7 @@
 //
 // 支持的方法：OPTIONS / PROPFIND(Depth 0,1) / GET / HEAD / PUT / DELETE / MKCOL / MOVE / COPY
 // 认证方式：HTTP Basic（账号密码）。bcrypt 校验较慢，成功的凭据会在 KV 中缓存 10 分钟。
+// 注意：WebDAV 客户端无法输入 TOTP 验证码，所以这里只校验密码，不校验两步验证（已开启 2FA 的账号仍可挂载）。
 //
 // 约定：
 // - 加密（带密码）目录无法通过 WebDAV 解锁，访问会返回 403
@@ -364,6 +365,7 @@ export function createWebDavHandler({ rateLimit, clientIp }) {
                     const oldFileId = existing.file_id;
                     const oldTgMessageId = existing.tg_message_id;
                     const oldStorageType = existing.storage_type;
+                    const oldThumbFileId = existing.thumb_file_id;
                     await data.updateFile(db, existing.message_id, {
                         file_id: up.fileId,
                         size: body.byteLength,
@@ -374,10 +376,18 @@ export function createWebDavHandler({ rateLimit, clientIp }) {
                         storage_type: c.get('config').storageMode || existing.storage_type || null
                     }, user.id);
 
+                    const obsolete = [];
                     if (oldFileId && oldFileId !== up.fileId) {
+                        obsolete.push({ file_id: oldFileId, tg_message_id: oldTgMessageId });
+                    }
+                    // 旧缩略图对象同样要回收，否则会残留在存储里
+                    if (oldThumbFileId && oldThumbFileId !== up.thumbId) {
+                        obsolete.push({ file_id: oldThumbFileId, tg_message_id: null });
+                    }
+                    if (obsolete.length > 0) {
                         const oldStorage = resolveStorageForFile({ storage_type: oldStorageType }, c.get('config'), c.env, storage);
                         c.executionCtx.waitUntil(
-                            Promise.resolve(oldStorage.remove([{ file_id: oldFileId, tg_message_id: oldTgMessageId }], [], user.id))
+                            Promise.resolve(oldStorage.remove(obsolete, [], user.id))
                                 .catch(err => console.warn('WebDAV 覆盖后回收旧对象失败:', err))
                         );
                     }

@@ -3,7 +3,7 @@
 // 且无法统计访问与下载。这里改为独立的 shares 表。
 
 import bcrypt from 'bcryptjs';
-import { ALL_FILE_COLUMNS, SAFE_SELECT_MESSAGE_ID } from './data.js';
+import { ALL_FILE_COLUMNS, SAFE_SELECT_MESSAGE_ID, SQL_CHUNK_SIZE } from './data.js';
 
 const HOUR = 3600000;
 const DAY = 24 * HOUR;
@@ -14,7 +14,8 @@ function randomToken() {
     return Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
-function chunk(items, size = 500) {
+// 分块大小必须留在 D1 的绑定参数上限（100）以内
+function chunk(items, size = SQL_CHUNK_SIZE) {
     const out = [];
     for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
     return out;
@@ -118,6 +119,8 @@ export async function listShares(db, userId) {
         viewCount: row.view_count || 0,
         createdAt: row.created_at,
         expired: !!(row.expires_at && Date.now() > row.expires_at),
+        // 下载次数已用完的链接仍然可以查看，但不能继续下载
+        exhausted: row.max_downloads != null && (row.download_count || 0) >= row.max_downloads,
         link: `/share/view/${row.item_type}/${row.token}`
     }));
 }

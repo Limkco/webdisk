@@ -1,11 +1,14 @@
 // 文件版本历史
 // 在线编辑保存、覆盖上传时，旧对象不再直接回收，而是归档为版本；超过上限才回收。
 
+import { SQL_CHUNK_SIZE } from './data.js';
+
 export const MAX_VERSIONS_PER_FILE = 10;
 
 const VERSION_COLUMNS = `id, message_id, file_id, tg_message_id, thumb_file_id, storage_type, size, created_at`;
 
-function chunk(items, size = 500) {
+// 分块大小必须留在 D1 的绑定参数上限（100）以内
+function chunk(items, size = SQL_CHUNK_SIZE) {
     const out = [];
     for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
     return out;

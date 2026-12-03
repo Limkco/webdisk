@@ -15,7 +15,7 @@ import { initCrypto, encrypt, decrypt, createSignedToken, verifySignedToken } fr
 import { createZipStream } from './zip.js';
 import { logAudit, listAuditLogs, cleanupAuditLogs } from './audit.js';
 import { recordMetric, getMetrics, cleanupMetrics } from './metrics.js';
-import { generateSecret, verifyTotp, buildOtpAuthUri, generateBackupCodes, matchBackupCode, sha256Hex } from './twofa.js';
+import { generateSecret, verifyTotp, buildOtpAuthUri, generateBackupCodes, matchBackupCode } from './twofa.js';
 import { createWebDavHandler } from './webdav.js';
 
 const app = new Hono();
@@ -136,6 +136,10 @@ function recycleObjects(c, rows, userId) {
             if (!target) continue;
             if (!groups.has(target)) groups.set(target, []);
             groups.get(target).push({ file_id: row.file_id, tg_message_id: row.tg_message_id ?? null });
+            // 独立缩略图对象也要回收（与 data.removeObjects 保持一致），否则会残留在存储里
+            if (row.thumb_file_id) {
+                groups.get(target).push({ file_id: row.thumb_file_id, tg_message_id: null });
+            }
         }
         for (const [target, items] of groups) {
             try {
@@ -329,7 +333,7 @@ app.use('*', async (c, next) => {
     headers.set(
         'Content-Security-Policy',
         "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; " +
-        `script-src 'self' 'unsafe-inline'; connect-src ${connectSrc}; font-src 'self'; object-src 'none'; ` +
+        `script-src 'self'; connect-src ${connectSrc}; font-src 'self'; object-src 'none'; ` +
         `base-uri 'none'; frame-ancestors ${previewEmbed ? "'self'" : "'none'"}; form-action 'self'`
     );
 });
@@ -448,12 +452,10 @@ async function runMaintenance(c, { force = false } = {}) {
     }
 
     try {
-        // 已过期且已无下载次数的分享链接
+        // 过期超过 7 天的分享链接（用尽但未过期的链接保留，方便用户在 /shares 里查看）
         await db.run(
-            `DELETE FROM shares
-             WHERE (expires_at IS NOT NULL AND expires_at < ?)
-                OR (max_downloads IS NOT NULL AND download_count >= max_downloads AND expires_at IS NOT NULL AND expires_at < ?)`,
-            [Date.now() - 7 * 24 * 60 * 60 * 1000, Date.now() - 7 * 24 * 60 * 60 * 1000]
+            `DELETE FROM shares WHERE expires_at IS NOT NULL AND expires_at < ?`,
+            [Date.now() - 7 * 24 * 60 * 60 * 1000]
         );
         result.shares = true;
     } catch (e) {
@@ -1011,13 +1013,13 @@ app.post('/login/2fa', async (c) => {
         await data.updateTotpLastStep(db, user.id, step);
     } else {
         const codes = data.parseBackupCodes(user.totp_backup_codes);
-        if (!(await matchBackupCode(code, codes))) {
+        const matchedHash = await matchBackupCode(code, codes);
+        if (!matchedHash) {
             audit(c, 'login_2fa_failed', { userId: user.id });
             return c.html(twoFactorPage(challenge, '验证码或恢复码错误'), 401);
         }
         // 恢复码一次性使用
-        const usedHash = await sha256Hex(code.toUpperCase());
-        await data.updateTotpBackupCodes(db, user.id, codes.filter(hash => hash !== usedHash));
+        await data.updateTotpBackupCodes(db, user.id, codes.filter(hash => hash !== matchedHash));
         audit(c, 'login_backup_code', { userId: user.id });
     }
 
@@ -1486,7 +1488,12 @@ app.get('/download/proxy/:messageId', async (c) => {
     }
 
     try {
-        recordUsage(c, user.id, 'download', Number(fileToDownload.size) || 0);
+        // 断点续传 / 拖动进度产生的 Range 请求不重复计数，只统计完整下载
+        // （bytes=0- 覆盖整个文件，等同于完整下载；bytes=0-4 这类分段请求不计数）
+        const range = c.req.header('range');
+        if (!range || /^bytes=0-\s*$/.test(range)) {
+            recordUsage(c, user.id, 'download', Number(fileToDownload.size) || 0);
+        }
         return await sendFile(c, fileToDownload, { userId: user.id });
     } catch (e) {
         console.error('Download failed:', e);
@@ -1528,24 +1535,41 @@ app.get('/api/thumbnail/:messageId', async (c) => {
     if (!access.allowed) return c.text('Forbidden', 403);
 
     // 优先使用独立缩略图对象（Telegram 自带或客户端生成）；没有时回退到原图
-    const targetFileId = file.thumb_file_id || file.file_id;
+    const thumbFileId = file.thumb_file_id || null;
+    const targetFileId = thumbFileId || file.file_id;
     // 空文件没有存储对象，也就没有缩略图
     if (!targetFileId) return c.text('缩略图不可用', 404);
+
+    const storage = storageForRow(c, file);
+    if (!storage) return c.text('Storage Error', 500);
+
+    let result;
+    let usedThumb = !!thumbFileId;
     try {
-        const storage = storageForRow(c, file);
-        if (!storage) return c.text('Storage Error', 500);
-        const { stream, contentType, headers } = await storage.download(targetFileId, user.id);
-        const h = new Headers(headers || {});
-        // 加密目录内容不允许被共享缓存长期保存
-        h.set('Cache-Control', 'private, max-age=3600');
-        h.set('Content-Type', file.thumb_file_id
-            ? (contentType && contentType.startsWith('image/') ? contentType : 'image/jpeg')
-            : (file.mimetype || contentType || 'application/octet-stream'));
-        return new Response(stream, { headers: h });
+        result = await storage.download(targetFileId, user.id);
     } catch (e) {
-        console.error('Thumbnail failed:', e);
-        return c.text('缩略图不可用', 404);
+        // 缩略图对象丢失（例如被误删）时回退到原图，避免列表里只剩占位图标
+        if (!thumbFileId || !file.file_id || file.file_id === thumbFileId) {
+            console.error('Thumbnail failed:', e);
+            return c.text('缩略图不可用', 404);
+        }
+        try {
+            result = await storage.download(file.file_id, user.id);
+            usedThumb = false;
+        } catch (fallbackError) {
+            console.error('Thumbnail fallback failed:', fallbackError);
+            return c.text('缩略图不可用', 404);
+        }
     }
+
+    const { stream, contentType, headers } = result;
+    const h = new Headers(headers || {});
+    // 加密目录内容不允许被共享缓存长期保存
+    h.set('Cache-Control', 'private, max-age=3600');
+    h.set('Content-Type', usedThumb
+        ? (contentType && contentType.startsWith('image/') ? contentType : 'image/jpeg')
+        : (file.mimetype || contentType || 'application/octet-stream'));
+    return new Response(stream, { headers: h });
 });
 
 app.post('/api/move', async (c) => {
@@ -2103,7 +2127,16 @@ app.get('/api/file/presign/:messageId', async (c) => {
             filename: file.fileName,
             contentType: file.mimetype
         });
-        recordUsage(c, user.id, 'download', Number(file.size) || 0);
+        // 直链下载不经过 Worker，只能在生成链接时计数；
+        // 同一文件 60 秒内只计一次，避免重试 / 重复点击把用量刷高
+        const kv = c.env.CONFIG_KV;
+        const dedupeKey = `presign_counted:${user.id}:${file.message_id}`;
+        let alreadyCounted = false;
+        if (kv) {
+            alreadyCounted = !!(await kv.get(dedupeKey));
+            if (!alreadyCounted) await kv.put(dedupeKey, '1', { expirationTtl: 60 });
+        }
+        if (!alreadyCounted) recordUsage(c, user.id, 'download', Number(file.size) || 0);
         return c.json({ success: true, supported: true, url, expiresIn: 3600 });
     } catch (e) {
         return c.json({ success: false, message: '生成直链失败: ' + e.message }, 500);
@@ -2340,7 +2373,7 @@ app.post('/api/2fa/disable', async (c) => {
     // 关闭安全功能需要再次提供验证码或恢复码，防止会话被劫持后直接关闭
     const code = typeof body?.code === 'string' ? body.code.trim() : '';
     const step = await verifyTotp(row.totp_secret, code);
-    const backupOk = step === null && await matchBackupCode(code, data.parseBackupCodes(row.totp_backup_codes));
+    const backupOk = step === null && !!(await matchBackupCode(code, data.parseBackupCodes(row.totp_backup_codes)));
     if (step === null && !backupOk) {
         return c.json({ success: false, message: '验证码或恢复码错误' }, 403);
     }

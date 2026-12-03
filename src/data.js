@@ -63,7 +63,9 @@ function formatSize(bytes) {
 // - 统一 NFC，去掉首尾空白，限制长度
 // =================================================================================
 const MAX_NAME_LENGTH = 200;
-const SQL_CHUNK_SIZE = 500;
+// Cloudflare D1 每条查询最多 100 个绑定参数（https://developers.cloudflare.com/d1/platform/limits/）。
+// IN (...) 列表还要再加 1-2 个固定参数，所以分块大小取 90，留出余量。
+export const SQL_CHUNK_SIZE = 90;
 
 function chunkArray(items, size = SQL_CHUNK_SIZE) {
     const out = [];
@@ -295,10 +297,14 @@ export async function listAllUsersWithQuota(db) {
     const users = await db.all(sql);
     if (users.length === 0) return [];
     const userIds = users.map(u => u.id);
-    const placeholders = userIds.map(() => '?').join(',');
-    const usageSql = `SELECT user_id, SUM(size) as total_size FROM files WHERE user_id IN (${placeholders}) AND deleted_at IS NULL GROUP BY user_id`;
-    const usageData = await db.all(usageSql, userIds);
-    const usageMap = new Map(usageData.map(row => [row.user_id, row.total_size]));
+    const usageMap = new Map();
+    // 用户很多时同样要分块，避免超过 D1 的绑定参数上限
+    for (const chunk of chunkArray(userIds)) {
+        const placeholders = chunk.map(() => '?').join(',');
+        const usageSql = `SELECT user_id, SUM(size) as total_size FROM files WHERE user_id IN (${placeholders}) AND deleted_at IS NULL GROUP BY user_id`;
+        const usageData = await db.all(usageSql, chunk);
+        for (const row of usageData) usageMap.set(row.user_id, row.total_size);
+    }
     
     return users.map(user => {
         let maxBytes = 1073741824;
@@ -360,14 +366,17 @@ export async function updateFile(db, fileId, updates, userId) {
     }
     const fields = []; const values = [];
     const validKeys = ['fileName', 'mimetype', 'file_id', 'thumb_file_id', 'tg_message_id', 'size', 'date', 'message_id', 'storage_type', 'starred', 'tags', 'last_opened_at'];
+    // 只有内容相关字段被更新时才算“触碰内容”
+    const contentKeys = new Set(['fileName', 'mimetype', 'file_id', 'thumb_file_id', 'tg_message_id', 'size', 'date', 'message_id', 'storage_type']);
+    let touchesContent = false;
     for (const key in updates) {
         if (Object.hasOwnProperty.call(updates, key) && validKeys.includes(key)) {
             fields.push(`${key} = ?`);
             values.push(updates[key]);
+            if (contentKeys.has(key)) touchesContent = true;
         }
     }
     // 仅更新元数据（收藏/标签/最近访问）时不要顺带还原回收站中的项目
-    const touchesContent = fields.length > 0;
     if (touchesContent) {
         fields.push('is_deleted = 0');
         fields.push('deleted_at = NULL');
@@ -800,20 +809,23 @@ export async function softDeleteItems(db, fileIds = [], folderIds = [], userId) 
     const finalFolderIds = Array.from(targetFolderIds);
 
     // 软删除时同步撤销分享：避免“已删除文件仍可通过旧链接下载”
-    if (finalFileIds.length > 0) {
-        const place = finalFileIds.map(() => '?').join(',');
+    // 选中项可能很多，必须分块，否则会超过 D1 的绑定参数上限
+    for (const chunk of chunkArray(finalFileIds)) {
+        if (chunk.length === 0) continue;
+        const place = chunk.map(() => '?').join(',');
         await db.run(
             `UPDATE files SET is_deleted = 1, deleted_at = ?, share_token = NULL, share_expires_at = NULL, share_password = NULL
              WHERE message_id IN (${place}) AND user_id = ?`,
-            [now, ...finalFileIds, userId]
+            [now, ...chunk, userId]
         );
     }
-    if (finalFolderIds.length > 0) {
-        const place = finalFolderIds.map(() => '?').join(',');
+    for (const chunk of chunkArray(finalFolderIds)) {
+        if (chunk.length === 0) continue;
+        const place = chunk.map(() => '?').join(',');
         await db.run(
             `UPDATE folders SET is_deleted = 1, deleted_at = ?, share_token = NULL, share_expires_at = NULL, share_password = NULL
              WHERE id IN (${place}) AND user_id = ?`,
-            [now, ...finalFolderIds, userId]
+            [now, ...chunk, userId]
         );
     }
 
@@ -1368,7 +1380,8 @@ export async function scanStorageAndImport(db, storage, userId, storageType, log
             const messageId = crypto.randomUUID();
             await addFile(db, {
                 message_id: messageId, fileName: uniqueName, mimetype: 'application/octet-stream', 
-                file_id: remote.fileId, thumb_file_id: null, date: remote.updatedAt || Date.now(), size: remote.size
+                file_id: remote.fileId, thumb_file_id: null, tg_message_id: remote.tgMessageId ?? null,
+                date: remote.updatedAt || Date.now(), size: remote.size
             }, rootFolder.id, userId, storageType); 
             await log(`[导入] ${uniqueName} (${formatSize(remote.size)})`);
             importCount++;
@@ -1511,18 +1524,22 @@ export async function markFileOpened(db, messageId, userId) {
     await db.run(`UPDATE files SET last_opened_at = ? WHERE message_id = ? AND user_id = ?`, [Date.now(), String(messageId), userId]);
 }
 
+// 计算“每个目录的整条路径是否被加密 / 是否已删除”的公共 CTE。
+// 占位符顺序：两个 userId（递归起点与递归步），外层查询再自行绑定 userId。
+const VISIBLE_FOLDER_CTE = `
+    WITH RECURSIVE folder_ancestry(id, parent_id, is_locked, is_deleted, depth) AS (
+        SELECT id, parent_id, (password IS NOT NULL AND password != ''), is_deleted, 0
+        FROM folders WHERE user_id = ?
+        UNION ALL
+        SELECT fa.id, f.parent_id, (fa.is_locked OR (f.password IS NOT NULL AND f.password != '')), (fa.is_deleted OR f.is_deleted), fa.depth + 1
+        FROM folders f JOIN folder_ancestry fa ON f.id = fa.parent_id WHERE f.user_id = ? AND fa.depth < 100
+    ),
+    folder_status AS ( SELECT id, MAX(is_locked) as is_path_locked, MAX(is_deleted) as is_path_deleted FROM folder_ancestry GROUP BY id )
+`;
+
 // 收藏 / 最近访问 / 标签视图：与搜索一致，只返回未删除且不在加密路径下的项目
 async function queryVisibleItems(db, userId, { fileWhere = '1=1', folderWhere = '1=1', fileParams = [], folderParams = [], fileOrder, folderOrder, limit = 200 }) {
-    const baseQuery = `
-        WITH RECURSIVE folder_ancestry(id, parent_id, is_locked, is_deleted, depth) AS (
-            SELECT id, parent_id, (password IS NOT NULL AND password != ''), is_deleted, 0
-            FROM folders WHERE user_id = ?
-            UNION ALL
-            SELECT fa.id, f.parent_id, (fa.is_locked OR (f.password IS NOT NULL AND f.password != '')), (fa.is_deleted OR f.is_deleted), fa.depth + 1
-            FROM folders f JOIN folder_ancestry fa ON f.id = fa.parent_id WHERE f.user_id = ? AND fa.depth < 100
-        ),
-        folder_status AS ( SELECT id, MAX(is_locked) as is_path_locked, MAX(is_deleted) as is_path_deleted FROM folder_ancestry GROUP BY id )
-    `;
+    const baseQuery = VISIBLE_FOLDER_CTE;
     const safeLimit = Math.max(1, Math.min(Number(limit) || 200, 500));
 
     const files = await db.all(baseQuery + `
@@ -1576,10 +1593,14 @@ export async function getItemsByTag(db, userId, tag) {
 }
 
 export async function listTags(db, userId) {
+    // 与文件列表一致：加密目录内的文件不参与统计，避免通过标签名泄露目录内容
     const rows = await db.all(
-        `SELECT tags FROM files
-         WHERE user_id = ? AND is_deleted = 0 AND deleted_at IS NULL AND tags IS NOT NULL AND tags != ''`,
-        [userId]
+        VISIBLE_FOLDER_CTE + `
+        SELECT f.tags FROM files f JOIN folder_status fs ON f.folder_id = fs.id
+        WHERE f.user_id = ? AND f.is_deleted = 0 AND f.deleted_at IS NULL
+          AND fs.is_path_locked = 0 AND fs.is_path_deleted = 0
+          AND f.tags IS NOT NULL AND f.tags != ''`,
+        [userId, userId, userId]
     );
     const counts = new Map();
     for (const row of rows) {
@@ -1714,15 +1735,23 @@ export async function reconcileStorage(db, storage, userId, storageType, { limit
     try {
         const remote = await storage.list(`${userId}/`);
         const referenced = new Set(files.map(f => f.file_id));
-        const versions = await db.all(`SELECT file_id FROM file_versions WHERE user_id = ?`, [userId]);
-        for (const v of versions) referenced.add(v.file_id);
+        // 缩略图是独立对象，同样被数据库引用，不能算孤儿
+        for (const f of files) if (f.thumb_file_id) referenced.add(f.thumb_file_id);
+        const versions = await db.all(`SELECT file_id, thumb_file_id FROM file_versions WHERE user_id = ?`, [userId]);
+        for (const v of versions) {
+            referenced.add(v.file_id);
+            if (v.thumb_file_id) referenced.add(v.thumb_file_id);
+        }
 
         // 回收站中的文件仍然引用对象，不能算孤儿
         const trashed = await db.all(
-            `SELECT file_id FROM files WHERE user_id = ? AND file_id IS NOT NULL AND file_id != ''`,
+            `SELECT file_id, thumb_file_id FROM files WHERE user_id = ? AND file_id IS NOT NULL AND file_id != ''`,
             [userId]
         );
-        for (const t of trashed) referenced.add(t.file_id);
+        for (const t of trashed) {
+            referenced.add(t.file_id);
+            if (t.thumb_file_id) referenced.add(t.thumb_file_id);
+        }
 
         orphans = remote
             .filter(item => item.fileId && !referenced.has(item.fileId))

@@ -462,10 +462,13 @@ document.addEventListener('DOMContentLoaded', () => {
         
         if (!isTrashMode && item.type === 'file' && item.mimetype) {
             const thumbUrl = `/api/thumbnail/${item.message_id}`;
+            // 加载失败时的回退图标通过 data-* 属性 + 全局事件捕获处理（不使用内联 onerror）
+            const fallbackAttrs = `data-thumb-fallback data-icon-class="${escapeHtml(iconClass)}" data-icon-color="${escapeHtml(iconColor)}"`;
+            const thumbStyle = 'width:100%; height:100%; object-fit: cover; border-radius: 4px;';
             if (item.mimetype.startsWith('image/')) {
-                iconContent = `<img src="${thumbUrl}" loading="lazy" alt="${escapeHtml(item.name)}" style="width:100%; height:100%; object-fit: cover; border-radius: 4px;" onerror="this.onerror=null; this.parentNode.innerHTML='<i class=\\'${iconClass}\\' style=\\'color: ${iconColor};\\'></i>'">`;
+                iconContent = `<img src="${thumbUrl}" loading="lazy" alt="${escapeHtml(item.name)}" style="${thumbStyle}" ${fallbackAttrs}>`;
             } else if (item.mimetype.startsWith('video/')) {
-                iconContent = `<video src="${thumbUrl}#t=0.1" preload="metadata" muted style="width:100%; height:100%; object-fit: cover; border-radius: 4px;" onloadeddata="this.pause()" onerror="this.onerror=null; this.parentNode.innerHTML='<i class=\\'${iconClass}\\' style=\\'color: ${iconColor};\\'></i>'"></video>`;
+                iconContent = `<video src="${thumbUrl}#t=0.1" preload="metadata" muted style="${thumbStyle}" ${fallbackAttrs} data-thumb-video></video>`;
             }
         }
 
@@ -622,10 +625,11 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function updateFolderSelectForUpload(folders) {
         if(!folderSelect) return;
-        // 修改：使用 getDisplayName 显示根目录
-        const rootName = getDisplayName('/'); 
+        // 传入数组时只列出这些子目录（传空数组表示只保留“当前文件夹”）；
+        // 未传参数时退回到当前列表里的文件夹
+        const list = Array.isArray(folders) ? folders : items;
         folderSelect.innerHTML = `<option value="${currentFolderId}">当前文件夹</option>`;
-        items.forEach(item => {
+        list.forEach(item => {
             if(item.type === 'folder') {
                 const op = document.createElement('option');
                 op.value = item.encrypted_id;
@@ -1317,7 +1321,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const res = await axios.get(`/api/search?q=${encodeURIComponent(q)}`);
             items = [...res.data.folders, ...res.data.files];
             renderItems(items);
-            if(breadcrumb) breadcrumb.innerHTML = '<span><i class="fas fa-search"></i> 搜索结果</span><a href="#" onclick="location.reload()" style="margin-left:10px;">退出搜索</a>';
+            if(breadcrumb) breadcrumb.innerHTML = '<span><i class="fas fa-search"></i> 搜索结果</span><a href="#" data-action="reload" style="margin-left:10px;">退出搜索</a>';
         } catch(e) { alert('搜索失败'); }
     });
 
@@ -1853,13 +1857,20 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     async function uploadViaPresign(file, folderId, conflictMode, onProgress) {
-        const presign = await axios.post('/api/upload/presign', {
-            folderId,
-            fileName: file.name,
-            size: file.size,
-            contentType: file.type || 'application/octet-stream',
-            conflictMode
-        });
+        let presign;
+        try {
+            presign = await axios.post('/api/upload/presign', {
+                folderId,
+                fileName: file.name,
+                size: file.size,
+                contentType: file.type || 'application/octet-stream',
+                conflictMode
+            });
+        } catch (e) {
+            // 后端不支持直传时会返回 400 且 supported:false，这里统一成 UNSUPPORTED 交给调用方回退
+            if (e.response && e.response.data && e.response.data.supported === false) throw new Error('UNSUPPORTED');
+            throw e;
+        }
         if (!presign.data || !presign.data.supported) throw new Error('UNSUPPORTED');
 
         await putToSignedUrl(presign.data.url, file, onProgress);
@@ -2013,8 +2024,12 @@ document.addEventListener('DOMContentLoaded', () => {
                             await withRetry(() => uploadViaPresign(file, targetFolderId, conflictMode, onProgress), file.name);
                             done = true;
                         } catch (directError) {
+                            const unsupported = directError.message === 'UNSUPPORTED';
+                            if (unsupported && file.size > PROXY_UPLOAD_MAX_BYTES) {
+                                throw new Error('当前存储后端不支持直传，文件超过 95 MB，无法上传');
+                            }
                             // 后端不支持直传，或直传失败但文件不大：回退到代理上传
-                            if (directError.message === 'UNSUPPORTED' || file.size <= PROXY_UPLOAD_MAX_BYTES) {
+                            if (unsupported || file.size <= PROXY_UPLOAD_MAX_BYTES) {
                                 console.warn('直传不可用，改用代理上传:', directError.message);
                             } else {
                                 throw directError;
@@ -2177,6 +2192,35 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
     
+    // 顶栏按钮 / 面包屑等：事件委托代替内联 on* 属性（配合 CSP script-src 'self'）
+    const pageActions = {
+        reload: () => location.reload(),
+        go: (path) => { if (path) window.location.href = path; }
+    };
+    document.addEventListener('click', (e) => {
+        const target = e.target instanceof Element ? e.target : null;
+        const el = target ? target.closest('[data-action]') : null;
+        if (!el) return;
+        if (el.tagName === 'A') e.preventDefault();
+        const fn = pageActions[el.dataset.action];
+        if (typeof fn === 'function') fn(el.dataset.arg);
+    });
+
+    // 缩略图加载失败时回退为图标；视频缩略图读取首帧后暂停。
+    // error / loadeddata 不会冒泡，所以用捕获阶段监听。
+    document.addEventListener('error', (e) => {
+        const el = e.target;
+        if (!el || !el.dataset || el.dataset.thumbFallback === undefined) return;
+        const icon = document.createElement('i');
+        icon.className = el.dataset.iconClass || '';
+        icon.style.color = el.dataset.iconColor || '';
+        if (el.parentNode) el.parentNode.replaceChild(icon, el);
+    }, true);
+    document.addEventListener('loadeddata', (e) => {
+        const el = e.target;
+        if (el && el.dataset && el.dataset.thumbVideo !== undefined && typeof el.pause === 'function') el.pause();
+    }, true);
+
     // --- 解锁文件夹相关逻辑 ---
     if (unlockForm) {
         unlockForm.addEventListener('submit', async (e) => {
@@ -2373,6 +2417,9 @@ document.addEventListener('keydown', (e) => {
             const el = document.getElementById(id);
             if (el) el.classList.toggle('active-view', !!virtualView && virtualView.kind === kind);
         });
+        // 虚拟视图没有“当前目录”，上传入口必须隐藏，否则提交时会报“无效的目录 ID”
+        const uploadBtn = document.getElementById('showUploadModalBtn');
+        if (uploadBtn) uploadBtn.style.display = virtualView ? 'none' : '';
     }
 
     async function loadVirtualView(kind, tag = null) {
@@ -2584,6 +2631,9 @@ document.addEventListener('keydown', (e) => {
             .map(row => ({ type: row.type, id: row.id, name: row.input.value }));
         if (payload.length === 0) return alert('没有需要重命名的项目（名称未修改）');
 
+        // 失败明细里显示用户填写的新名称，而不是难以辨认的 ID
+        const submittedNames = new Map(payload.map(item => [`${item.type}:${item.id}`, item.name]));
+
         const confirmBtn = document.getElementById('confirmBatchRenameBtn');
         confirmBtn.disabled = true;
         try {
@@ -2593,7 +2643,10 @@ document.addEventListener('keydown', (e) => {
             const list = document.getElementById('batchRenameList');
             list.innerHTML = `<div class="batch-result">
                 <p class="ok">成功 ${results.length - failed.length} 项，失败 ${failed.length} 项</p>
-                ${failed.map(r => `<p class="fail">${escapeHtml(r.name || String(r.id || ''))}：${escapeHtml(r.message || '失败')}</p>`).join('')}
+                ${failed.map(r => {
+                    const name = submittedNames.get(`${r.type}:${r.id}`) || r.name || String(r.id || '');
+                    return `<p class="fail">${escapeHtml(name)}：${escapeHtml(r.message || '失败')}</p>`;
+                }).join('')}
             </div>`;
             if (failed.length === 0) setTimeout(() => hideModal('batchRenameModal'), 800);
             selectedItems.clear();

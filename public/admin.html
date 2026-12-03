@@ -57,7 +57,7 @@
 <div class="admin-container">
     <div class="nav-links">
         <a href="/"><i class="fas fa-arrow-left"></i> 返回网盘首页</a>
-        <a href="#" onclick="location.reload()"><i class="fas fa-sync"></i> 刷新配置</a>
+        <a href="#" data-action="reload"><i class="fas fa-sync"></i> 刷新配置</a>
     </div>
 
     <h2><i class="fas fa-cogs"></i> 系统管理后台</h2>
@@ -75,8 +75,8 @@
             </select>
         </div>
         <div style="display:flex; gap:10px; flex-wrap:wrap;">
-            <button class="btn primary-btn" onclick="saveStorageMode()"><i class="fas fa-save"></i> 保存并应用模式</button>
-            <button class="btn" onclick="testStorage(storageSelect.value)"><i class="fas fa-plug"></i> 测试所选后端连接</button>
+            <button class="btn primary-btn" data-action="saveStorageMode"><i class="fas fa-save"></i> 保存并应用模式</button>
+            <button class="btn" data-action="testStorage" data-arg-from="storageModeSelect"><i class="fas fa-plug"></i> 测试所选后端连接</button>
         </div>
         <div id="r2Hint" style="display:none; margin-top:12px; font-size:0.85rem; color:#856404; background:#fff8e1; border:1px solid #ffe08a; border-radius:4px; padding:10px;">
             R2 模式直接使用 Worker 的 R2 绑定，无需填写密钥。请在 <code>wrangler.toml</code> 中添加
@@ -115,8 +115,8 @@
             <input type="text" id="s3PublicUrl" class="form-control" placeholder="https://cdn.example.com">
         </div>
         <div style="display:flex; gap:10px; flex-wrap:wrap;">
-            <button class="btn primary-btn" onclick="saveS3()"><i class="fas fa-save"></i> 保存 S3 配置</button>
-            <button class="btn" onclick="testStorage('s3')"><i class="fas fa-plug"></i> 测试 S3 连接</button>
+            <button class="btn primary-btn" data-action="saveS3"><i class="fas fa-save"></i> 保存 S3 配置</button>
+            <button class="btn" data-action="testStorage" data-arg="s3"><i class="fas fa-plug"></i> 测试 S3 连接</button>
         </div>
     </div>
 
@@ -138,8 +138,8 @@
             </div>
         </div>
         <div style="display:flex; gap:10px; flex-wrap:wrap;">
-            <button class="btn primary-btn" onclick="saveWebDAV()"><i class="fas fa-save"></i> 保存 WebDAV 配置</button>
-            <button class="btn" onclick="testStorage('webdav')"><i class="fas fa-plug"></i> 测试 WebDAV 连接</button>
+            <button class="btn primary-btn" data-action="saveWebDAV"><i class="fas fa-save"></i> 保存 WebDAV 配置</button>
+            <button class="btn" data-action="testStorage" data-arg="webdav"><i class="fas fa-plug"></i> 测试 WebDAV 连接</button>
         </div>
     </div>
 
@@ -154,8 +154,8 @@
             <input type="text" id="tgChatId" class="form-control" placeholder="-1001234567890">
         </div>
         <div style="display:flex; gap:10px; flex-wrap:wrap;">
-            <button class="btn primary-btn" onclick="saveTelegram()"><i class="fas fa-save"></i> 保存 Telegram 配置</button>
-            <button class="btn" onclick="testStorage('telegram')"><i class="fas fa-plug"></i> 测试 Telegram 连接</button>
+            <button class="btn primary-btn" data-action="saveTelegram"><i class="fas fa-save"></i> 保存 Telegram 配置</button>
+            <button class="btn" data-action="testStorage" data-arg="telegram"><i class="fas fa-plug"></i> 测试 Telegram 连接</button>
         </div>
     </div>
 
@@ -171,7 +171,7 @@
                 <input type="text" id="newPassword" class="form-control">
             </div>
             <div class="form-group" style="flex: 0 0 auto;">
-                <button class="btn success-btn" onclick="addUser()"><i class="fas fa-plus"></i> 添加</button>
+                <button class="btn success-btn" data-action="addUser"><i class="fas fa-plus"></i> 添加</button>
             </div>
         </div>
         <div id="userList" style="border: 1px solid #eee; border-radius: 4px; max-height: 300px; overflow-y: auto;">
@@ -194,7 +194,7 @@
                     <input type="number" id="quotaValue" class="form-control" placeholder="例如 1 或 0.5">
                 </div>
                 <div class="form-group" style="flex: 0 0 auto;">
-                    <button class="btn warning-btn" onclick="setQuota()">设置配额</button>
+                    <button class="btn warning-btn" data-action="setQuota">设置配额</button>
                 </div>
             </div>
             <small style="color:#666;">设为 0 表示无限制。</small>
@@ -210,7 +210,7 @@
                     <select id="scanUserSelect" class="form-control"></select>
                 </div>
                 <div class="form-group" style="flex: 0 0 auto;">
-                    <button class="btn primary-btn" onclick="scanStorage()"><i class="fas fa-search"></i> 开始扫描导入</button>
+                    <button class="btn primary-btn" data-action="scanStorage"><i class="fas fa-search"></i> 开始扫描导入</button>
                 </div>
             </div>
         </div>
@@ -231,7 +231,7 @@
                 </label>
             </div>
             <div class="form-group" style="flex:0 0 auto;">
-                <button class="btn primary-btn" onclick="runReconcile()"><i class="fas fa-search"></i> 开始对账</button>
+                <button class="btn primary-btn" data-action="runReconcile"><i class="fas fa-search"></i> 开始对账</button>
             </div>
         </div>
         <div id="reconcileResult" style="font-size:0.85rem;"></div>
@@ -250,7 +250,7 @@
                 <input type="number" id="inviteExpiresDays" class="form-control" value="7" min="0" max="365">
             </div>
             <div class="form-group" style="flex:0 0 auto;">
-                <button class="btn success-btn" onclick="createInvite()"><i class="fas fa-plus"></i> 生成邀请码</button>
+                <button class="btn success-btn" data-action="createInvite"><i class="fas fa-plus"></i> 生成邀请码</button>
             </div>
         </div>
         <div id="inviteList" style="border:1px solid #eee; border-radius:4px; max-height:260px; overflow-y:auto;"></div>
@@ -261,7 +261,7 @@
         <div class="form-row" style="align-items:flex-end;">
             <div class="form-group">
                 <label>统计范围:</label>
-                <select id="metricsDays" class="form-control" onchange="loadMetrics()">
+                <select id="metricsDays" class="form-control" data-action="loadMetrics" data-event="change">
                     <option value="7">最近 7 天</option>
                     <option value="14" selected>最近 14 天</option>
                     <option value="30">最近 30 天</option>
@@ -269,10 +269,10 @@
             </div>
             <div class="form-group">
                 <label>用户:</label>
-                <select id="metricsUserSelect" class="form-control" onchange="loadMetrics()"><option value="">全部用户</option></select>
+                <select id="metricsUserSelect" class="form-control" data-action="loadMetrics" data-event="change"><option value="">全部用户</option></select>
             </div>
             <div class="form-group" style="flex:0 0 auto;">
-                <button class="btn" onclick="loadMetrics()"><i class="fas fa-sync"></i> 刷新</button>
+                <button class="btn" data-action="loadMetrics"><i class="fas fa-sync"></i> 刷新</button>
             </div>
         </div>
         <div id="metricsSummary" style="font-size:0.85rem; color:#555; margin-bottom:8px;"></div>
@@ -288,7 +288,7 @@
                 <select id="auditUserSelect" class="form-control"><option value="">全部用户</option></select>
             </div>
             <div class="form-group" style="flex:0 0 auto;">
-                <button class="btn" onclick="loadAudit()"><i class="fas fa-sync"></i> 刷新</button>
+                <button class="btn" data-action="loadAudit"><i class="fas fa-sync"></i> 刷新</button>
             </div>
         </div>
         <div style="max-height:340px; overflow:auto; border:1px solid #eee; border-radius:4px;">
@@ -304,596 +304,9 @@
 <div id="statusMsg" class="status-msg"></div>
 
 <script src="/vendor/axios/axios.min.js"></script>
-<script>
-    document.addEventListener('DOMContentLoaded', () => {
-        loadSettings();
-    });
+<script src="/admin.js"></script>
 
-    const storageSelect = document.getElementById('storageModeSelect');
-    const webdavSection = document.getElementById('webdavSection');
-    const s3Section = document.getElementById('s3Section');
-    const telegramSection = document.getElementById('telegramSection');
-    const currentModeLabel = document.getElementById('currentModeLabel');
-
-    // 存储当前用户列表数据，用于切换选择时自动填充配额
-    let cachedUsers = [];
-
-    storageSelect.addEventListener('change', updateUI);
-
-    // 监听用户选择变化，自动填入当前配额
-    document.getElementById('quotaUserSelect').addEventListener('change', function() {
-        const userId = this.value;
-        const user = cachedUsers.find(u => u.id == userId);
-        if (user) {
-            const gb = user.max_storage_bytes === 0 ? 0 : (user.max_storage_bytes / (1024 * 1024 * 1024));
-            // 保留最多2位小数，如果是整数则不显示小数
-            document.getElementById('quotaValue').value = Math.round(gb * 100) / 100;
-        }
-    });
-
-    function updateUI() {
-        const mode = storageSelect.value;
-        webdavSection.style.display = mode === 'webdav' ? 'block' : 'none';
-        s3Section.style.display = mode === 's3' ? 'block' : 'none';
-        telegramSection.style.display = mode === 'telegram' ? 'block' : 'none';
-        const r2Hint = document.getElementById('r2Hint');
-        if (r2Hint) r2Hint.style.display = mode === 'r2' ? 'block' : 'none';
-    }
-
-    function showMsg(text, type = 'success') {
-        const el = document.getElementById('statusMsg');
-        el.textContent = text;
-        el.className = `status-msg ${type === 'success' ? 'msg-success' : 'msg-error'}`;
-        el.style.display = 'block';
-        setTimeout(() => el.style.display = 'none', 3000);
-    }
-
-    function getModeName(mode) {
-        const map = {
-            's3': 'S3 兼容存储',
-            'webdav': 'WebDAV',
-            'telegram': 'Telegram Bot',
-            'r2': 'Cloudflare R2'
-        };
-        return map[mode] || '未知';
-    }
-
-    async function loadSettings() {
-        try {
-            // 加载当前存储模式
-            try {
-                const res = await axios.get('/api/admin/storage-mode');
-                const mode = res.data.mode;
-                const r2Option = document.getElementById('r2Option');
-                if (r2Option) {
-                    r2Option.disabled = !res.data.r2Bound;
-                    r2Option.textContent = res.data.r2Bound ? 'Cloudflare R2' : 'Cloudflare R2 (未绑定 R2 存储桶)';
-                }
-                if (mode) {
-                    storageSelect.value = mode;
-                    currentModeLabel.textContent = `(当前: ${getModeName(mode)})`;
-                    updateUI();
-                }
-            } catch(e) {}
-
-            // 加载 S3 配置
-            try {
-                const res = await axios.get('/api/admin/s3');
-                const s3 = res.data.s3 || {};
-                document.getElementById('s3Endpoint').value = s3.endpoint || '';
-                document.getElementById('s3Region').value = s3.region || '';
-                document.getElementById('s3Bucket').value = s3.bucketName || '';
-                document.getElementById('s3AccessKey').value = s3.accessKeyId || '';
-                document.getElementById('s3PublicUrl').value = s3.publicUrl || '';
-                const s3Secret = document.getElementById('s3SecretKey');
-                s3Secret.value = '';
-                s3Secret.placeholder = s3.hasSecretAccessKey ? '已保存，留空则保持不变' : '';
-            } catch(e) {}
-
-            // 加载 WebDAV 配置
-            try {
-                const res = await axios.get('/api/admin/webdav');
-                let dav = res.data;
-                if(Array.isArray(dav)) dav = dav[0] || {};
-                document.getElementById('webdavEndpoint').value = dav.endpoint || '';
-                document.getElementById('webdavUser').value = dav.username || '';
-                const davPass = document.getElementById('webdavPass');
-                davPass.value = '';
-                davPass.placeholder = dav.hasPassword ? '已保存，留空则保持不变' : '可选';
-            } catch(e) {}
-
-            // [新增] 加载 Telegram 配置
-            try {
-                const res = await axios.get('/api/admin/telegram');
-                const tg = res.data || {};
-                const tgToken = document.getElementById('tgBotToken');
-                tgToken.value = '';
-                tgToken.dataset.hasValue = tg.hasBotToken ? '1' : '0';
-                tgToken.placeholder = tg.hasBotToken ? '已保存，留空则保持不变' : '';
-                document.getElementById('tgChatId').value = tg.chatId || '';
-            } catch(e) {}
-
-            // 加载用户列表
-            await loadUsers();
-
-            // 第二梯队功能
-            loadInvites();
-            loadMetrics();
-            loadAudit();
-
-        } catch (e) {
-            console.error(e);
-            showMsg('加载部分配置失败，请检查控制台', 'error');
-        }
-    }
-
-    async function saveStorageMode() {
-        const mode = storageSelect.value;
-        if (!mode) return showMsg('请选择一个存储模式', 'error');
-        try {
-            await axios.post('/api/admin/storage-mode', { mode });
-            showMsg('存储模式已切换为: ' + mode);
-            
-            // 更新显示的标签
-            currentModeLabel.textContent = `(当前: ${getModeName(mode)})`;
-            updateUI();
-        } catch (e) { showMsg('保存失败', 'error'); }
-    }
-
-    async function saveWebDAV() {
-        const config = {
-            endpoint: document.getElementById('webdavEndpoint').value.trim(),
-            username: document.getElementById('webdavUser').value.trim(),
-            password: document.getElementById('webdavPass').value.trim()
-        };
-        if(!config.endpoint) return showMsg('Endpoint 必填', 'error');
-        try {
-            await axios.post('/api/admin/webdav', config);
-            showMsg('WebDAV 配置已保存');
-        } catch (e) { showMsg('保存失败', 'error'); }
-    }
-
-    async function saveS3() {
-        const config = {
-            endpoint: document.getElementById('s3Endpoint').value.trim(),
-            region: document.getElementById('s3Region').value.trim(),
-            bucketName: document.getElementById('s3Bucket').value.trim(),
-            accessKeyId: document.getElementById('s3AccessKey').value.trim(),
-            secretAccessKey: document.getElementById('s3SecretKey').value.trim(),
-            publicUrl: document.getElementById('s3PublicUrl').value.trim()
-        };
-        try {
-            await axios.post('/api/admin/s3', config);
-            showMsg('S3 配置已保存');
-        } catch (e) { showMsg('保存失败', 'error'); }
-    }
-
-    async function saveTelegram() {
-        const config = {
-            botToken: document.getElementById('tgBotToken').value.trim(),
-            chatId: document.getElementById('tgChatId').value.trim()
-        };
-        const hasSavedToken = document.getElementById('tgBotToken').dataset.hasValue === '1';
-        if((!config.botToken && !hasSavedToken) || !config.chatId) return showMsg('Bot Token 和 Chat ID 必填', 'error');
-        
-        try {
-            await axios.post('/api/admin/telegram', config);
-            showMsg('Telegram 配置已保存');
-        } catch (e) { 
-            showMsg('保存失败: ' + (e.response?.data?.message || e.message), 'error'); 
-        }
-    }
-
-    async function loadUsers() {
-        const listEl = document.getElementById('userList');
-        const quotaSel = document.getElementById('quotaUserSelect');
-        const scanSel = document.getElementById('scanUserSelect');
-        document.getElementById('reconcileUserSelect').innerHTML = '';
-        document.getElementById('metricsUserSelect').innerHTML = '<option value="">全部用户</option>';
-        document.getElementById('auditUserSelect').innerHTML = '<option value="">全部用户</option>';
-        
-        try {
-            const res = await axios.get('/api/admin/users-with-quota');
-            const users = res.data.users || [];
-            cachedUsers = users; // 缓存用户列表供配额换算使用
-            
-            listEl.innerHTML = '';
-            quotaSel.innerHTML = '<option value="">-- 选择用户 --</option>';
-            scanSel.innerHTML = '';
-
-            users.forEach(u => {
-                // 全部使用 DOM API / textContent 渲染，避免用户名注入 HTML
-                const div = document.createElement('div');
-                div.className = 'user-list-item';
-
-                const info = document.createElement('div');
-                info.className = 'user-info';
-
-                const nameEl = document.createElement('strong');
-                nameEl.textContent = u.username;
-                info.appendChild(nameEl);
-
-                const badge = document.createElement('span');
-                badge.className = u.is_admin ? 'badge badge-admin' : 'badge';
-                badge.textContent = u.is_admin ? '管理员' : '用户';
-                info.appendChild(badge);
-
-                const usage = document.createElement('span');
-                usage.style.fontSize = '0.8rem';
-                usage.style.color = '#999';
-                usage.textContent = `已用: ${formatSize(u.used_storage_bytes)} / 配额: ${u.max_storage_bytes == 0 ? '无限' : formatSize(u.max_storage_bytes)}`;
-                info.appendChild(usage);
-                div.appendChild(info);
-
-                const actions = document.createElement('div');
-
-                const pwBtn = document.createElement('button');
-                pwBtn.className = 'btn warning-btn';
-                pwBtn.style.cssText = 'padding:2px 8px;font-size:0.8rem;margin-right:5px;';
-                pwBtn.innerHTML = '<i class="fas fa-key"></i> 修改密码';
-                pwBtn.addEventListener('click', () => changePassword(u.id, u.username));
-                actions.appendChild(pwBtn);
-
-                const kickBtn = document.createElement('button');
-                kickBtn.className = 'btn';
-                kickBtn.style.cssText = 'padding:2px 8px;font-size:0.8rem;margin-right:5px;background:#6c757d;color:#fff;';
-                kickBtn.innerHTML = '<i class="fas fa-sign-out-alt"></i> 强制下线';
-                kickBtn.addEventListener('click', () => revokeSessions(u.id, u.username));
-                actions.appendChild(kickBtn);
-
-                if (!u.is_admin) {
-                    const delBtn = document.createElement('button');
-                    delBtn.className = 'btn danger-btn';
-                    delBtn.style.cssText = 'padding:2px 8px;font-size:0.8rem;';
-                    delBtn.innerHTML = '<i class="fas fa-trash"></i> 删除';
-                    delBtn.addEventListener('click', () => delUser(u.id));
-                    actions.appendChild(delBtn);
-                }
-
-                div.appendChild(actions);
-                listEl.appendChild(div);
-
-                // 填充下拉框
-                const op = new Option(u.username, u.id);
-                quotaSel.add(op.cloneNode(true));
-                scanSel.add(op);
-                document.getElementById('reconcileUserSelect').add(op.cloneNode(true));
-                document.getElementById('metricsUserSelect').add(op.cloneNode(true));
-                document.getElementById('auditUserSelect').add(op.cloneNode(true));
-            });
-        } catch (e) { listEl.textContent = '加载用户列表失败'; }
-    }
-
-    async function addUser() {
-        const u = document.getElementById('newUsername').value;
-        const p = document.getElementById('newPassword').value;
-        if(!u || !p) return showMsg('请输入用户名和密码', 'error');
-        try {
-            await axios.post('/api/admin/add-user', { username: u, password: p });
-            showMsg('用户添加成功');
-            loadUsers();
-            document.getElementById('newUsername').value = '';
-            document.getElementById('newPassword').value = '';
-        } catch (e) { showMsg('添加失败: ' + (e.response?.data?.message || e.message), 'error'); }
-    }
-
-    async function changePassword(id, username) {
-        const newPass = prompt(`请输入用户 "${username}" 的新密码:`);
-        if (newPass === null) return; // Cancelled
-        if (!newPass.trim()) return showMsg('密码不能为空', 'error');
-
-        try {
-            await axios.post('/api/admin/change-password', { userId: id, newPassword: newPass });
-            showMsg(`用户 ${username} 密码已修改`);
-        } catch (e) {
-            showMsg('修改失败: ' + (e.response?.data?.message || e.message), 'error');
-        }
-    }
-
-    async function delUser(id) {
-        if(!confirm('确定要删除该用户吗？该用户的全部文件、分享链接、历史版本与存储对象都会被删除，且无法撤销。')) return;
-        try {
-            await axios.post('/api/admin/delete-user', { userId: id });
-            showMsg('用户已删除');
-            loadUsers();
-        } catch(e) { showMsg('删除失败', 'error'); }
-    }
-
-    async function setQuota() {
-        const uid = document.getElementById('quotaUserSelect').value;
-        const limitGB = document.getElementById('quotaValue').value;
-        if(!uid) return showMsg('请选择用户', 'error');
-        
-        // 转换 GB 为 Bytes (1 GB = 1024 * 1024 * 1024 Bytes)
-        // 如果输入为 0 或空，则设为 0（无限）
-        let maxBytes = 0;
-        if (limitGB && parseFloat(limitGB) > 0) {
-            maxBytes = Math.floor(parseFloat(limitGB) * 1024 * 1024 * 1024);
-        }
-
-        try {
-            await axios.post('/api/admin/set-quota', { userId: uid, maxBytes: maxBytes });
-            showMsg('配额已更新');
-            loadUsers();
-        } catch(e) { showMsg('设置失败', 'error'); }
-    }
-
-    async function scanStorage() {
-        const uid = document.getElementById('scanUserSelect').value;
-        if(!uid) return;
-        const logEl = document.getElementById('scanLog');
-        logEl.style.display = 'block';
-        logEl.textContent = '正在发起扫描...\n';
-        
-        try {
-            const response = await fetch('/api/admin/scan', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({ userId: uid })
-            });
-            const reader = response.body.getReader();
-            const decoder = new TextDecoder();
-            
-            while(true) {
-                const { done, value } = await reader.read();
-                if(done) break;
-                const text = decoder.decode(value);
-                logEl.textContent += text;
-                logEl.scrollTop = logEl.scrollHeight;
-            }
-        } catch(e) {
-            logEl.textContent += `\n扫描出错: ${e.message}`;
-        }
-    }
-
-    function formatSize(bytes) {
-        if (bytes === 0) return '0 B';
-        const k = 1024;
-        const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-        const i = Math.floor(Math.log(bytes) / Math.log(k));
-        return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
-    }
-</script>
-
-<script>
-    // =========================================================================
-    // 第二梯队：连接测试 / 存储对账 / 邀请码 / 用量统计 / 审计日志 / 强制下线
-    // =========================================================================
-
-    function esc(text) {
-        return String(text ?? '').replace(/[&<>"']/g, ch => ({
-            '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;'
-        }[ch]));
-    }
-
-    async function testStorage(mode) {
-        if (!mode) return showMsg('请先选择一个存储后端', 'error');
-        const payload = { mode };
-        if (mode === 's3') {
-            payload.s3 = {
-                endpoint: document.getElementById('s3Endpoint').value.trim(),
-                region: document.getElementById('s3Region').value.trim(),
-                bucketName: document.getElementById('s3Bucket').value.trim(),
-                accessKeyId: document.getElementById('s3AccessKey').value.trim(),
-                secretAccessKey: document.getElementById('s3SecretKey').value.trim()
-            };
-        } else if (mode === 'webdav') {
-            payload.webdav = {
-                endpoint: document.getElementById('webdavEndpoint').value.trim(),
-                username: document.getElementById('webdavUser').value.trim(),
-                password: document.getElementById('webdavPass').value.trim()
-            };
-        } else if (mode === 'telegram') {
-            payload.telegram = {
-                botToken: document.getElementById('tgBotToken').value.trim(),
-                chatId: document.getElementById('tgChatId').value.trim()
-            };
-        }
-
-        showMsg('正在测试连接...', 'success');
-        try {
-            const res = await axios.post('/api/admin/storage-test', payload);
-            showMsg(`${res.data.message}（${res.data.latencyMs} ms）`, 'success');
-        } catch (e) {
-            showMsg('连接失败: ' + (e.response?.data?.message || e.message), 'error');
-        }
-    }
-
-    async function runReconcile() {
-        const userId = document.getElementById('reconcileUserSelect').value;
-        const deleteOrphans = document.getElementById('reconcileDeleteOrphans').checked;
-        const box = document.getElementById('reconcileResult');
-        box.innerHTML = '正在对账，请稍候...';
-        try {
-            const res = await axios.post('/api/admin/reconcile', { userId: userId || undefined, deleteOrphans });
-            const r = res.data.report;
-            box.innerHTML = `
-                <p>后端：<strong>${esc(r.storageType)}</strong>，检查了 ${r.checked} 个文件${r.truncated ? '（已达单次上限，结果可能不完整）' : ''}。</p>
-                <p style="color:${r.missing.length ? '#dc3545' : '#28a745'};">记录存在但对象缺失：${r.missing.length} 个</p>
-                ${r.missing.slice(0, 20).map(m => `<div style="color:#dc3545;">· ${esc(m.fileName)}（${esc(m.error || '对象不存在')}）</div>`).join('')}
-                <p style="color:${r.orphans.length ? '#856404' : '#28a745'};">孤儿对象：${r.orphans.length} 个${res.data.removedOrphans ? `（已删除 ${res.data.removedOrphans} 个）` : ''}</p>
-                ${r.orphans.slice(0, 20).map(o => `<div style="color:#856404;">· ${esc(o.fileId)}（${formatSize(o.size)}）</div>`).join('')}
-                ${r.orphanScan !== 'ok' ? `<p style="color:#856404;">孤儿扫描未完成：${esc(r.orphanScan)}</p>` : ''}`;
-        } catch (e) {
-            box.innerHTML = `<span style="color:#dc3545;">对账失败: ${esc(e.response?.data?.message || e.message)}</span>`;
-        }
-    }
-
-    async function loadInvites() {
-        const box = document.getElementById('inviteList');
-        try {
-            const res = await axios.get('/api/admin/invites');
-            const invites = res.data.invites || [];
-            if (invites.length === 0) {
-                box.innerHTML = '<div style="padding:10px; color:#999; text-align:center;">暂无邀请码</div>';
-                return;
-            }
-            box.innerHTML = '';
-            invites.forEach(invite => {
-                const row = document.createElement('div');
-                row.className = 'user-list-item';
-
-                const info = document.createElement('div');
-                info.className = 'user-info';
-                const code = document.createElement('code');
-                code.style.fontSize = '1rem';
-                code.textContent = invite.code;
-                info.appendChild(code);
-
-                const usage = document.createElement('span');
-                usage.className = 'badge';
-                usage.textContent = `已用 ${invite.usedCount} / ${invite.maxUses}`;
-                info.appendChild(usage);
-
-                const expiry = document.createElement('span');
-                expiry.style.cssText = 'font-size:0.8rem;color:#999;';
-                expiry.textContent = invite.expired
-                    ? '已过期'
-                    : (invite.expiresAt ? '有效期至 ' + new Date(invite.expiresAt).toLocaleString() : '永久有效');
-                info.appendChild(expiry);
-
-                const actions = document.createElement('div');
-                const copyBtn = document.createElement('button');
-                copyBtn.className = 'btn';
-                copyBtn.style.cssText = 'padding:2px 8px;font-size:0.8rem;margin-right:5px;';
-                copyBtn.innerHTML = '<i class="fas fa-copy"></i> 复制';
-                copyBtn.addEventListener('click', async () => {
-                    try {
-                        await navigator.clipboard.writeText(invite.code);
-                        copyBtn.innerHTML = '<i class="fas fa-check"></i> 已复制';
-                        setTimeout(() => { copyBtn.innerHTML = '<i class="fas fa-copy"></i> 复制'; }, 1500);
-                    } catch (e) {
-                        alert('复制失败，请手动复制');
-                    }
-                });
-                actions.appendChild(copyBtn);
-
-                const revokeBtn = document.createElement('button');
-                revokeBtn.className = 'btn danger-btn';
-                revokeBtn.style.cssText = 'padding:2px 8px;font-size:0.8rem;';
-                revokeBtn.innerHTML = '<i class="fas fa-times"></i> 作废';
-                revokeBtn.addEventListener('click', async () => {
-                    if (!confirm(`确定作废邀请码 ${invite.code}？`)) return;
-                    try {
-                        await axios.delete('/api/admin/invites/' + encodeURIComponent(invite.code));
-                        loadInvites();
-                    } catch (e) {
-                        showMsg('作废失败: ' + (e.response?.data?.message || e.message), 'error');
-                    }
-                });
-                actions.appendChild(revokeBtn);
-
-                row.appendChild(info);
-                row.appendChild(actions);
-                box.appendChild(row);
-            });
-        } catch (e) {
-            box.innerHTML = '<div style="padding:10px; color:#dc3545;">加载邀请码失败</div>';
-        }
-    }
-
-    async function createInvite() {
-        const maxUses = parseInt(document.getElementById('inviteMaxUses').value, 10);
-        const expiresInDays = parseInt(document.getElementById('inviteExpiresDays').value, 10);
-        try {
-            const res = await axios.post('/api/admin/invites', { maxUses, expiresInDays });
-            showMsg('邀请码已生成: ' + res.data.invite.code);
-            loadInvites();
-        } catch (e) {
-            showMsg('生成失败: ' + (e.response?.data?.message || e.message), 'error');
-        }
-    }
-
-    async function loadMetrics() {
-        const days = document.getElementById('metricsDays').value;
-        const userId = document.getElementById('metricsUserSelect').value;
-        const summary = document.getElementById('metricsSummary');
-        const chart = document.getElementById('metricsChart');
-        const usersBox = document.getElementById('metricsUsers');
-        try {
-            const res = await axios.get(`/api/admin/metrics?days=${encodeURIComponent(days)}${userId ? '&userId=' + encodeURIComponent(userId) : ''}`);
-            const series = res.data.series || [];
-            const totals = series.reduce((acc, day) => {
-                acc.upload += day.upload || 0;
-                acc.uploadBytes += day.uploadBytes || 0;
-                acc.download += day.download || 0;
-                acc.downloadBytes += day.downloadBytes || 0;
-                acc.shareDownload += day.shareDownload || 0;
-                return acc;
-            }, { upload: 0, uploadBytes: 0, download: 0, downloadBytes: 0, shareDownload: 0 });
-
-            summary.innerHTML = `上传 ${totals.upload} 次 / ${formatSize(totals.uploadBytes)}，下载 ${totals.download} 次 / ${formatSize(totals.downloadBytes)}，分享下载 ${totals.shareDownload} 次
-                <span style="margin-left:12px;"><i style="display:inline-block;width:10px;height:10px;background:#007bff;border-radius:2px;"></i> 上传</span>
-                <span style="margin-left:8px;"><i style="display:inline-block;width:10px;height:10px;background:#28a745;border-radius:2px;"></i> 下载</span>`;
-
-            const maxBytes = Math.max(1, ...series.map(day => Math.max(day.uploadBytes || 0, day.downloadBytes || 0)));
-            chart.innerHTML = series.map(day => {
-                const up = Math.round(((day.uploadBytes || 0) / maxBytes) * 100);
-                const down = Math.round(((day.downloadBytes || 0) / maxBytes) * 100);
-                return `<div class="usage-col" title="${day.day}&#10;上传 ${formatSize(day.uploadBytes || 0)}（${day.upload || 0} 次）&#10;下载 ${formatSize(day.downloadBytes || 0)}（${day.download || 0} 次）">
-                    <div style="display:flex; align-items:flex-end; gap:2px; height:100%;">
-                        <div class="usage-bar up" style="height:${up}%"></div>
-                        <div class="usage-bar down" style="height:${down}%"></div>
-                    </div>
-                </div>`;
-            }).join('');
-
-            const users = res.data.users || [];
-            usersBox.innerHTML = `
-                <table class="data-table">
-                    <thead><tr><th>用户</th><th>角色</th><th>已用空间</th><th>配额</th><th>使用率</th></tr></thead>
-                    <tbody>
-                        ${users.map(u => `
-                            <tr>
-                                <td>${esc(u.username)}</td>
-                                <td>${u.isAdmin ? '管理员' : '用户'}</td>
-                                <td>${formatSize(u.usedBytes)}</td>
-                                <td>${u.maxBytes == 0 ? '无限' : formatSize(u.maxBytes)}</td>
-                                <td>${u.maxBytes > 0 ? Math.min(100, Math.round((u.usedBytes / u.maxBytes) * 100)) + '%' : '-'}</td>
-                            </tr>`).join('')}
-                    </tbody>
-                </table>`;
-        } catch (e) {
-            summary.innerHTML = '<span style="color:#dc3545;">加载统计失败: ' + esc(e.response?.data?.message || e.message) + '</span>';
-            chart.innerHTML = '';
-            usersBox.innerHTML = '';
-        }
-    }
-
-    async function loadAudit() {
-        const userId = document.getElementById('auditUserSelect').value;
-        const tbody = document.querySelector('#auditTable tbody');
-        try {
-            const res = await axios.get(`/api/admin/audit?limit=200${userId ? '&userId=' + encodeURIComponent(userId) : ''}`);
-            const logs = res.data.logs || [];
-            if (logs.length === 0) {
-                tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:#999;">暂无记录</td></tr>';
-                return;
-            }
-            tbody.innerHTML = logs.map(log => `
-                <tr>
-                    <td>${new Date(log.created_at).toLocaleString()}</td>
-                    <td>${esc(log.username || '-')}</td>
-                    <td>${esc(log.action)}</td>
-                    <td>${esc(log.target || '-')}</td>
-                    <td>${esc(log.detail || '-')}</td>
-                    <td>${esc(log.ip || '-')}</td>
-                </tr>`).join('');
-        } catch (e) {
-            tbody.innerHTML = `<tr><td colspan="6" style="color:#dc3545;">加载失败: ${esc(e.response?.data?.message || e.message)}</td></tr>`;
-        }
-    }
-
-    async function revokeSessions(userId, username) {
-        if (!confirm(`确定让用户 "${username}" 的全部设备强制下线？`)) return;
-        try {
-            await axios.post('/api/admin/revoke-sessions', { userId });
-            showMsg(`用户 ${username} 已强制下线`);
-        } catch (e) {
-            showMsg('操作失败: ' + (e.response?.data?.message || e.message), 'error');
-        }
-    }
-</script>
+<script src="/admin-tier2.js"></script>
 
 </body>
 </html>
