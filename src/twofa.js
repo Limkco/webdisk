@@ -102,6 +102,11 @@ export async function sha256Hex(text) {
     return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
+// 恢复码统一规范化：忽略大小写、空白与连字符，用户可以按任意一种写法输入
+export function normalizeBackupCode(code) {
+    return String(code || '').toUpperCase().replace(/[\s-]/g, '');
+}
+
 // 备用恢复码：返回明文（只展示一次）与哈希（入库）
 export async function generateBackupCodes(count = 8) {
     const plain = [];
@@ -117,9 +122,18 @@ export async function generateBackupCodes(count = 8) {
     return { plain, hashed };
 }
 
+// 匹配恢复码：命中时返回对应的哈希（调用方据此一次性移除），未命中返回 null
 export async function matchBackupCode(code, hashedCodes) {
-    const normalized = String(code || '').trim().toUpperCase();
-    if (!normalized || !Array.isArray(hashedCodes) || hashedCodes.length === 0) return false;
-    const target = await sha256Hex(normalized);
-    return hashedCodes.includes(target);
+    const normalized = normalizeBackupCode(code);
+    if (!normalized || !Array.isArray(hashedCodes) || hashedCodes.length === 0) return null;
+
+    const candidates = [normalized];
+    // 兼容按 "XXXXX-XXXXX" 形式存储的哈希
+    if (normalized.length === 10) candidates.push(normalized.match(/.{1,5}/g).join('-'));
+
+    for (const candidate of candidates) {
+        const hash = await sha256Hex(candidate);
+        if (hashedCodes.includes(hash)) return hash;
+    }
+    return null;
 }

@@ -132,6 +132,7 @@ UPDATE folders SET password = NULL WHERE id = 文件夹ID
 **WebDAV**
 * 挂载地址：`https://你的域名/dav/`，使用网盘的用户名和密码进行 Basic 认证。
 * 支持 `PROPFIND / GET / HEAD / PUT / MKCOL / DELETE / MOVE / COPY / OPTIONS`；删除进入回收站，不保留历史版本；单次上传上限 95 MB。
+* 注意：WebDAV 客户端无法输入 TOTP 验证码，因此 `/dav` 只校验用户名和密码，**不校验两步验证**。开启 2FA 的账号仍可用主密码挂载，等同于该入口只受密码保护；对安全性要求高时请使用足够强的主密码，或在不需要挂载时关闭 WebDAV 入口。
 
 **文件管理**
 * 收藏、标签、最近打开、批量重命名（前后缀 / 查找替换 / 序号）、Shift 范围选择、`Ctrl+A` / `Delete` / `F2` / `Esc` 快捷键。

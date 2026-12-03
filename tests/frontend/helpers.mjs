@@ -12,9 +12,14 @@ export function readPublic(file) {
     return fs.readFileSync(path.join(PUBLIC_DIR, file), 'utf8');
 }
 
-// 加载页面（不执行任何脚本），返回 window / document / 内联脚本 / 错误收集器
+// 加载页面（不执行任何脚本），返回 window / document / 页面脚本 / 错误收集器
+// 页面脚本 = 内联 <script> + 本地外链脚本（/admin.js 等）；第三方库（/vendor/）由调用方注入替身
 export function boot(htmlFile, { url = 'http://localhost/' } = {}) {
-    const html = readPublic(htmlFile).replace(/<script[^>]*src=[^>]*><\/script>/g, '');
+    const raw = readPublic(htmlFile);
+    // 本地外链脚本按出现顺序读入文件内容
+    const localScripts = [...raw.matchAll(/<script[^>]*\bsrc=["']\/(?!vendor\/)([^"']+)["'][^>]*><\/script>/g)]
+        .map(m => readPublic(m[1]));
+    const html = raw.replace(/<script[^>]*src=[^>]*><\/script>/g, '');
     const inline = [...html.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1]);
 
     const virtualConsole = new VirtualConsole();
@@ -42,7 +47,7 @@ export function boot(htmlFile, { url = 'http://localhost/' } = {}) {
     // jsdom 不实现对话框：统一自动确认
     window.confirm = () => true;
 
-    return { window, document: window.document, inline, errors };
+    return { window, document: window.document, inline: [...inline, ...localScripts], errors };
 }
 
 // 假 axios：routes 的键为 "GET /path"（不含查询串），值可以是响应对象或 (url) => 响应对象

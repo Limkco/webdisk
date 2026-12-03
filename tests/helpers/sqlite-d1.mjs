@@ -3,11 +3,16 @@
 // 与 Cloudflare D1 的差异：
 // - D1 不接受 boolean / undefined 参数，这里对 boolean 直接抛错（与 D1 一致），undefined 转成 null
 // - last_row_id 通过 last_insert_rowid() 取得
+// 与 Cloudflare D1 一致的限制：
+// - 每条查询最多 100 个绑定参数（sql.js 本身允许 32766 个，不加限制的话测试发现不了超限）
 import { createRequire } from 'node:module';
 import initSqlJs from 'sql.js';
 
 const require = createRequire(import.meta.url);
 let SQL = null;
+
+// https://developers.cloudflare.com/d1/platform/limits/
+const MAX_BOUND_PARAMS = 100;
 
 async function getSql() {
     if (!SQL) {
@@ -35,6 +40,9 @@ export async function createSqliteD1() {
             return stmt;
         };
         const make = (params) => {
+            if (params.length > MAX_BOUND_PARAMS) {
+                throw new Error(`D1: too many bound parameters (${params.length} > ${MAX_BOUND_PARAMS})`);
+            }
             const run = (fn) => {
                 const s = ensure();
                 s.reset();
