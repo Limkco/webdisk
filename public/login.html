@@ -106,8 +106,9 @@
   </style>
 </head>
 <body>
-  <div class="login-container">
+    <div class="login-container">
     <h2>登录网络硬盘</h2>
+    <div id="notice" style="display:none; margin-bottom:16px; padding:10px 12px; border-radius:4px; background:#e6f7ea; color:#1f8b3a; font-size:14px;"></div>
     <form id="loginForm" action="/login" method="post">
       <div class="form-group">
         <label for="username">用户名</label>
@@ -134,6 +135,13 @@
       const form = document.getElementById('loginForm');
       // 获取表单中的提交按钮
       const submitBtn = form.querySelector('button[type="submit"]');
+
+      // 注册成功后跳转回来时给出提示
+      if (new URLSearchParams(window.location.search).get('registered') === 'true') {
+        const notice = document.getElementById('notice');
+        notice.textContent = '注册成功，请使用新账号登录。';
+        notice.style.display = 'block';
+      }
 
       // 通用的回车键处理函数
       const handleEnter = (event) => {

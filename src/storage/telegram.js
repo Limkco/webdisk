@@ -56,7 +56,7 @@ export class TelegramStorage {
         };
     }
 
-    async download(fileId, userId) {
+    async download(fileId, userId, options = {}) {
         // 1. 获取 File Path
         const res = await fetch(`${this.apiUrl}/getFile?file_id=${encodeURIComponent(fileId)}`);
         let data;
@@ -75,18 +75,62 @@ export class TelegramStorage {
         const filePath = data.result.file_path;
         const downloadUrl = `${this.fileUrl}/${filePath}`;
 
-        // 2. 获取文件流
-        const fileRes = await fetch(downloadUrl);
-        if (!fileRes.ok) throw new Error(`Telegram Download Error: ${fileRes.status}`);
+        // 2. 获取文件流（透传 Range，让音视频可以拖动进度）
+        const fileRes = await fetch(downloadUrl, options.range ? { headers: { Range: options.range } } : undefined);
+        // 416：Range 越界，交给调用方按原状态返回
+        if (fileRes.status === 416) {
+            return {
+                stream: null,
+                status: 416,
+                contentType: null,
+                headers: compactHeaders({ 'Content-Range': fileRes.headers.get('Content-Range'), 'Accept-Ranges': 'bytes' })
+            };
+        }
+        // 206 Partial Content 是 Range 请求的正常响应
+        if (!fileRes.ok && fileRes.status !== 206) throw new Error(`Telegram Download Error: ${fileRes.status}`);
 
         return {
             stream: fileRes.body,
+            status: fileRes.status,
             contentType: fileRes.headers.get('Content-Type') || 'application/octet-stream',
             headers: compactHeaders({
                 'Content-Length': fileRes.headers.get('Content-Length'),
+                'Content-Range': fileRes.headers.get('Content-Range'),
+                'Accept-Ranges': fileRes.headers.get('Accept-Ranges') || 'bytes',
                 'ETag': `"tg-${String(fileId).substring(0, 12)}"`
             })
         };
+    }
+
+    // 仅查询对象元信息（提交直传结果时用于确认对象确实存在及其大小）
+    async head(fileId) {
+        const res = await fetch(`${this.apiUrl}/getFile?file_id=${encodeURIComponent(fileId)}`);
+        let data;
+        try {
+            data = await res.json();
+        } catch (e) {
+            return null;
+        }
+        if (!data.ok || !data.result) return null;
+        return {
+            size: Number(data.result.file_size || 0),
+            contentType: null
+        };
+    }
+
+    // 连接测试：校验 Bot Token，并确认机器人能访问目标会话
+    async test() {
+        const meRes = await fetch(`${this.apiUrl}/getMe`);
+        const me = await meRes.json().catch(() => ({}));
+        if (!meRes.ok || !me.ok) {
+            throw new Error(`Telegram Bot Token 无效: ${me.description || meRes.status}`);
+        }
+        const chatRes = await fetch(`${this.apiUrl}/getChat?chat_id=${encodeURIComponent(this.chatId)}`);
+        const chat = await chatRes.json().catch(() => ({}));
+        if (!chatRes.ok || !chat.ok) {
+            throw new Error(`Telegram 无法访问 Chat ${this.chatId}: ${chat.description || chatRes.status}`);
+        }
+        return { ok: true, message: `Telegram 连接成功（机器人: @${me.result?.username || '?'}，会话: ${chat.result?.title || chat.result?.username || this.chatId}）` };
     }
 
     async remove(files, folders, userId) {

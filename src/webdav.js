@@ -1,0 +1,534 @@
+// WebDAV 服务端：把网盘本身暴露成 WebDAV 协议，供系统文件管理器、rclone、GoodSync 等客户端挂载。
+//
+// 支持的方法：OPTIONS / PROPFIND(Depth 0,1) / GET / HEAD / PUT / DELETE / MKCOL / MOVE / COPY
+// 认证方式：HTTP Basic（账号密码）。bcrypt 校验较慢，成功的凭据会在 KV 中缓存 10 分钟。
+//
+// 约定：
+// - 加密（带密码）目录无法通过 WebDAV 解锁，访问会返回 403
+// - DELETE 走回收站（软删除），与网页端行为一致，可在回收站还原
+// - PUT 覆盖已有文件时直接替换并回收旧对象，不产生版本历史（避免同步盘把历史撑爆）
+
+import bcrypt from 'bcryptjs';
+import * as data from './data.js';
+import { resolveStorageForFile } from './storage/index.js';
+import { buildObjectKey } from './storage/keys.js';
+import { sha256Hex } from './twofa.js';
+
+const DAV_PREFIX = '/dav';
+const MAX_PUT_BYTES = 95 * 1024 * 1024;
+const AUTH_CACHE_TTL = 600;
+
+const xmlEscape = (value) => String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+
+function encodeHref(segments, isCollection) {
+    const path = segments.map(s => encodeURIComponent(s)).join('/');
+    return `${DAV_PREFIX}/${path}${isCollection ? '/' : ''}`;
+}
+
+function propResponse({ href, name, isCollection, size = 0, contentType = null, lastModified, etag }) {
+    const props = [
+        `<D:displayname>${xmlEscape(name)}</D:displayname>`,
+        `<D:getlastmodified>${new Date(lastModified).toUTCString()}</D:getlastmodified>`,
+        `<D:creationdate>${new Date(lastModified).toISOString()}</D:creationdate>`,
+        isCollection ? '<D:resourcetype><D:collection/></D:resourcetype>' : '<D:resourcetype/>',
+        `<D:etag>${xmlEscape(etag)}</D:etag>`
+    ];
+    if (!isCollection) {
+        props.push(`<D:getcontentlength>${Number(size) || 0}</D:getcontentlength>`);
+        props.push(`<D:getcontenttype>${xmlEscape(contentType || 'application/octet-stream')}</D:getcontenttype>`);
+    }
+    return `<D:response><D:href>${href}</D:href><D:propstat><D:prop>${props.join('')}</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`;
+}
+
+function multiStatus(body) {
+    return new Response(
+        `<?xml version="1.0" encoding="utf-8"?>\n<D:multistatus xmlns:D="DAV:">${body}</D:multistatus>`,
+        { status: 207, headers: { 'Content-Type': 'application/xml; charset=utf-8', 'DAV': '1, 2' } }
+    );
+}
+
+function davError(status, message, extraHeaders = {}) {
+    return new Response(message, { status, headers: { 'Content-Type': 'text/plain; charset=utf-8', ...extraHeaders } });
+}
+
+// 路径段必须是一个普通的文件名：不允许为空、相对路径或包含分隔符 / 控制字符
+function isSafeSegment(segment) {
+    return typeof segment === 'string'
+        && segment.length > 0
+        && segment !== '.'
+        && segment !== '..'
+        && !/[\/\\\u0000-\u001f\u007f]/.test(segment);
+}
+
+// 解析请求路径：/dav/a/b.txt → ['a', 'b.txt']
+function parseRequestSegments(url) {
+    const segments = url.pathname.split('/').filter(Boolean);
+    if (segments[0] !== 'dav') return null;
+    try {
+        const decoded = segments.slice(1).map(s => decodeURIComponent(s).normalize('NFC'));
+        return decoded.every(isSafeSegment) ? decoded : null;
+    } catch (e) {
+        return null;
+    }
+}
+
+function parseDestination(header) {
+    if (!header) return null;
+    try {
+        const url = new URL(header, 'http://localhost');
+        const segments = url.pathname.split('/').filter(Boolean);
+        if (segments[0] !== 'dav') return null;
+        const decoded = segments.slice(1).map(s => decodeURIComponent(s).normalize('NFC'));
+        if (!decoded.every(isSafeSegment)) return null;
+        return decoded;
+    } catch (e) {
+        return null;
+    }
+}
+
+async function authenticate(c) {
+    const header = c.req.header('authorization') || '';
+    if (!header.startsWith('Basic ')) return null;
+
+    let decoded;
+    try {
+        decoded = atob(header.slice(6));
+    } catch (e) {
+        return null;
+    }
+    const separator = decoded.indexOf(':');
+    if (separator < 0) return null;
+    const username = decoded.slice(0, separator);
+    const password = decoded.slice(separator + 1);
+    if (!username || !password || username.length > 64 || password.length > 256) return null;
+
+    const db = c.get('db');
+    const kv = c.env.CONFIG_KV;
+    const cacheKey = `dav_auth:${await sha256Hex(header)}`;
+
+    // 命中缓存时仍要确认用户存在（账号可能已被删除）
+    try {
+        const cached = await kv.get(cacheKey);
+        if (cached) {
+            const cachedUser = await data.findUserById(db, Number(cached));
+            if (cachedUser) return cachedUser;
+        }
+    } catch (e) {
+        // 缓存读取失败不影响正常认证
+    }
+
+    const user = await data.findUserByName(db, username);
+    if (!user || !bcrypt.compareSync(password, user.password)) return null;
+
+    try {
+        await kv.put(cacheKey, String(user.id), { expirationTtl: AUTH_CACHE_TTL });
+    } catch (e) {
+        // 缓存写入失败不影响本次请求
+    }
+    return user;
+}
+
+/**
+ * 把路径解析为具体资源。
+ * 返回 { type: 'folder' | 'file' | 'missing' | 'locked', ... }
+ */
+async function resolvePath(db, userId, segments) {
+    const root = await data.getRootFolder(db, userId);
+    if (!root) return { type: 'error', message: '根目录不存在' };
+
+    let current = { id: root.id, name: '/', parent_id: null };
+    const trail = [];
+
+    for (let i = 0; i < segments.length; i++) {
+        const name = segments[i];
+        const isLast = i === segments.length - 1;
+
+        const folder = await db.get(
+            `SELECT id, name, parent_id, password FROM folders
+             WHERE parent_id = ? AND name = ? AND user_id = ? AND is_deleted = 0 AND deleted_at IS NULL`,
+            [current.id, name, userId]
+        );
+        if (folder) {
+            if (folder.password) return { type: 'locked', name: folder.name };
+            current = folder;
+            trail.push(name);
+            continue;
+        }
+
+        if (isLast) {
+            const file = await db.get(
+                `SELECT ${data.SAFE_SELECT_MESSAGE_ID}, ${data.ALL_FILE_COLUMNS} FROM files
+                 WHERE folder_id = ? AND fileName = ? AND user_id = ? AND is_deleted = 0 AND deleted_at IS NULL`,
+                [current.id, name, userId]
+            );
+            if (file) return { type: 'file', file, parent: current, name, trail };
+            return { type: 'missing', parent: current, name, trail };
+        }
+        // 中间层级不存在：父集合缺失，调用方应返回 409
+        return { type: 'missing', parent: current, name, trail, parentMissing: true };
+    }
+
+    return { type: 'folder', folder: current, name: current.name, trail };
+}
+
+async function listChildren(db, folderId, userId) {
+    const folders = await db.all(
+        `SELECT id, name, created_at FROM folders
+         WHERE parent_id = ? AND user_id = ? AND is_deleted = 0 AND deleted_at IS NULL ORDER BY name ASC`,
+        [folderId, userId]
+    );
+    const files = await db.all(
+        `SELECT ${data.SAFE_SELECT_MESSAGE_ID}, fileName, size, mimetype, date FROM files
+         WHERE folder_id = ? AND user_id = ? AND is_deleted = 0 AND deleted_at IS NULL ORDER BY fileName ASC`,
+        [folderId, userId]
+    );
+    return { folders, files };
+}
+
+function fileEtag(file) {
+    return `W/"${file.message_id}-${file.date || 0}-${file.size || 0}"`;
+}
+
+function storageFor(c, row) {
+    return resolveStorageForFile(row, c.get('config'), c.env, c.get('storage'));
+}
+
+async function streamFile(c, file, method) {
+    if (!file.file_id) {
+        const headers = new Headers({ 'Content-Type': file.mimetype || 'application/octet-stream', 'Content-Length': '0', 'ETag': fileEtag(file) });
+        return new Response(null, { status: 200, headers });
+    }
+    const storage = storageFor(c, file);
+    if (!storage) return davError(500, 'Storage Not Configured');
+    const { stream, status, contentType, headers } = await storage.download(file.file_id, c.get('davUser').id, { range: c.req.header('range') });
+    const h = new Headers(headers || {});
+    h.set('Content-Type', file.mimetype || contentType || 'application/octet-stream');
+    if (!h.has('ETag')) h.set('ETag', fileEtag(file));
+    return new Response(method === 'HEAD' ? null : stream, { status: status || 200, headers: h });
+}
+
+/**
+ * 创建 WebDAV 处理函数
+ * @param {Object} deps - { rateLimit(key, limit, windowMs), clientIp(c) }
+ */
+export function createWebDavHandler({ rateLimit, clientIp }) {
+    return async function handleWebDav(c) {
+        const method = c.req.method.toUpperCase();
+
+        if (method === 'OPTIONS') {
+            return new Response(null, {
+                status: 200,
+                headers: {
+                    'DAV': '1, 2',
+                    'Allow': 'OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, MKCOL, MOVE, COPY',
+                    'MS-Author-Via': 'DAV'
+                }
+            });
+        }
+
+        const ip = clientIp(c);
+        const user = await authenticate(c);
+        if (!user) {
+            if (!rateLimit(`dav:${ip}`, 20, 10 * 60 * 1000)) {
+                return davError(429, 'Too Many Requests');
+            }
+            return davError(401, 'Unauthorized', { 'WWW-Authenticate': 'Basic realm="WebDisk"' });
+        }
+        c.set('davUser', user);
+
+        const db = c.get('db');
+        const url = new URL(c.req.url);
+        const segments = parseRequestSegments(url);
+        if (!segments) {
+            return davError(400, 'Bad Request');
+        }
+
+        const resolved = await resolvePath(db, user.id, segments);
+        if (resolved.type === 'error') return davError(500, resolved.message);
+        if (resolved.type === 'locked') return davError(403, `目录 "${resolved.name}" 已加密，无法通过 WebDAV 访问`);
+
+        // ---------------------------------------------------------------- PROPFIND
+        if (method === 'PROPFIND') {
+            if (resolved.type === 'missing') return davError(404, 'Not Found');
+            const depth = (c.req.header('depth') || '1').toLowerCase();
+            if (depth === 'infinity') {
+                return new Response(
+                    '<?xml version="1.0" encoding="utf-8"?><D:error xmlns:D="DAV:"><D:propfind-finite-depth/></D:error>',
+                    { status: 403, headers: { 'Content-Type': 'application/xml; charset=utf-8' } }
+                );
+            }
+
+            const parts = [];
+            if (resolved.type === 'folder') {
+                parts.push(propResponse({
+                    href: encodeHref(segments, true),
+                    name: segments.length === 0 ? '/' : resolved.folder.name,
+                    isCollection: true,
+                    lastModified: resolved.folder.created_at || Date.now(),
+                    etag: `W/"folder-${resolved.folder.id}"`
+                }));
+                if (depth !== '0') {
+                    const { folders, files } = await listChildren(db, resolved.folder.id, user.id);
+                    for (const folder of folders) {
+                        parts.push(propResponse({
+                            href: encodeHref([...segments, folder.name], true),
+                            name: folder.name,
+                            isCollection: true,
+                            lastModified: folder.created_at || Date.now(),
+                            etag: `W/"folder-${folder.id}"`
+                        }));
+                    }
+                    for (const file of files) {
+                        parts.push(propResponse({
+                            href: encodeHref([...segments, file.fileName], false),
+                            name: file.fileName,
+                            isCollection: false,
+                            size: file.size,
+                            contentType: file.mimetype,
+                            lastModified: file.date || Date.now(),
+                            etag: fileEtag(file)
+                        }));
+                    }
+                }
+            } else {
+                parts.push(propResponse({
+                    href: encodeHref(segments, false),
+                    name: resolved.file.fileName,
+                    isCollection: false,
+                    size: resolved.file.size,
+                    contentType: resolved.file.mimetype,
+                    lastModified: resolved.file.date || Date.now(),
+                    etag: fileEtag(resolved.file)
+                }));
+            }
+            return multiStatus(parts.join(''));
+        }
+
+        // ---------------------------------------------------------------- GET / HEAD
+        if (method === 'GET' || method === 'HEAD') {
+            if (resolved.type === 'file') {
+                try {
+                    return await streamFile(c, resolved.file, method);
+                } catch (e) {
+                    console.error('WebDAV GET failed:', e);
+                    return davError(500, 'Download Failed');
+                }
+            }
+            if (resolved.type === 'folder') {
+                // 集合本身没有内容，返回简单的 HTML 目录页，方便浏览器直接访问
+                const { folders, files } = await listChildren(db, resolved.folder.id, user.id);
+                const rows = [
+                    ...folders.map(f => `<li><a href="${encodeHref([...segments, f.name], true)}">${xmlEscape(f.name)}/</a></li>`),
+                    ...files.map(f => `<li><a href="${encodeHref([...segments, f.fileName], false)}">${xmlEscape(f.fileName)}</a> (${f.size || 0} B)</li>`)
+                ].join('');
+                const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>WebDAV</title></head><body><h3>/${xmlEscape(segments.join('/'))}</h3><ul>${rows}</ul></body></html>`;
+                return new Response(method === 'HEAD' ? null : html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+            }
+            return davError(404, 'Not Found');
+        }
+
+        // ---------------------------------------------------------------- PUT
+        if (method === 'PUT') {
+            const name = resolved.type === 'missing' ? resolved.name : (resolved.type === 'file' ? resolved.file.fileName : null);
+            if (!name) return davError(405, 'Method Not Allowed');
+            if (resolved.type === 'missing' && resolved.parentMissing) return davError(409, '父目录不存在');
+            if (data.sanitizeName(name) !== name) return davError(400, '文件名包含不支持的字符');
+
+            const parent = resolved.parent;
+            if (!parent) return davError(409, 'Conflict');
+
+            const body = await c.req.arrayBuffer();
+            if (body.byteLength > MAX_PUT_BYTES) return davError(413, 'Payload Too Large');
+
+            const existing = resolved.type === 'file' ? resolved.file : null;
+            const delta = body.byteLength - (existing ? (Number(existing.size) || 0) : 0);
+            if (delta > 0 && !(await data.checkQuota(db, user.id, delta))) {
+                return davError(507, 'Insufficient Storage');
+            }
+
+            const contentType = c.req.header('content-type') || 'application/octet-stream';
+            const storage = c.get('storage');
+            if (!storage) return davError(500, 'Storage Not Configured');
+
+            try {
+                // 0 字节文件不在存储后端创建对象（Telegram 等后端拒绝空文件）
+                const up = body.byteLength === 0
+                    ? { fileId: '', thumbId: null, tgMessageId: null }
+                    : await storage.upload(new Blob([body], { type: contentType }), name, contentType, user.id, parent.id);
+
+                if (existing) {
+                    const oldFileId = existing.file_id;
+                    const oldTgMessageId = existing.tg_message_id;
+                    const oldStorageType = existing.storage_type;
+                    await data.updateFile(db, existing.message_id, {
+                        file_id: up.fileId,
+                        size: body.byteLength,
+                        date: Date.now(),
+                        mimetype: contentType,
+                        thumb_file_id: up.thumbId || null,
+                        tg_message_id: up.tgMessageId || null,
+                        storage_type: c.get('config').storageMode || existing.storage_type || null
+                    }, user.id);
+
+                    if (oldFileId && oldFileId !== up.fileId) {
+                        const oldStorage = resolveStorageForFile({ storage_type: oldStorageType }, c.get('config'), c.env, storage);
+                        c.executionCtx.waitUntil(
+                            Promise.resolve(oldStorage.remove([{ file_id: oldFileId, tg_message_id: oldTgMessageId }], [], user.id))
+                                .catch(err => console.warn('WebDAV 覆盖后回收旧对象失败:', err))
+                        );
+                    }
+                    return new Response(null, { status: 204 });
+                }
+
+                await data.addFile(db, {
+                    message_id: crypto.randomUUID(),
+                    fileName: name,
+                    mimetype: contentType,
+                    size: body.byteLength,
+                    file_id: up.fileId,
+                    thumb_file_id: up.thumbId || null,
+                    tg_message_id: up.tgMessageId || null,
+                    date: Date.now()
+                }, parent.id, user.id, c.get('config').storageMode);
+                return new Response(null, { status: 201 });
+            } catch (e) {
+                console.error('WebDAV PUT failed:', e);
+                return davError(500, 'Upload Failed');
+            }
+        }
+
+        // ---------------------------------------------------------------- DELETE
+        if (method === 'DELETE') {
+            if (resolved.type === 'missing') return davError(404, 'Not Found');
+            try {
+                if (resolved.type === 'file') await data.softDeleteItems(db, [resolved.file.message_id], [], user.id);
+                else await data.softDeleteItems(db, [], [resolved.folder.id], user.id);
+                return new Response(null, { status: 204 });
+            } catch (e) {
+                return davError(403, e.message || 'Forbidden');
+            }
+        }
+
+        // ---------------------------------------------------------------- MKCOL
+        if (method === 'MKCOL') {
+            if (resolved.type !== 'missing') return davError(405, 'Method Not Allowed');
+            if (resolved.parentMissing) return davError(409, '父目录不存在');
+            const body = await c.req.arrayBuffer();
+            if (body.byteLength > 0) return davError(415, 'Unsupported Media Type');
+            if (data.sanitizeName(resolved.name) !== resolved.name) return davError(400, '目录名包含不支持的字符');
+            try {
+                await data.createFolder(db, resolved.name, resolved.parent.id, user.id);
+                return new Response(null, { status: 201 });
+            } catch (e) {
+                if (e.message && e.message.includes('已存在')) return davError(405, 'Method Not Allowed');
+                return davError(409, e.message || 'Conflict');
+            }
+        }
+
+        // ---------------------------------------------------------------- MOVE / COPY
+        if (method === 'MOVE' || method === 'COPY') {
+            if (resolved.type === 'missing') return davError(404, 'Not Found');
+            const destSegments = parseDestination(c.req.header('destination'));
+            if (!destSegments || destSegments.length === 0) return davError(400, 'Bad Destination');
+            if (destSegments.join('/') === segments.join('/')) return davError(403, 'Source and destination are the same');
+
+            const overwrite = (c.req.header('overwrite') || 'T').toUpperCase() === 'T';
+            const dest = await resolvePath(db, user.id, destSegments);
+            if (dest.type === 'locked') return davError(403, '目标目录已加密');
+            if (dest.type === 'error') return davError(500, dest.message);
+
+            const destName = destSegments[destSegments.length - 1];
+            if (data.sanitizeName(destName) !== destName) return davError(400, '目标名称包含不支持的字符');
+            if (dest.type === 'missing' && dest.parentMissing) return davError(409, '目标父目录不存在');
+            const destParent = dest.type === 'folder' ? dest.folder : dest.parent;
+            if (!destParent) return davError(409, 'Conflict');
+            if (dest.type !== 'missing' && !overwrite) return davError(412, 'Precondition Failed');
+            // 不能用文件覆盖目录，也不能用目录覆盖文件
+            if ((dest.type === 'folder' && resolved.type === 'file') || (dest.type === 'file' && resolved.type === 'folder')) {
+                return davError(409, '源与目标的资源类型不一致');
+            }
+
+            if (method === 'MOVE') {
+                if (resolved.type === 'folder' && await data.isDescendant(db, resolved.folder.id, destParent.id, user.id)) {
+                    return davError(409, '不能把目录移动到自身或子目录中');
+                }
+                try {
+                    // 覆盖：先把目标位置已有的同名资源移入回收站。
+                    // 目录名有唯一约束，软删除后必须改名，否则源目录无法占用同名。
+                    if (dest.type === 'file') {
+                        await data.softDeleteItems(db, [dest.file.message_id], [], user.id);
+                    } else if (dest.type === 'folder') {
+                        await data.softDeleteItems(db, [], [dest.folder.id], user.id);
+                        await db.run(
+                            `UPDATE folders SET name = ? WHERE id = ? AND user_id = ?`,
+                            [`${dest.folder.name}_deleted_${Date.now()}`, dest.folder.id, user.id]
+                        );
+                    }
+
+                    if (resolved.type === 'file') {
+                        await db.run(
+                            `UPDATE files SET fileName = ?, folder_id = ? WHERE message_id = ? AND user_id = ?`,
+                            [destName, destParent.id, resolved.file.message_id, user.id]
+                        );
+                    } else {
+                        await db.run(
+                            `UPDATE folders SET name = ?, parent_id = ? WHERE id = ? AND user_id = ?`,
+                            [destName, destParent.id, resolved.folder.id, user.id]
+                        );
+                    }
+                    return new Response(null, { status: dest.type === 'missing' ? 201 : 204 });
+                } catch (e) {
+                    if (e.message && e.message.includes('UNIQUE')) return davError(409, 'Conflict');
+                    return davError(403, e.message || 'Forbidden');
+                }
+            }
+
+            // COPY：仅支持文件；目录复制返回 501
+            if (resolved.type === 'folder') return davError(501, 'Not Implemented');
+            const source = resolved.file;
+            const size = Number(source.size) || 0;
+            if (size > 0 && !(await data.checkQuota(db, user.id, size))) return davError(507, 'Insufficient Storage');
+
+            try {
+                if (dest.type === 'file') await data.softDeleteItems(db, [dest.file.message_id], [], user.id);
+                const sourceStorage = storageFor(c, source);
+                const targetStorage = c.get('storage');
+                if (!sourceStorage || !targetStorage) return davError(500, 'Storage Not Configured');
+
+                let up;
+                if (!source.file_id) {
+                    up = { fileId: '', thumbId: null, tgMessageId: null };
+                } else if (sourceStorage === targetStorage && typeof targetStorage.copy === 'function') {
+                    const key = buildObjectKey(user.id, destParent.id, destName);
+                    up = await targetStorage.copy(source.file_id, key);
+                } else {
+                    // 跨后端或不支持 copy：下载后重新上传
+                    const { stream } = await sourceStorage.download(source.file_id, user.id);
+                    const blob = await new Response(stream).blob();
+                    up = await targetStorage.upload(blob, destName, source.mimetype || 'application/octet-stream', user.id, destParent.id);
+                }
+
+                await data.addFile(db, {
+                    message_id: crypto.randomUUID(),
+                    fileName: destName,
+                    mimetype: source.mimetype,
+                    size,
+                    file_id: up.fileId,
+                    thumb_file_id: up.thumbId || null,
+                    tg_message_id: up.tgMessageId || null,
+                    date: Date.now()
+                }, destParent.id, user.id, c.get('config').storageMode);
+                return new Response(null, { status: dest.type === 'missing' ? 201 : 204 });
+            } catch (e) {
+                console.error('WebDAV COPY failed:', e);
+                return davError(500, 'Copy Failed');
+            }
+        }
+
+        return davError(405, 'Method Not Allowed', { 'Allow': 'OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, MKCOL, MOVE, COPY' });
+    };
+}

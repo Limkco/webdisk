@@ -5,60 +5,101 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>文本编辑器</title>
     <link rel="stylesheet" href="/vendor/fontawesome/css/all.min.css">
+    <link rel="stylesheet" href="/vendor/highlight/github.min.css">
     <style>
         body { margin: 0; display: flex; flex-direction: column; height: 100vh; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; background-color: #f8f9fa; }
-        
-        header { 
-            background: #343a40; 
-            color: white; 
-            padding: 0 20px; 
-            height: 50px; 
-            display: flex; 
-            justify-content: space-between; 
-            align-items: center; 
+
+        header {
+            background: #343a40;
+            color: white;
+            padding: 0 20px;
+            height: 50px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
             box-shadow: 0 2px 4px rgba(0,0,0,0.1);
+            flex-shrink: 0;
         }
-        
-        h1 { margin: 0; font-size: 16px; font-weight: 500; display: flex; align-items: center; }
+
+        h1 { margin: 0; font-size: 16px; font-weight: 500; display: flex; align-items: center; min-width: 0; }
         h1 i { margin-right: 10px; color: #adb5bd; }
-        
-        .actions { display: flex; gap: 10px; }
-        .actions button { 
-            padding: 6px 12px; 
-            cursor: pointer; 
-            border: none; 
-            border-radius: 4px; 
-            font-size: 13px; 
-            font-weight: 500; 
+        #fileName { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+        .actions { display: flex; gap: 10px; align-items: center; }
+        .actions button {
+            padding: 6px 12px;
+            cursor: pointer;
+            border: none;
+            border-radius: 4px;
+            font-size: 13px;
+            font-weight: 500;
             transition: background-color 0.2s;
             display: flex;
             align-items: center;
             gap: 5px;
+            background: #495057;
+            color: #fff;
         }
-        
-        .save-btn { background: #28a745; color: white; }
-        .save-btn:hover { background: #218838; }
-        .save-btn:disabled { background: #6c757d; cursor: not-allowed; }
-        
-        .close-btn { background: #dc3545; color: white; }
-        .close-btn:hover { background: #c82333; }
-        
-        #editor-container { flex: 1; position: relative; }
-        
-        textarea { 
-            width: 100%; 
-            height: 100%; 
-            padding: 20px; 
-            box-sizing: border-box; 
-            font-family: 'Monaco', 'Menlo', 'Ubuntu Mono', 'Consolas', 'source-code-pro', monospace; 
-            font-size: 14px; 
+        .actions button:hover { background: #5a6268; }
+
+        .save-btn { background: #28a745 !important; color: white; }
+        .save-btn:hover { background: #218838 !important; }
+        .save-btn:disabled { background: #6c757d !important; cursor: not-allowed; }
+
+        .close-btn { background: #dc3545 !important; color: white; }
+        .close-btn:hover { background: #c82333 !important; }
+
+        #workspace { flex: 1; display: flex; min-height: 0; position: relative; }
+        #editor-container { flex: 1; position: relative; min-width: 0; }
+
+        textarea {
+            width: 100%;
+            height: 100%;
+            padding: 20px;
+            box-sizing: border-box;
+            font-family: 'Monaco', 'Menlo', 'Ubuntu Mono', 'Consolas', 'source-code-pro', monospace;
+            font-size: 14px;
             line-height: 1.6;
-            border: none; 
-            resize: none; 
-            outline: none; 
-            background: #ffffff; 
+            border: none;
+            resize: none;
+            outline: none;
+            background: #ffffff;
             color: #212529;
         }
+
+        #preview {
+            position: absolute;
+            inset: 0;
+            overflow: auto;
+            background: #fff;
+            padding: 20px 28px;
+            box-sizing: border-box;
+            line-height: 1.6;
+            display: none;
+        }
+        #preview pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-family: 'Monaco', 'Menlo', 'Consolas', monospace; font-size: 14px; line-height: 1.6; }
+        #preview .markdown-body pre { background: #f6f8fa; padding: 14px; border-radius: 6px; white-space: pre; overflow: auto; }
+        #preview .markdown-body code { background: #f1f3f5; padding: 1px 4px; border-radius: 3px; font-size: 0.9em; }
+        #preview .markdown-body pre code { background: none; padding: 0; }
+        #preview .markdown-body img { max-width: 100%; }
+        #preview .markdown-body table { border-collapse: collapse; }
+        #preview .markdown-body th, #preview .markdown-body td { border: 1px solid #ddd; padding: 6px 10px; }
+        #preview .markdown-body blockquote { border-left: 4px solid #ddd; margin: 0; padding-left: 12px; color: #666; }
+
+        #versions-panel {
+            width: 300px;
+            border-left: 1px solid #dee2e6;
+            background: #fff;
+            overflow: auto;
+            display: none;
+            flex-shrink: 0;
+        }
+        #versions-panel h3 { margin: 0; padding: 12px 15px; font-size: 14px; border-bottom: 1px solid #eee; }
+        .version-item { padding: 10px 15px; border-bottom: 1px solid #f1f1f1; font-size: 13px; }
+        .version-item .meta { color: #6c757d; font-size: 12px; margin: 2px 0 6px; }
+        .version-item button { margin-right: 6px; padding: 3px 9px; font-size: 12px; border: none; border-radius: 3px; cursor: pointer; }
+        .version-item .restore { background: #007bff; color: #fff; }
+        .version-item .download { background: #e9ecef; color: #333; }
 
         /* 简单的加载遮罩 */
         #loading-overlay {
@@ -70,8 +111,9 @@
             align-items: center;
             z-index: 10;
         }
-        
-        .status-msg { font-size: 12px; color: #ced4da; margin-right: 15px; }
+
+        .status-msg { font-size: 12px; color: #ced4da; margin-right: 15px; white-space: nowrap; }
+        .btn-active { background: #007bff !important; }
     </style>
 </head>
 <body>
@@ -80,38 +122,70 @@
         <div style="display:flex; align-items:center;">
             <span id="statusMsg" class="status-msg"></span>
             <div class="actions">
+                <button id="previewBtn" title="切换阅读视图（代码高亮 / Markdown 渲染）"><i class="fas fa-eye"></i> 预览</button>
+                <button id="versionsBtn" title="查看并恢复历史版本"><i class="fas fa-history"></i> 历史版本</button>
                 <button class="save-btn" id="saveBtn" disabled><i class="fas fa-save"></i> 保存 (Ctrl+S)</button>
                 <button class="close-btn" id="closeBtn" onclick="window.close()"><i class="fas fa-times"></i> 关闭</button>
             </div>
         </div>
     </header>
-    
-    <div id="editor-container">
-        <div id="loading-overlay">正在加载文件内容...</div>
-        <textarea id="editor" spellcheck="false"></textarea>
+
+    <div id="workspace">
+        <div id="editor-container">
+            <div id="loading-overlay">正在加载文件内容...</div>
+            <textarea id="editor" spellcheck="false"></textarea>
+            <div id="preview"></div>
+        </div>
+        <aside id="versions-panel">
+            <h3><i class="fas fa-history"></i> 历史版本</h3>
+            <div id="versionsList"></div>
+        </aside>
     </div>
 
     <script src="/vendor/axios/axios.min.js"></script>
+    <script src="/vendor/highlight/highlight.min.js"></script>
+    <script src="/vendor/marked/marked.umd.js"></script>
+    <script src="/vendor/dompurify/purify.min.js"></script>
     <script>
         const urlParams = new URLSearchParams(window.location.search);
         const fileId = urlParams.get('id'); // message_id
         const fileName = urlParams.get('name') || '未命名文件';
-        
+
         const fileNameEl = document.getElementById('fileName');
         const editorEl = document.getElementById('editor');
+        const previewEl = document.getElementById('preview');
         const saveBtn = document.getElementById('saveBtn');
+        const previewBtn = document.getElementById('previewBtn');
+        const versionsBtn = document.getElementById('versionsBtn');
+        const versionsPanel = document.getElementById('versions-panel');
+        const versionsList = document.getElementById('versionsList');
         const loadingOverlay = document.getElementById('loading-overlay');
         const statusMsg = document.getElementById('statusMsg');
+
+        const ext = (fileName.split('.').pop() || '').toLowerCase();
+        const isMarkdown = ext === 'md' || ext === 'markdown';
+        const LANG_ALIASES = {
+            h: 'c', hpp: 'cpp', cc: 'cpp', js: 'javascript', mjs: 'javascript', ts: 'typescript',
+            py: 'python', rb: 'ruby', yml: 'yaml', sh: 'bash', zsh: 'bash', html: 'xml', htm: 'xml',
+            svg: 'xml', md: 'markdown', conf: 'ini', log: 'plaintext', txt: 'plaintext', cs: 'csharp', rs: 'rust'
+        };
 
         fileNameEl.textContent = fileName;
         document.title = `编辑 - ${fileName}`;
 
+        function escapeHtml(text) {
+            return String(text ?? '').replace(/[&<>"']/g, ch => ({
+                '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;'
+            }[ch]));
+        }
+
         // 1. 加载文件内容
         if (fileId) {
-            axios.get(`/download/proxy/${fileId}`, { 
+            axios.get(`/download/proxy/${encodeURIComponent(fileId)}`, {
                 responseType: 'text',
+                transformResponse: [(data) => data],
                 // 防止缓存
-                headers: { 'Cache-Control': 'no-cache' } 
+                headers: { 'Cache-Control': 'no-cache' }
             })
             .then(res => {
                 // 如果返回的是 JSON 错误对象 (比如 404/500 但 axios 视为成功 text)
@@ -124,17 +198,115 @@
                 showStatus('文件已加载');
             })
             .catch(err => {
-                loadingOverlay.innerHTML = `<span style="color:red">无法加载文件: ${err.message}<br>请确认这是否是一个文本文件。</span>`;
+                loadingOverlay.innerHTML = `<span style="color:red">无法加载文件: ${escapeHtml(err.message)}<br>请确认这是否是一个文本文件。</span>`;
                 console.error(err);
             });
         } else {
             loadingOverlay.innerHTML = '<span style="color:red">无效的文件 ID</span>';
         }
 
-        // 2. 保存文件
+        // 2. 阅读视图：代码高亮 / Markdown 渲染
+        let previewing = false;
+
+        function renderPreview() {
+            const text = editorEl.value;
+            if (isMarkdown && typeof marked !== 'undefined' && typeof DOMPurify !== 'undefined') {
+                previewEl.innerHTML = `<div class="markdown-body">${DOMPurify.sanitize(marked.parse(text))}</div>`;
+                return;
+            }
+            if (typeof hljs === 'undefined') {
+                previewEl.innerHTML = `<pre>${escapeHtml(text)}</pre>`;
+                return;
+            }
+            const language = LANG_ALIASES[ext] || ext;
+            try {
+                const html = hljs.getLanguage(language)
+                    ? hljs.highlight(text, { language, ignoreIllegals: true }).value
+                    : hljs.highlightAuto(text).value;
+                previewEl.innerHTML = `<pre><code class="hljs">${html}</code></pre>`;
+            } catch (e) {
+                previewEl.innerHTML = `<pre>${escapeHtml(text)}</pre>`;
+            }
+        }
+
+        function togglePreview() {
+            previewing = !previewing;
+            if (previewing) renderPreview();
+            previewEl.style.display = previewing ? 'block' : 'none';
+            editorEl.style.visibility = previewing ? 'hidden' : 'visible';
+            previewBtn.classList.toggle('btn-active', previewing);
+            previewBtn.innerHTML = previewing
+                ? '<i class="fas fa-edit"></i> 编辑'
+                : '<i class="fas fa-eye"></i> 预览';
+        }
+
+        previewBtn.addEventListener('click', togglePreview);
+
+        // 3. 历史版本
+        async function loadVersions() {
+            versionsList.innerHTML = '<div class="version-item">加载中...</div>';
+            try {
+                const res = await axios.get(`/api/file/versions?messageId=${encodeURIComponent(fileId)}`);
+                const versions = res.data.versions || [];
+                if (versions.length === 0) {
+                    versionsList.innerHTML = '<div class="version-item">暂无历史版本。每次保存时，覆盖前的内容会自动出现在这里。</div>';
+                    return;
+                }
+                versionsList.innerHTML = '';
+                versions.forEach((version, index) => {
+                    const item = document.createElement('div');
+                    item.className = 'version-item';
+                    item.innerHTML = `
+                        <div>版本 ${versions.length - index} · ${formatSize(version.size)}</div>
+                        <div class="meta">${new Date(version.createdAt).toLocaleString()}</div>`;
+                    const download = document.createElement('button');
+                    download.className = 'download';
+                    download.textContent = '下载';
+                    download.addEventListener('click', () => {
+                        window.open(`/api/file/version/download?messageId=${encodeURIComponent(fileId)}&versionId=${version.id}`, '_blank');
+                    });
+                    const restore = document.createElement('button');
+                    restore.className = 'restore';
+                    restore.textContent = '恢复';
+                    restore.addEventListener('click', () => restoreVersion(version.id));
+                    item.appendChild(download);
+                    item.appendChild(restore);
+                    versionsList.appendChild(item);
+                });
+            } catch (e) {
+                versionsList.innerHTML = `<div class="version-item" style="color:#dc3545;">加载失败: ${escapeHtml(e.response?.data?.message || e.message)}</div>`;
+            }
+        }
+
+        async function restoreVersion(versionId) {
+            if (!confirm('确定恢复到此版本？当前内容会作为新版本保留。')) return;
+            try {
+                await axios.post('/api/file/version/restore', { messageId: fileId, versionId });
+                const res = await axios.get(`/download/proxy/${encodeURIComponent(fileId)}`, {
+                    responseType: 'text',
+                    transformResponse: [(data) => data],
+                    headers: { 'Cache-Control': 'no-cache' }
+                });
+                editorEl.value = res.data;
+                if (previewing) renderPreview();
+                showStatus('已恢复到所选版本');
+                loadVersions();
+            } catch (e) {
+                alert('恢复失败: ' + (e.response?.data?.message || e.message));
+            }
+        }
+
+        versionsBtn.addEventListener('click', () => {
+            const open = versionsPanel.style.display !== 'block';
+            versionsPanel.style.display = open ? 'block' : 'none';
+            versionsBtn.classList.toggle('btn-active', open);
+            if (open) loadVersions();
+        });
+
+        // 4. 保存文件
         async function saveFile() {
             if (saveBtn.disabled) return;
-            
+
             saveBtn.disabled = true;
             saveBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> 保存中...';
             showStatus('正在保存...');
@@ -152,6 +324,7 @@
                     // 短暂提示成功
                     const originalBtnContent = '<i class="fas fa-check"></i> 已保存';
                     saveBtn.innerHTML = originalBtnContent;
+                    if (versionsPanel.style.display === 'block') loadVersions();
                     setTimeout(() => {
                         saveBtn.innerHTML = '<i class="fas fa-save"></i> 保存 (Ctrl+S)';
                         saveBtn.disabled = false;
@@ -170,7 +343,7 @@
 
         saveBtn.addEventListener('click', saveFile);
 
-        // 3. 快捷键支持 (Ctrl+S)
+        // 5. 快捷键支持 (Ctrl+S)
         document.addEventListener('keydown', (e) => {
             if ((e.ctrlKey || e.metaKey) && e.key === 's') {
                 e.preventDefault();
@@ -180,6 +353,14 @@
 
         function showStatus(msg) {
             statusMsg.textContent = msg;
+        }
+
+        function formatSize(bytes) {
+            if (!bytes) return '0 B';
+            const k = 1024;
+            const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
+            const i = Math.floor(Math.log(bytes) / Math.log(k));
+            return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
         }
     </script>
 </body>

@@ -1,12 +1,22 @@
 import { Hono } from 'hono';
+import { TrieRouter } from 'hono/router/trie-router';
+import bcrypt from 'bcryptjs';
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
 
 import Database from './database.js';
 import ConfigManager from './config.js';
 import * as data from './data.js';
-import { initStorage } from './storage/index.js';
+import * as shares from './shares.js';
+import * as versions from './versions.js';
+import * as invites from './invites.js';
+import { initStorage, getStorage, resolveStorageForFile, STORAGE_MODES } from './storage/index.js';
+import { buildObjectKey } from './storage/keys.js';
 import { initCrypto, encrypt, decrypt, createSignedToken, verifySignedToken } from './crypto.js';
-import { createZipStream } from './zip.js'; 
+import { createZipStream } from './zip.js';
+import { logAudit, listAuditLogs, cleanupAuditLogs } from './audit.js';
+import { recordMetric, getMetrics, cleanupMetrics } from './metrics.js';
+import { generateSecret, verifyTotp, buildOtpAuthUri, generateBackupCodes, matchBackupCode, sha256Hex } from './twofa.js';
+import { createWebDavHandler } from './webdav.js';
 
 const app = new Hono();
 
@@ -15,7 +25,7 @@ const app = new Hono();
 // =================================================================================
 // 修改此版本号并重新部署，会触发数据库自动迁移（建表 / 补列 / 建索引）
 // =================================================================================
-const DEPLOY_VERSION = 'v1.1.0_20261123_security_fix';
+export const DEPLOY_VERSION = 'v1.2.0_20261203_tier12_features';
 
 // =================================================================================
 // 0. 辅助函数：处理 Pages 静态资源
@@ -37,6 +47,144 @@ const servePage = async (c, filename) => {
     }
     return c.text("Environment Error: ASSETS binding not found", 500);
 };
+
+// =================================================================================
+// [空文件] 0 字节文件的统一处理
+// ---------------------------------------------------------------------------------
+// 存储后端不一定接受 0 字节对象：Telegram Bot API 会直接返回
+// "Bad Request: file must be non-empty"。因此空文件（例如「新建文本文件」）
+// 只在数据库中登记（size = 0、file_id = ''），不在存储后端创建物理对象。
+// 所有读取路径遇到 file_id 为空的记录时直接返回空内容，不再请求存储后端。
+// =================================================================================
+const hasStorageObject = (file) => !!(file && file.file_id);
+
+// =================================================================================
+// [统一文件响应] Range/206、ETag、空文件、按文件所在后端读取
+// ---------------------------------------------------------------------------------
+// - files.storage_type 记录了对象实际所在的存储后端，切换后端后旧文件仍按原后端读取
+// - 透传 Range 请求头，上游返回 206 时原样返回（音视频拖动、断点续传）
+// - 统一附带弱 ETag，命中 If-None-Match 时返回 304
+// =================================================================================
+const fileEtag = (file) => `W/"${file.message_id || ''}-${file.date || 0}-${file.size || 0}"`;
+
+function storageForRow(c, row) {
+    const fallback = c.get('storage') || null;
+    try {
+        return resolveStorageForFile(row, c.get('config') || {}, c.env || {}, fallback);
+    } catch (e) {
+        console.warn('解析存储后端失败:', e.message);
+        return fallback;
+    }
+}
+
+async function sendFile(c, file, options = {}) {
+    const { inline = false, storage = null, contentType = null, cacheControl = null, downloadName = null, userId = null } = options;
+
+    const etag = fileEtag(file);
+    const disposition = inline
+        ? 'inline'
+        : `attachment; filename*=UTF-8''${encodeURIComponent(downloadName || file.fileName || 'download')}`;
+    const type = contentType || file.mimetype || 'application/octet-stream';
+
+    const baseHeaders = new Headers({
+        'Content-Type': type,
+        'Content-Disposition': disposition,
+        'ETag': etag,
+        'Accept-Ranges': 'bytes'
+    });
+    if (cacheControl) baseHeaders.set('Cache-Control', cacheControl);
+
+    const ifNoneMatch = c.req.header('if-none-match');
+    if (ifNoneMatch && (ifNoneMatch === '*' || ifNoneMatch.split(',').map(v => v.trim()).includes(etag))) {
+        return new Response(null, { status: 304, headers: baseHeaders });
+    }
+
+    // 空文件没有存储对象：直接返回 0 字节
+    if (!hasStorageObject(file)) {
+        baseHeaders.set('Content-Length', '0');
+        return new Response(null, { status: 200, headers: baseHeaders });
+    }
+
+    const target = storage || storageForRow(c, file);
+    if (!target) return new Response('Storage Not Configured', { status: 500 });
+
+    const ownerId = userId ?? file.user_id ?? (c.get('user') && c.get('user').id);
+    const { stream, status, contentType: upstreamType, headers } = await target.download(file.file_id, ownerId, {
+        range: c.req.header('range')
+    });
+
+    const h = new Headers(headers || {});
+    h.set('Content-Type', type || upstreamType || 'application/octet-stream');
+    h.set('Content-Disposition', disposition);
+    h.set('ETag', etag);
+    if (!h.has('Accept-Ranges')) h.set('Accept-Ranges', 'bytes');
+    if (cacheControl) h.set('Cache-Control', cacheControl);
+
+    // 416：Range 越界，按 RFC 7233 返回空响应
+    if (status === 416) return new Response(null, { status: 416, headers: h });
+    return new Response(c.req.method === 'HEAD' ? null : stream, { status: status || 200, headers: h });
+}
+
+// 尽力回收存储对象（按对象实际所在的后端分组）
+function recycleObjects(c, rows, userId) {
+    const list = (rows || []).filter(r => r && r.file_id);
+    if (list.length === 0) return;
+    c.executionCtx.waitUntil((async () => {
+        const groups = new Map();
+        for (const row of list) {
+            const target = storageForRow(c, row);
+            if (!target) continue;
+            if (!groups.has(target)) groups.set(target, []);
+            groups.get(target).push({ file_id: row.file_id, tg_message_id: row.tg_message_id ?? null });
+        }
+        for (const [target, items] of groups) {
+            try {
+                await target.remove(items, [], userId);
+            } catch (e) {
+                console.warn('回收存储对象失败:', e.message);
+            }
+        }
+    })().catch(() => {}));
+}
+
+// 覆盖/编辑前把旧对象归档为版本；归档失败时退回“直接回收”，避免存储泄漏
+async function archiveOrRecycle(c, db, oldFile, userId) {
+    if (!oldFile || !oldFile.file_id) return;
+    try {
+        await versions.addVersion(db, {
+            messageId: oldFile.message_id,
+            userId,
+            fileId: oldFile.file_id,
+            tgMessageId: oldFile.tg_message_id ?? null,
+            thumbFileId: oldFile.thumb_file_id ?? null,
+            storageType: oldFile.storage_type ?? null,
+            size: Number(oldFile.size) || 0
+        });
+        const evicted = await versions.pruneVersions(db, oldFile.message_id, userId);
+        if (evicted.length > 0) recycleObjects(c, evicted, userId);
+    } catch (e) {
+        console.warn('归档版本失败，改为直接回收旧对象:', e.message);
+        recycleObjects(c, [oldFile], userId);
+    }
+}
+
+function audit(c, action, { userId = null, target = null, detail = null } = {}) {
+    const db = c.get('db');
+    if (!db) return;
+    c.executionCtx.waitUntil(logAudit(db, { userId, action, target, detail, ip: clientIp(c) }).catch(() => {}));
+}
+
+function recordUsage(c, userId, metric, bytes = 0, count = 1) {
+    const db = c.get('db');
+    if (!db || !userId) return;
+    c.executionCtx.waitUntil(recordMetric(db, userId, metric, { count, bytes }).catch(() => {}));
+}
+
+// 静态资源路径：带扩展名、且不属于 API / WebDAV / 分享 / 下载等动态路由
+function isStaticAssetPath(path) {
+    if (/^\/(api|dav|share|download|upload)(\/|$)/.test(path)) return false;
+    return /\.(js|css|png|jpg|jpeg|gif|ico|svg|woff2?|ttf|eot|map)$/.test(path);
+}
 
 // =================================================================================
 // [重构] 系统自动维护任务 (数据库迁移 & WebDAV 推送)
@@ -137,6 +285,20 @@ function isSameOriginRequest(c) {
     return !originHost;
 }
 
+// 预签名直传 / 直链：浏览器需要直接连接 S3 兼容后端。
+// CSP 的 connect-src 只放行已配置的 S3 endpoint 源，不整体放开 https:。
+function presignConnectSources(config) {
+    const raw = config && config.s3 && config.s3.endpoint;
+    if (!raw || typeof raw !== 'string') return '';
+    try {
+        const url = new URL(raw);
+        if (url.protocol !== 'https:' && url.protocol !== 'http:') return '';
+        return ` ${url.origin}`;
+    } catch (e) {
+        return '';
+    }
+}
+
 app.use('*', async (c, next) => {
     // 对写操作做 Origin 校验（Cookie 已设置 SameSite=Lax，这里再加一层）
     if (!['GET', 'HEAD', 'OPTIONS'].includes(c.req.method) && !isSameOriginRequest(c)) {
@@ -154,15 +316,21 @@ app.use('*', async (c, next) => {
 
     const headers = c.res.headers;
     headers.set('X-Content-Type-Options', 'nosniff');
-    headers.set('X-Frame-Options', 'DENY');
     headers.set('Referrer-Policy', 'no-referrer');
     headers.set('Permissions-Policy', 'geolocation=(), microphone=(), camera=()');
     headers.set('Cross-Origin-Opener-Policy', 'same-origin');
+
+    // 在线预览（PDF 等）需要在同源 iframe 中展示：仅对预览路由放开同源嵌入，
+    // 其余页面仍然禁止被任何站点嵌入。
+    const previewEmbed = /^\/(api\/file\/preview|share\/preview)\//.test(new URL(c.req.url).pathname);
+    headers.set('X-Frame-Options', previewEmbed ? 'SAMEORIGIN' : 'DENY');
+    // initMiddleware 在本中间件之后执行，这里才能读到已加载的配置
+    const connectSrc = `'self'${presignConnectSources(c.get('config'))}`;
     headers.set(
         'Content-Security-Policy',
         "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; " +
-        "script-src 'self' 'unsafe-inline'; connect-src 'self'; font-src 'self'; object-src 'none'; " +
-        "base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+        `script-src 'self' 'unsafe-inline'; connect-src ${connectSrc}; font-src 'self'; object-src 'none'; ` +
+        `base-uri 'none'; frame-ancestors ${previewEmbed ? "'self'" : "'none'"}; form-action 'self'`
     );
 });
 
@@ -241,7 +409,7 @@ async function runMaintenance(c, { force = false } = {}) {
     const db = c.get('db');
     if (!db) return null;
 
-    const result = { tokens: false, trash: false };
+    const result = { tokens: false, trash: false, audit: false, metrics: false, shares: false };
 
     try {
         await data.cleanupExpiredTokens(db);
@@ -256,11 +424,40 @@ async function runMaintenance(c, { force = false } = {}) {
             let storage = c.get('storage');
             if (!storage) storage = initStorage(config, c.env);
             const retentionDays = Number(c.env.TRASH_RETENTION_DAYS) > 0 ? Number(c.env.TRASH_RETENTION_DAYS) : 30;
-            await data.cleanupTrash(db, storage, retentionDays);
+            // 切换过存储后端时，回收站里的旧对象要交给原来的后端回收
+            const resolveStorage = (row) => resolveStorageForFile(row, config, c.env, storage);
+            await data.cleanupTrash(db, storage, retentionDays, resolveStorage);
             result.trash = true;
         }
     } catch (e) {
         console.error('[Maintenance] 回收站清理失败:', e);
+    }
+
+    try {
+        await cleanupAuditLogs(db, 90);
+        result.audit = true;
+    } catch (e) {
+        console.error('[Maintenance] 审计日志清理失败:', e);
+    }
+
+    try {
+        await cleanupMetrics(db, 180);
+        result.metrics = true;
+    } catch (e) {
+        console.error('[Maintenance] 用量统计清理失败:', e);
+    }
+
+    try {
+        // 已过期且已无下载次数的分享链接
+        await db.run(
+            `DELETE FROM shares
+             WHERE (expires_at IS NOT NULL AND expires_at < ?)
+                OR (max_downloads IS NOT NULL AND download_count >= max_downloads AND expires_at IS NOT NULL AND expires_at < ?)`,
+            [Date.now() - 7 * 24 * 60 * 60 * 1000, Date.now() - 7 * 24 * 60 * 60 * 1000]
+        );
+        result.shares = true;
+    } catch (e) {
+        console.error('[Maintenance] 分享链接清理失败:', e);
     }
 
     await kv.put(kvKey, String(Date.now()));
@@ -282,10 +479,10 @@ app.get('/view/*', c => servePage(c, 'manager.html'));
 // =================================================================================
 // 3. 环境初始化中间件
 // =================================================================================
-app.use('*', async (c, next) => {
+const initMiddleware = async (c, next) => {
     const path = new URL(c.req.url).pathname;
-    
-    if (path.match(/\.(js|css|png|jpg|jpeg|gif|ico|svg|woff2?|ttf|eot)$/)) {
+
+    if (isStaticAssetPath(path)) {
         return await next();
     }
 
@@ -332,133 +529,14 @@ app.use('*', async (c, next) => {
         }
         await next();
     } catch (e) { throw e; }
-});
-
-// =================================================================================
-// 4. 分享页面路由
-// =================================================================================
-const SHARE_HTML = `<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"><title>分享的文件</title>
-<link rel="stylesheet" href="/manager.css"><link rel="stylesheet" href="/vendor/fontawesome/css/all.min.css">
-<style>
-.container{max-width:800px;margin:50px auto;padding:20px;background:#fff;border-radius:8px;box-shadow:0 2px 10px rgba(0,0,0,0.1)}
-.locked-screen{text-align:center}.file-icon{font-size:64px;color:#007bff;margin-bottom:20px}
-.btn{display:inline-block;padding:10px 20px;background:#007bff;color:#fff;text-decoration:none;border-radius:5px;cursor:pointer;border:none}
-.list-item{display:flex;align-items:center;padding:10px;border-bottom:1px solid #eee}
-.list-item a{text-decoration:none;color:inherit;display:flex;align-items:center;width:100%}
-.list-item i{margin-right:10px;width:20px;text-align:center}.error-msg{color:red;margin-top:10px}
-pre{white-space:pre-wrap;word-wrap:break-word;background:#f8f9fa;padding:15px;border-radius:4px;border:1px solid #eee;max-height:60vh;overflow:auto;text-align:left;font-family:Consolas,monaco,monospace}
-</style>
-</head>
-<body>
-<div class="container" id="app"><h2 style="text-align:center;">正在加载...</h2></div>
-<script>
-const pathParts=window.location.pathname.split('/');const token=pathParts.pop();
-const app=document.getElementById('app');
-
-function escapeHtml(t){if(!t)return'';return t.replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#039;'})[m])}
-function formatSize(b){if(b===0)return'0 B';const k=1024,s=['B','KB','MB','GB','TB'],i=Math.floor(Math.log(b)/Math.log(k));return parseFloat((b/Math.pow(k,i)).toFixed(2))+' '+s[i]}
-
-async function load(){
-    try{
-        const res=await fetch('/api/public/share/'+token);
-        const data=await res.json();
-        if(!res.ok)throw new Error(data.message||'加载失败');
-        if(data.isLocked&&!data.isUnlocked){renderPasswordForm(data.name)}
-        else if(data.type==='file'){renderFile(data)}
-        else{renderFolder(data)}
-    }catch(e){app.innerHTML='<div style="text-align:center;color:red;"><h3>错误</h3><p>'+e.message+'</p></div>'}
-}
-
-function renderPasswordForm(name){
-    app.innerHTML='<div class="locked-screen"><i class="fas fa-lock file-icon"></i><h3>'+escapeHtml(name)+' 受密码保护</h3><div style="margin:20px 0;"><input type="password" id="pass" placeholder="输入密码" style="padding:8px;width:60%"></div><div><button onclick="submitPass()" class="btn">解锁</button></div><p id="err" class="error-msg"></p></div>';
-}
-
-window.submitPass=async()=>{
-    const pass=document.getElementById('pass').value;
-    const res=await fetch('/api/public/share/'+token+'/auth',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:pass})});
-    const d=await res.json();
-    if(d.success) window.location.reload(); 
-    else document.getElementById('err').textContent=d.message
 };
+app.use('*', initMiddleware);
 
-function renderFile(data){
-    const ext = (data.name||'').split('.').pop().toLowerCase();
-    const isImg = ['jpg','jpeg','png','gif','webp','svg','bmp'].includes(ext);
-    const isVideo = ['mp4','webm','mov','avi','mkv'].includes(ext);
-    const isText = ['txt','md','js','json','css','html','xml','log','ini','conf','sh','yaml'].includes(ext);
-    
-    let preview = '';
-    if(isImg) preview = '<div style="margin:20px 0;"><img src="'+data.downloadUrl+'" style="max-width:100%;max-height:80vh;border-radius:4px;"></div>';
-    else if(isVideo) preview = '<div style="margin:20px 0;"><video src="'+data.downloadUrl+'" controls style="max-width:100%;max-height:80vh;border-radius:4px;"></video></div>';
-    else if(isText) {
-        preview = '<div id="txt-pv" style="margin-top:20px;">正在加载文本内容...</div>';
-        fetch(data.downloadUrl).then(r=>r.text()).then(t=>{
-            const el=document.getElementById('txt-pv');
-            if(el){el.innerHTML='<pre>'+escapeHtml(t.slice(0,100000))+(t.length>100000?'\\n... (内容过长截断)':'')+'</pre>'}
-        }).catch(e=>{
-            const el=document.getElementById('txt-pv');if(el)el.innerHTML='<span style="color:red">文本预览加载失败</span>'
-        });
-    }
-
-    const html = '<div style="text-align:center;">'+
-        '<div class="file-icon"><i class="fas fa-'+(isImg?'image':(isVideo?'video':(isText?'file-alt':'file')))+'"></i></div>'+
-        '<h2>'+escapeHtml(data.name)+'</h2>'+
-        '<p style="color:#666;">大小: '+formatSize(data.size)+' <span style="margin:0 10px;">|</span> 时间: '+new Date(data.date).toLocaleString()+'</p>'+
-        preview+
-        '<div style="margin-top:30px;"><a href="'+data.downloadUrl+'" class="btn primary-btn"><i class="fas fa-download"></i> 下载文件</a></div>'+
-    '</div>';
-    app.innerHTML = html;
-}
-
-function renderFolder(data){
-    let html='<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">'+
-        '<h3 style="margin:0;">'+escapeHtml(data.name)+' (文件夹)</h3>'+
-        '<a href="/share/download-folder/'+token+'" target="_blank" class="btn" style="font-size:14px;padding:6px 12px;background:#28a745;">'+
-            '<i class="fas fa-download"></i> 打包下载'+
-        '</a>'+
-    '</div>'+
-    '<div class="list">';
-    if(data.folders)data.folders.forEach(f=>{html+='<div class="list-item"><i class="fas fa-folder" style="color:#fbc02d;"></i> <span>'+escapeHtml(f.name)+'</span></div>'});
-    if(data.files)data.files.forEach(f=>{html+='<div class="list-item"><a href="/share/download/'+token+'/'+f.id+'" target="_blank"><i class="fas fa-file" style="color:#555;"></i> <span>'+escapeHtml(f.fileName||f.name)+'</span></a></div>'});
-    html+='</div>';
-    app.innerHTML = html;
-}
-load();
-</script></body></html>`;
-
-app.get('/share/view/:type/:token', async (c) => {
-    const token = c.req.param('token');
-    const type = c.req.param('type');
-
-    if (type === 'file') {
-        const db = c.get('db'); 
-        const item = await data.getFileByShareToken(db, token);
-        
-        if (item) {
-            let isLocked = !!item.share_password;
-            if (isLocked && isShareUnlocked(c, token)) isLocked = false;
-
-            const storage = c.get('storage');
-            if (!isLocked && storage && item.mimetype && item.mimetype.startsWith('text/')) {
-                try {
-                    const { stream } = await storage.download(item.file_id, item.user_id);
-                    return new Response(stream, {
-                        headers: {
-                            'Content-Type': 'text/plain; charset=utf-8',
-                            'Content-Disposition': 'inline'
-                        }
-                    });
-                } catch (e) {
-                    return c.html(SHARE_HTML);
-                }
-            }
-        }
-    }
-    return c.html(SHARE_HTML);
-});
+// =================================================================================
+// 4. 分享页面
+// =================================================================================
+app.get('/share/view/:type/:token', (c) => servePage(c, 'share.html'));
+app.get('/share/view/:token', (c) => servePage(c, 'share.html'));
 
 // =================================================================================
 // 5. 认证中间件
@@ -466,10 +544,11 @@ app.get('/share/view/:type/:token', async (c) => {
 const authMiddleware = async (c, next) => {
     const url = new URL(c.req.url);
     const path = url.pathname;
-    if (path.match(/\.(js|css|png|jpg|jpeg|gif|ico|svg|woff2?|ttf|eot)$/)) return await next();
-    
-    const publicPaths = ['/login', '/register', '/setup', '/api/public', '/share'];
-    if (publicPaths.some(p => path.startsWith(p))) return await next();
+    if (isStaticAssetPath(path)) return await next();
+
+    // /dav 使用 HTTP Basic 自行认证（供系统文件管理器、rclone 等客户端挂载）
+    const publicPaths = ['/login', '/register', '/setup', '/api/public', '/share', '/dav'];
+    if (publicPaths.some(p => path === p || path.startsWith(p + '/'))) return await next();
 
     const token = getCookie(c, 'remember_me');
     if (!token) {
@@ -477,14 +556,20 @@ const authMiddleware = async (c, next) => {
         return c.redirect('/login');
     }
 
-    const user = await data.findAuthToken(c.get('db'), token);
-    if (!user || user.expires_at < Date.now()) {
-        if(user) await data.deleteAuthToken(c.get('db'), token);
+    const session = await data.findAuthToken(c.get('db'), token);
+    if (!session || session.expires_at < Date.now()) {
+        if (session) await data.deleteAuthToken(c.get('db'), token);
         deleteCookie(c, 'remember_me');
         if (path.startsWith('/api')) return c.json({ success: false, message: '会话已过期' }, 401);
         return c.redirect('/login');
     }
-    c.set('user', { id: user.user_id, username: user.username, isAdmin: !!user.is_admin });
+    c.set('user', {
+        id: session.user_id,
+        username: session.username,
+        isAdmin: !!session.is_admin,
+        sessionId: session.id,
+        sessionToken: token
+    });
     await next();
 };
 app.use('*', authMiddleware);
@@ -496,29 +581,89 @@ const adminMiddleware = async (c, next) => {
 };
 
 // =================================================================================
-// 6. 分享相关 API
+// 6. 分享相关 API（多条链接、访问/下载统计、下载次数上限、子目录浏览）
 // =================================================================================
+
+const shareItemName = (item, type) => (type === 'file' ? item.fileName : item.name);
+
+function shareSummary(share) {
+    const used = share.download_count || 0;
+    return {
+        viewCount: share.view_count || 0,
+        downloadCount: used,
+        maxDownloads: share.max_downloads ?? null,
+        remaining: share.max_downloads == null ? null : Math.max(0, share.max_downloads - used),
+        expiresAt: share.expires_at ?? null
+    };
+}
+
+// 解析 token → { db, share, item }；失效时返回 { error: Response }
+async function resolveShare(c, token) {
+    const db = c.get('db');
+    const share = await shares.getShare(db, token);
+    if (!share) return { error: c.json({ success: false, message: '分享不存在或已过期' }, 404) };
+    const item = await shares.getShareItem(db, share);
+    if (!item) return { error: c.json({ success: false, message: '分享内容已被删除' }, 404) };
+    return { db, share, item };
+}
+
+// 校验并返回分享范围内要访问的目录（分享根目录本身或其未加密的后代）
+async function resolveSharedFolder(c, db, root, requested) {
+    if (!requested) return { folderId: root.id };
+    const parsed = parseInt(requested, 10);
+    if (!Number.isInteger(parsed)) return { error: c.json({ success: false, message: '无效的目录' }, 400) };
+    if (parsed !== root.id && !(await data.isDescendant(db, root.id, parsed, root.user_id))) {
+        return { error: c.json({ success: false, message: '该目录不在分享范围内' }, 404) };
+    }
+    const row = parsed === root.id ? root : await data.getFolder(db, parsed, root.user_id);
+    if (!row || row.is_deleted || row.deleted_at) return { error: c.json({ success: false, message: '目录不存在' }, 404) };
+    if (await data.isFolderPathLocked(db, parsed, root.user_id)) {
+        return { error: c.json({ success: false, message: '该目录已加密' }, 403) };
+    }
+    return { folderId: parsed };
+}
+
+async function buildSharePath(db, root, folderId) {
+    const path = [];
+    let current = folderId;
+    for (let guard = 0; guard < 100 && current; guard++) {
+        const row = current === root.id ? root : await data.getFolder(db, current, root.user_id);
+        if (!row) break;
+        path.unshift({ id: row.id, name: row.name });
+        if (current === root.id) break;
+        current = row.parent_id;
+    }
+    return path;
+}
+
 app.get('/api/public/share/:token', async (c) => {
     const token = c.req.param('token');
-    const db = c.get('db');
-    let item = await data.getFileByShareToken(db, token);
-    let type = 'file';
-    if (!item) {
-        item = await data.getFolderByShareToken(db, token);
-        type = 'folder';
+    const resolved = await resolveShare(c, token);
+    if (resolved.error) return resolved.error;
+    const { db, share, item } = resolved;
+    const type = share.item_type;
+    const name = shareItemName(item, type);
+
+    if (share.password && !isShareUnlocked(c, token)) {
+        return c.json({ isLocked: true, isUnlocked: false, name, type });
     }
-    if (!item) return c.json({ success: false, message: '分享不存在或已过期' }, 404);
-    const isLocked = !!item.share_password;
-    const isUnlocked = isLocked ? isShareUnlocked(c, token) : true;
-    if (isLocked && !isUnlocked) {
-        return c.json({ isLocked: true, isUnlocked: false, name: item.fileName || item.name, type });
-    }
+    c.executionCtx.waitUntil(shares.incrementShareView(db, token).catch(() => {}));
+
     if (type === 'file') {
         // 位于加密目录中的文件不能通过分享链接访问
         if (await data.isFolderPathLocked(db, item.folder_id, item.user_id)) {
             return c.json({ success: false, message: '该分享已失效' }, 404);
         }
-        return c.json({ type: 'file', name: item.fileName, size: item.size, date: item.date, downloadUrl: `/share/download/${token}` });
+        return c.json({
+            type: 'file',
+            name,
+            size: item.size,
+            date: item.date,
+            mimetype: item.mimetype,
+            downloadUrl: `/share/download/${token}`,
+            previewUrl: `/share/preview/${token}`,
+            ...shareSummary(share)
+        });
     }
 
     // 位于加密路径中的文件夹，分享链接整体失效（锁定即不可见）
@@ -526,15 +671,27 @@ app.get('/api/public/share/:token', async (c) => {
         return c.json({ success: false, message: '该分享已失效' }, 404);
     }
 
+    const target = await resolveSharedFolder(c, db, item, c.req.query('folder'));
+    if (target.error) return target.error;
+
     // 只暴露展示所需字段，避免外泄 file_id / tg_message_id / user_id
-    const contents = await data.getPublicFolderContents(db, item.id, item.user_id);
-    return c.json({ type: 'folder', name: item.name, files: contents.files, folders: contents.folders, isLocked, isUnlocked: true });
+    const contents = await data.getPublicFolderContents(db, target.folderId, item.user_id);
+    const path = await buildSharePath(db, item, target.folderId);
+    return c.json({
+        type: 'folder',
+        name,
+        folderId: target.folderId,
+        path,
+        files: contents.files,
+        folders: contents.folders,
+        zipUrl: `/share/download-folder/${token}?folder=${target.folderId}`,
+        ...shareSummary(share)
+    });
 });
 
 app.post('/api/public/share/:token/auth', async (c) => {
     const token = c.req.param('token');
     const db = c.get('db');
-    const bcrypt = await import('bcryptjs');
 
     if (!rateLimit(`share:${clientIp(c)}:${token}`, 8, 10 * 60 * 1000)) {
         return c.json({ success: false, message: '尝试次数过多，请稍后再试' }, 429);
@@ -548,12 +705,11 @@ app.post('/api/public/share/:token/auth', async (c) => {
     }
     const password = typeof body?.password === 'string' ? body.password : '';
 
-    let item = await data.getFileByShareToken(db, token);
-    if (!item) item = await data.getFolderByShareToken(db, token);
-    if (!item) return c.json({ success: false, message: '分享不存在' }, 404);
-    if (!item.share_password) return c.json({ success: false, message: '该分享无需密码' }, 400);
+    const share = await shares.getShare(db, token);
+    if (!share) return c.json({ success: false, message: '分享不存在或已过期' }, 404);
+    if (!share.password) return c.json({ success: false, message: '该分享无需密码' }, 400);
 
-    if (bcrypt.compareSync(password, item.share_password)) {
+    if (bcrypt.compareSync(password, share.password)) {
         setCookie(c, `share_auth_${token}`, createSignedToken(`share:${token}`, SHARE_AUTH_TTL_MS), {
             path: '/',
             httpOnly: true,
@@ -566,92 +722,104 @@ app.post('/api/public/share/:token/auth', async (c) => {
     return c.json({ success: false, message: '密码错误' }, 401);
 });
 
-app.get('/share/download/:token', async (c) => {
-    const token = c.req.param('token');
-    const db = c.get('db');
-    const item = await data.getFileByShareToken(db, token);
-    if (!item) return c.text('File not found', 404);
-    if (item.share_password && !isShareUnlocked(c, token)) {
-        return c.text('Unauthorized', 401);
+// 解析分享中的单个文件：文件分享直接返回该文件；目录分享需确认文件位于分享子树内
+async function loadSharedFile(c, token, fileId) {
+    const resolved = await resolveShare(c, token);
+    if (resolved.error) return resolved;
+    const { db, share, item } = resolved;
+
+    if (share.item_type === 'file') {
+        if (fileId && String(fileId) !== String(item.message_id)) return { error: c.text('File Not Found', 404) };
+        if (await data.isFolderPathLocked(db, item.folder_id, item.user_id)) {
+            return { error: c.text('该分享已失效', 403) };
+        }
+        return { db, share, item, file: item };
     }
 
-    // 新增检查：阻止通过分享下载位于已加密目录的文件
-    if (await data.isFolderPathLocked(db, item.folder_id, item.user_id)) {
-        return c.text('该文件位于已加密目录，禁止通过分享下载。', 403);
-    }
-
-    const storage = c.get('storage');
-    if (!storage) return c.text('Storage not configured', 500);
-    try {
-        const { stream, contentType, headers } = await storage.download(item.file_id, item.user_id);
-        const h = new Headers(headers || {});
-        h.set('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(item.fileName)}`);
-        h.set('Content-Type', item.mimetype || contentType || 'application/octet-stream');
-        return new Response(stream, { headers: h });
-    } catch(e) { console.error('Share download failed:', e); return c.text('下载失败', 500); }
-});
-
-app.get('/share/download/:token/:fileId', async (c) => {
-    const token = c.req.param('token');
-    const fileId = c.req.param('fileId');
-    const db = c.get('db');
-    const folder = await data.getFolderByShareToken(db, token);
-    if (!folder) return c.text('Shared folder not found', 404);
-    if (folder.share_password && !isShareUnlocked(c, token)) {
-        return c.text('Unauthorized', 401);
-    }
-    const files = await data.getFilesByIds(db, [fileId], folder.user_id);
-    if (!files.length) return c.text('File not found', 404);
+    if (!fileId) return { error: c.text('File Not Found', 404) };
+    const files = await data.getFilesByIds(db, [String(fileId)], item.user_id);
+    if (!files.length) return { error: c.text('File Not Found', 404) };
     const file = files[0];
-    if (file.folder_id !== folder.id) return c.text('File does not belong to this shared folder', 403);
+    if (file.is_deleted || file.deleted_at) return { error: c.text('File Not Found', 404) };
 
-    // 新增检查：阻止通过分享下载位于已加密目录的文件
-    if (await data.isFolderPathLocked(db, file.folder_id, folder.user_id)) {
-        return c.text('该文件位于已加密目录，禁止通过分享下载。', 403);
+    const inSubtree = file.folder_id === item.id
+        || await data.isDescendant(db, item.id, file.folder_id, item.user_id);
+    if (!inSubtree) return { error: c.text('该文件不在分享范围内', 403) };
+    if (await data.isFolderPathLocked(db, file.folder_id, item.user_id)) {
+        return { error: c.text('该文件位于已加密目录，禁止访问', 403) };
     }
+    return { db, share, item, file };
+}
 
-    const storage = c.get('storage');
-    if (!storage) return c.text('Storage not configured', 500);
-    try {
-        const { stream, contentType, headers } = await storage.download(file.file_id, file.user_id);
-        const h = new Headers(headers || {});
-        h.set('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(file.fileName)}`);
-        h.set('Content-Type', file.mimetype || contentType || 'application/octet-stream');
-        return new Response(stream, { headers: h });
-    } catch(e) { console.error('Share download failed:', e); return c.text('下载失败', 500); }
-});
+const requireShareUnlocked = (c, share, token) => !share.password || isShareUnlocked(c, token);
+
+async function handleShareFile(c, { countDownload }) {
+    const token = c.req.param('token');
+    const loaded = await loadSharedFile(c, token, c.req.param('fileId'));
+    if (loaded.error) return loaded.error;
+    const { db, share, item, file } = loaded;
+
+    if (!requireShareUnlocked(c, share, token)) return c.text('Unauthorized', 401);
+
+    if (countDownload) {
+        // 只在“完整下载”（非 Range 续传）时扣减次数，避免视频拖动进度把次数用光
+        const range = c.req.header('range');
+        const fullDownload = c.req.method === 'GET' && (!range || /^bytes=0-/.test(range));
+        if (fullDownload) {
+            if (!(await shares.consumeShareDownload(db, token))) {
+                return c.text('下载次数已达上限', 403);
+            }
+            recordUsage(c, item.user_id, 'share_download', Number(file.size) || 0);
+        }
+        return await sendFile(c, file, { userId: item.user_id });
+    }
+    return await sendFile(c, file, { inline: true, userId: item.user_id, cacheControl: 'private, max-age=300' });
+}
+
+// 在线预览（不扣减下载次数）
+app.get('/share/preview/:token', (c) => handleShareFile(c, { countDownload: false }));
+app.get('/share/preview/:token/:fileId', (c) => handleShareFile(c, { countDownload: false }));
+
+// 实际下载（扣减下载次数）
+app.get('/share/download/:token', (c) => handleShareFile(c, { countDownload: true }));
+app.get('/share/download/:token/:fileId', (c) => handleShareFile(c, { countDownload: true }));
 
 app.get('/share/download-folder/:token', async (c) => {
     const token = c.req.param('token');
-    const db = c.get('db');
-    
-    const folder = await data.getFolderByShareToken(db, token);
-    if (!folder) return c.text('Shared folder not found or expired', 404);
+    const resolved = await resolveShare(c, token);
+    if (resolved.error) return resolved.error;
+    const { db, share, item } = resolved;
 
-    if (folder.share_password && !isShareUnlocked(c, token)) {
-        return c.text('Unauthorized: Password required', 401);
-    }
-
-    // 新增检查：禁止打包下载位于已加密路径的共享文件夹
-    if (await data.isFolderPathLocked(db, folder.id, folder.user_id)) {
+    if (share.item_type !== 'folder') return c.text('Shared folder not found', 404);
+    if (!requireShareUnlocked(c, share, token)) return c.text('Unauthorized: Password required', 401);
+    if (await data.isFolderPathLocked(db, item.id, item.user_id)) {
         return c.text('该共享文件夹位于已加密目录，禁止打包下载。', 403);
     }
+
+    const target = await resolveSharedFolder(c, db, item, c.req.query('folder'));
+    if (target.error) return target.error;
 
     const storage = c.get('storage');
     if (!storage) return c.text('Storage not configured', 500);
 
-    try {
-        const files = await data.getShareFolderAllFiles(db, folder.id, folder.user_id);
-        const zipStream = createZipStream(files, storage, folder.user_id);
+    if (c.req.method === 'GET' && !(await shares.consumeShareDownload(db, token))) {
+        return c.text('下载次数已达上限', 403);
+    }
 
-        const encodedName = encodeURIComponent(folder.name + '.zip');
+    try {
+        const files = await data.getShareFolderAllFiles(db, target.folderId, item.user_id);
+        const zipStream = createZipStream(files, storage, item.user_id, (row) => storageForRow(c, row));
+
+        const folderRow = target.folderId === item.id ? item : await data.getFolder(db, target.folderId, item.user_id);
+        const encodedName = encodeURIComponent((folderRow ? folderRow.name : item.name) + '.zip');
+        const totalBytes = files.reduce((sum, f) => sum + (Number(f.size) || 0), 0);
+        recordUsage(c, item.user_id, 'share_download', totalBytes);
         return new Response(zipStream, {
             headers: {
                 'Content-Type': 'application/zip',
                 'Content-Disposition': `attachment; filename*=UTF-8''${encodedName}`
             }
         });
-
     } catch (e) {
         console.error('Zip Error:', e);
         return c.text('打包下载失败', 500);
@@ -682,7 +850,6 @@ app.get('/setup', async (c) => {
             return c.text('尝试次数过多，请稍后再试', 429);
         }
 
-        const bcrypt = await import('bcryptjs');
         const initialPassword = c.env.INITIAL_ADMIN_PASSWORD || (crypto.randomUUID().replace(/-/g, '').slice(0, 16));
         const hash = bcrypt.hashSync(initialPassword, 10);
 
@@ -702,9 +869,72 @@ app.get('/setup', async (c) => {
     }
 });
 
+// =================================================================================
+// 登录 / 注册 / 两步验证
+// =================================================================================
+const SESSION_TTL_SHORT_MS = 12 * 60 * 60 * 1000;
+const SESSION_TTL_LONG_MS = 30 * 24 * 60 * 60 * 1000;
+
+const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, ch => (
+    { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]
+));
+
+async function establishSession(c, user, rememberMe) {
+    const db = c.get('db');
+    const ttlMs = rememberMe ? SESSION_TTL_LONG_MS : SESSION_TTL_SHORT_MS;
+    const token = crypto.randomUUID().replace(/-/g, '');
+    await data.createAuthToken(db, user.id, token, Date.now() + ttlMs, {
+        userAgent: c.req.header('user-agent'),
+        ip: clientIp(c)
+    });
+
+    // 顺带清理过期会话，避免 auth_tokens 无限增长
+    try {
+        await data.cleanupExpiredTokens(db);
+    } catch (e) {
+        console.warn('清理过期会话失败:', e.message);
+    }
+
+    const cookieOptions = { httpOnly: true, secure: true, sameSite: 'Lax', path: '/' };
+    if (rememberMe) cookieOptions.maxAge = Math.floor(ttlMs / 1000);
+    setCookie(c, 'remember_me', token, cookieOptions);
+    audit(c, 'login', { userId: user.id, detail: rememberMe ? 'remember=1' : null });
+}
+
+function twoFactorPage(challenge, error = '') {
+    return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0">
+<title>两步验证 - 登录</title>
+<link rel="stylesheet" href="/manager.css">
+<style>
+.box{max-width:380px;margin:12vh auto;padding:28px;background:#fff;border-radius:10px;box-shadow:0 4px 20px rgba(0,0,0,.12)}
+.box h2{margin:0 0 8px;text-align:center}.box p.hint{color:#666;font-size:13px;text-align:center;margin:0 0 18px}
+.box input[type=text]{width:100%;box-sizing:border-box;padding:10px 12px;font-size:18px;letter-spacing:3px;text-align:center;border:1px solid #d0d7de;border-radius:6px}
+.box button{width:100%;margin-top:14px;padding:10px;border:none;border-radius:6px;background:#0d6efd;color:#fff;font-size:15px;cursor:pointer}
+.box .err{color:#d93025;text-align:center;margin-top:12px;font-size:14px}.box .row{margin-top:12px;font-size:13px;color:#555}
+</style>
+</head>
+<body>
+<div class="box">
+    <h2>两步验证</h2>
+    <p class="hint">请输入身份验证器应用中的 6 位验证码，或一个备用恢复码。</p>
+    <form method="POST" action="/login/2fa" autocomplete="off">
+        <input type="hidden" name="challenge" value="${escapeHtml(challenge)}">
+        <input type="text" name="code" inputmode="numeric" autocomplete="one-time-code" placeholder="验证码 / 恢复码" required autofocus>
+        <div class="row"><label><input type="checkbox" name="remember"> 记住我（30 天）</label></div>
+        <button type="submit">验证并登录</button>
+    </form>
+    ${error ? `<p class="err">${escapeHtml(error)}</p>` : ''}
+    <p class="row" style="text-align:center;"><a href="/login">返回登录</a></p>
+</div>
+</body>
+</html>`;
+}
+
 app.post('/login', async (c) => {
     const db = c.get('db');
-    const bcrypt = await import('bcryptjs');
 
     if (!rateLimit(`login:${clientIp(c)}`, 10, 15 * 60 * 1000)) {
         return c.text('登录尝试次数过多，请 15 分钟后再试', 429);
@@ -725,38 +955,81 @@ app.post('/login', async (c) => {
 
     const user = await data.findUserByName(db, username);
     if (!user || !bcrypt.compareSync(password, user.password)) {
+        audit(c, 'login_failed', { target: username });
         return c.text('账号或密码错误', 401);
     }
 
     const rememberMe = body.remember === 'on' || body.remember === 'true' || body.remember === '1';
-    const ttlMs = rememberMe ? 30 * 24 * 60 * 60 * 1000 : 12 * 60 * 60 * 1000;
-    const token = crypto.randomUUID().replace(/-/g, '');
-    await data.createAuthToken(db, user.id, token, Date.now() + ttlMs);
 
-    // 顺带清理过期会话，避免 auth_tokens 无限增长
-    try {
-        await data.cleanupExpiredTokens(db);
-    } catch (e) {
-        console.warn('清理过期会话失败:', e.message);
+    // 开启了两步验证：密码已通过，但先不建立会话，改为签发 5 分钟有效的挑战
+    if (user.totp_enabled && user.totp_secret) {
+        const challenge = `${user.id}.${createSignedToken(`2fa:${user.id}:${user.password}`, 5 * 60 * 1000)}`;
+        return c.html(twoFactorPage(challenge));
     }
 
-    const cookieOptions = {
-        httpOnly: true,
-        secure: true,
-        sameSite: 'Lax',
-        path: '/'
-    };
-    if (rememberMe) cookieOptions.maxAge = Math.floor(ttlMs / 1000);
-    setCookie(c, 'remember_me', token, cookieOptions);
+    await establishSession(c, user, rememberMe);
+    return c.redirect('/');
+});
+
+app.post('/login/2fa', async (c) => {
+    const db = c.get('db');
+
+    if (!rateLimit(`login2fa:${clientIp(c)}`, 10, 15 * 60 * 1000)) {
+        return c.text('验证尝试次数过多，请 15 分钟后再试', 429);
+    }
+
+    let body;
+    try {
+        body = await c.req.parseBody();
+    } catch (e) {
+        return c.text('请求格式错误', 400);
+    }
+
+    const challenge = typeof body.challenge === 'string' ? body.challenge : '';
+    const code = typeof body.code === 'string' ? body.code.trim() : '';
+    const rememberMe = body.remember === 'on' || body.remember === 'true' || body.remember === '1';
+
+    const dot = challenge.indexOf('.');
+    const userId = dot > 0 ? parseInt(challenge.slice(0, dot), 10) : NaN;
+    const signed = dot > 0 ? challenge.slice(dot + 1) : '';
+    if (!Number.isInteger(userId) || !code) return c.text('验证失败', 401);
+
+    const user = await data.findUserById(db, userId);
+    if (!user || !user.totp_enabled || !user.totp_secret) return c.text('验证失败', 401);
+
+    // 挑战与“用户 ID + 当前密码哈希”绑定：改过密码后旧挑战自动失效
+    if (!verifySignedToken(`2fa:${user.id}:${user.password}`, signed)) {
+        return c.text('登录挑战已过期，请重新输入账号密码', 401);
+    }
+
+    const step = await verifyTotp(user.totp_secret, code);
+    if (step !== null) {
+        // 防重放：同一个时间步的验证码只能使用一次
+        if (user.totp_last_step !== null && user.totp_last_step !== undefined && step <= user.totp_last_step) {
+            return c.html(twoFactorPage(challenge, '该验证码已使用，请等待下一个验证码'), 401);
+        }
+        await data.updateTotpLastStep(db, user.id, step);
+    } else {
+        const codes = data.parseBackupCodes(user.totp_backup_codes);
+        if (!(await matchBackupCode(code, codes))) {
+            audit(c, 'login_2fa_failed', { userId: user.id });
+            return c.html(twoFactorPage(challenge, '验证码或恢复码错误'), 401);
+        }
+        // 恢复码一次性使用
+        const usedHash = await sha256Hex(code.toUpperCase());
+        await data.updateTotpBackupCodes(db, user.id, codes.filter(hash => hash !== usedHash));
+        audit(c, 'login_backup_code', { userId: user.id });
+    }
+
+    await establishSession(c, user, rememberMe);
     return c.redirect('/');
 });
 
 app.post('/register', async (c) => {
-    // 默认关闭匿名注册（与 /register 页面的“功能暂未开放”一致）。
-    // 如需开放，请设置环境变量 ALLOW_REGISTRATION=true。
-    if (String(c.env.ALLOW_REGISTRATION).toLowerCase() !== 'true') {
-        return c.text('注册功能未开放，请联系管理员创建账号。', 403);
-    }
+    // 默认关闭匿名注册（与 /register 页面的提示一致）。
+    // - 设置环境变量 ALLOW_REGISTRATION=true 可开放自由注册
+    // - 否则必须提供管理员生成的邀请码
+    const openRegistration = String(c.env.ALLOW_REGISTRATION).toLowerCase() === 'true';
 
     const db = c.get('db');
 
@@ -773,6 +1046,11 @@ app.post('/register', async (c) => {
 
     const username = typeof body.username === 'string' ? body.username.trim() : '';
     const password = typeof body.password === 'string' ? body.password : '';
+    const inviteCode = invites.normalizeInviteCode(body.inviteCode);
+
+    if (!openRegistration && !inviteCode) {
+        return c.text('注册功能未开放，请联系管理员获取邀请码。', 403);
+    }
 
     if (!/^[^\s/\\]{2,32}$/u.test(username)) {
         return c.text('用户名需为 2-32 个字符，且不能包含空格或斜杠', 400);
@@ -782,13 +1060,30 @@ app.post('/register', async (c) => {
     }
     if (await data.findUserByName(db, username)) return c.text('用户已存在', 400);
 
-    const bcrypt = await import('bcryptjs');
+    // 先原子扣减邀请码，避免并发注册超发
+    let consumed = false;
+    if (inviteCode) {
+        if (!(await invites.consumeInvite(db, inviteCode))) {
+            return c.text('邀请码无效、已过期或使用次数已达上限', 403);
+        }
+        consumed = true;
+    }
+
     try {
         const user = await data.createUser(db, username, bcrypt.hashSync(password, 10));
         await data.createFolder(db, '/', null, user.id);
+        audit(c, 'register', { userId: user.id, target: username, detail: consumed ? `invite=${inviteCode}` : null });
         return c.redirect('/login?registered=true');
     } catch (e) {
         console.error('Register failed:', e);
+        if (consumed) {
+            // 注册失败时归还邀请码次数
+            try {
+                await db.run(`UPDATE invites SET used_count = used_count - 1 WHERE code = ? AND used_count > 0`, [inviteCode]);
+            } catch (refundError) {
+                console.warn('归还邀请码次数失败:', refundError.message);
+            }
+        }
         return c.text('注册失败', 500);
     }
 });
@@ -848,7 +1143,6 @@ app.get('/api/folder/:encryptedId', async (c) => {
 app.post('/api/folder/auth', async (c) => {
     const user = c.get('user');
     const db = c.get('db');
-    const bcrypt = await import('bcryptjs');
 
     let body;
     try {
@@ -915,7 +1209,6 @@ app.post('/api/folder/lock', async (c) => {
     const db = c.get('db');
     const folder = await data.getFolder(db, id, user.id);
     if (!folder) return c.json({ success: false, message: '文件夹不存在' }, 404);
-    const bcrypt = await import('bcryptjs');
     if (folder.password) {
         if (!body.oldPassword) return c.json({ success: false, message: '解除加密或修改密码需要提供原密码' }, 403);
         if (!bcrypt.compareSync(body.oldPassword, folder.password)) return c.json({ success: false, message: '原密码错误' }, 403);
@@ -998,28 +1291,43 @@ app.post('/api/file/save', async (c) => {
             return c.json({ success: false, message: '存储空间不足' }, 413);
         }
 
-        const blob = new Blob([content], { type: 'text/plain; charset=utf-8' });
-        const up = await storage.upload(blob, fileInfo.fileName, 'text/plain; charset=utf-8', user.id, fileInfo.folder_id);
+        // 清空内容（0 字节）时不写入存储后端：Telegram 等后端会拒绝空文件。
+        // 这里只把记录标记为空文件（file_id = ''），旧对象在下面归档为版本。
+        const up = contentBytes === 0
+            ? { fileId: '', thumbId: null, tgMessageId: null }
+            : await storage.upload(
+                new Blob([content], { type: 'text/plain; charset=utf-8' }),
+                fileInfo.fileName,
+                'text/plain; charset=utf-8',
+                user.id,
+                fileInfo.folder_id
+            );
+
+        // 先记下旧对象：updateFile 之后 fileInfo 就不再代表旧状态
+        const oldFile = {
+            message_id: fileInfo.message_id,
+            file_id: fileInfo.file_id,
+            tg_message_id: fileInfo.tg_message_id,
+            thumb_file_id: fileInfo.thumb_file_id,
+            storage_type: fileInfo.storage_type,
+            size: fileInfo.size
+        };
 
         await data.updateFile(db, id, {
             file_id: up.fileId,
-            size: blob.size,
+            size: contentBytes,
             date: Date.now(),
             thumb_file_id: up.thumbId || null,
-            tg_message_id: up.tgMessageId || null
+            tg_message_id: up.tgMessageId || null,
+            storage_type: c.get('config').storageMode || fileInfo.storage_type || null
         }, user.id);
 
-        if (fileInfo.file_id && fileInfo.file_id !== up.fileId) {
-            c.executionCtx.waitUntil(
-                Promise.resolve(storage.remove(
-                    [{ file_id: fileInfo.file_id, tg_message_id: fileInfo.tg_message_id }],
-                    [],
-                    user.id
-                )).catch(err => console.warn('回收旧存储对象失败:', err))
-            );
+        if (oldFile.file_id && oldFile.file_id !== up.fileId) {
+            await archiveOrRecycle(c, db, oldFile, user.id);
         }
+        recordUsage(c, user.id, 'upload', contentBytes);
 
-        return c.json({ success: true, size: blob.size });
+        return c.json({ success: true, size: contentBytes });
     } catch (e) {
         console.error('Save file failed:', e);
         return c.json({ success: false, message: '保存失败' }, 500);
@@ -1053,9 +1361,16 @@ app.post('/upload', async (c) => {
         }
 
         const files = [];
-        for (const entry of formData.entries()) {
-            const val = entry[1];
-            if (val instanceof File && val.size >= 0) files.push(val);
+        const thumbs = new Map();
+        for (const [field, val] of formData.entries()) {
+            if (!(val instanceof File)) continue;
+            // thumb_<序号>：客户端为图片生成的缩略图，不作为独立文件入库
+            if (field.startsWith('thumb_')) {
+                const index = parseInt(field.slice(6), 10);
+                if (Number.isInteger(index)) thumbs.set(index, val);
+                continue;
+            }
+            if (val.size >= 0) files.push(val);
         }
 
         if (!files.length) return c.json({ success: false, message: '未接收到文件' }, 400);
@@ -1070,13 +1385,9 @@ app.post('/upload', async (c) => {
         }
 
         const results = [];
-        for (const file of files) {
+        for (let index = 0; index < files.length; index++) {
+            const file = files[index];
             try {
-                if (file.size === 0) {
-                    results.push({ name: file.name, success: false, error: '文件内容为空' });
-                    continue;
-                }
-
                 let finalName = data.sanitizeName(file.name) || `unnamed_${Date.now()}`;
                 let existing = null;
 
@@ -1089,27 +1400,50 @@ app.post('/upload', async (c) => {
                     finalName = await data.getUniqueName(db, folderId, finalName, user.id, 'file');
                 }
 
-                const up = await storage.upload(file, finalName, file.type, user.id, folderId, config);
+                // 0 字节文件（例如「新建文本文件」）不写入存储后端：
+                // Telegram 等后端会拒绝空文件，这里只登记数据库记录（file_id = ''）。
+                // 覆盖上传时旧对象会在下面归档为版本。
+                const up = file.size === 0
+                    ? { fileId: '', thumbId: null, tgMessageId: null }
+                    : await storage.upload(file, finalName, file.type, user.id, folderId, config);
+
+                // 缩略图：Telegram 自带缩略图优先；其余后端使用客户端生成的小图
+                let thumbFileId = up.thumbId || null;
+                const thumb = thumbs.get(index);
+                if (!thumbFileId && thumb && thumb.size > 0 && file.size > 0) {
+                    try {
+                        const thumbUp = await storage.upload(thumb, `${finalName}.thumb.jpg`, 'image/jpeg', user.id, folderId, config);
+                        thumbFileId = thumbUp.fileId || null;
+                    } catch (thumbError) {
+                        console.warn('缩略图上传失败（不影响文件本身）:', thumbError.message);
+                    }
+                }
 
                 if (existing) {
+                    // 先记下旧对象：updateFile 之后 existing 就不再代表旧状态
+                    // （覆盖为空文件时 file_id 会变成 ''，不能等更新后再读）
+                    const oldFile = {
+                        message_id: existing.message_id,
+                        file_id: existing.file_id,
+                        tg_message_id: existing.tg_message_id,
+                        thumb_file_id: existing.thumb_file_id,
+                        storage_type: existing.storage_type,
+                        size: existing.size
+                    };
+
                     await data.updateFile(db, existing.message_id, {
                         file_id: up.fileId,
                         size: file.size,
                         date: Date.now(),
                         mimetype: file.type,
-                        thumb_file_id: up.thumbId || null,
-                        tg_message_id: up.tgMessageId || null
+                        thumb_file_id: thumbFileId,
+                        tg_message_id: up.tgMessageId || null,
+                        storage_type: config.storageMode || existing.storage_type || null
                     }, user.id);
 
-                    // 替换式写入：DB 更新成功后再尽力回收旧对象，避免存储泄漏
-                    if (existing.file_id) {
-                        c.executionCtx.waitUntil(
-                            Promise.resolve(storage.remove(
-                                [{ file_id: existing.file_id, tg_message_id: existing.tg_message_id }],
-                                [],
-                                user.id
-                            )).catch(err => console.warn('回收旧存储对象失败:', err))
-                        );
+                    // 旧对象归档为版本（超过上限的旧版本才回收），避免误删后无法找回
+                    if (oldFile.file_id && oldFile.file_id !== up.fileId) {
+                        await archiveOrRecycle(c, db, oldFile, user.id);
                     }
                 } else {
                     const mid = crypto.randomUUID();
@@ -1119,11 +1453,12 @@ app.post('/upload', async (c) => {
                         mimetype: file.type,
                         size: file.size,
                         file_id: up.fileId,
-                        thumb_file_id: up.thumbId || null,
+                        thumb_file_id: thumbFileId,
                         tg_message_id: up.tgMessageId || null,
                         date: Date.now()
                     }, folderId, user.id, config.storageMode);
                 }
+                recordUsage(c, user.id, 'upload', file.size);
                 results.push({ name: finalName, success: true });
             } catch (e) {
                 console.error(`Upload failed (${file.name}):`, e);
@@ -1140,8 +1475,6 @@ app.post('/upload', async (c) => {
 
 app.get('/download/proxy/:messageId', async (c) => {
     const user = c.get('user');
-    const storage = c.get('storage');
-    if(!storage) return c.text('Storage Not Configured', 500);
     const files = await data.getFilesByIds(c.get('db'), [c.req.param('messageId')], user.id);
     if (!files.length) return c.text('File Not Found', 404);
 
@@ -1153,19 +1486,39 @@ app.get('/download/proxy/:messageId', async (c) => {
     }
 
     try {
-        const { stream, contentType, headers } = await storage.download(files[0].file_id, user.id);
-        const h = new Headers(headers || {});
-        h.set('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(files[0].fileName)}`);
-        h.set('Content-Type', files[0].mimetype || contentType || 'application/octet-stream');
-        return new Response(stream, { headers: h });
-    } catch(e) { console.error('Share download failed:', e); return c.text('下载失败', 500); }
+        recordUsage(c, user.id, 'download', Number(fileToDownload.size) || 0);
+        return await sendFile(c, fileToDownload, { userId: user.id });
+    } catch (e) {
+        console.error('Download failed:', e);
+        return c.text('下载失败', 500);
+    }
+});
+
+// 在线预览：inline 响应 + Range 支持（PDF / 音视频 / 文本 / 代码 / Markdown）
+app.get('/api/file/preview/:messageId', async (c) => {
+    const user = c.get('user');
+    const db = c.get('db');
+    const files = await data.getFilesByIds(db, [c.req.param('messageId')], user.id);
+    if (!files.length) return c.text('File Not Found', 404);
+    const file = files[0];
+
+    const access = await getFolderAccess(c, db, file.folder_id, user.id);
+    if (!access.allowed) {
+        return c.text('操作被拒绝：目标文件位于已加密目录且未解锁，禁止预览。', 403);
+    }
+
+    try {
+        c.executionCtx.waitUntil(data.markFileOpened(db, file.message_id, user.id).catch(() => {}));
+        return await sendFile(c, file, { inline: true, userId: user.id, cacheControl: 'private, max-age=300' });
+    } catch (e) {
+        console.error('Preview failed:', e);
+        return c.text('预览失败', 500);
+    }
 });
 
 app.get('/api/thumbnail/:messageId', async (c) => {
     const user = c.get('user');
     if (!user) return c.text('Unauthorized', 401);
-    const storage = c.get('storage');
-    if(!storage) return c.text('Storage Error', 500);
     const files = await data.getFilesByIds(c.get('db'), [c.req.param('messageId')], user.id);
     if (!files.length) return c.text('File Not Found', 404);
     const file = files[0];
@@ -1174,16 +1527,22 @@ app.get('/api/thumbnail/:messageId', async (c) => {
     const access = await getFolderAccess(c, c.get('db'), file.folder_id, user.id);
     if (!access.allowed) return c.text('Forbidden', 403);
 
-    let targetFileId = file.file_id;
-    if (file.storage_type === 'telegram' && file.thumb_file_id) targetFileId = file.thumb_file_id;
+    // 优先使用独立缩略图对象（Telegram 自带或客户端生成）；没有时回退到原图
+    const targetFileId = file.thumb_file_id || file.file_id;
+    // 空文件没有存储对象，也就没有缩略图
+    if (!targetFileId) return c.text('缩略图不可用', 404);
     try {
+        const storage = storageForRow(c, file);
+        if (!storage) return c.text('Storage Error', 500);
         const { stream, contentType, headers } = await storage.download(targetFileId, user.id);
         const h = new Headers(headers || {});
         // 加密目录内容不允许被共享缓存长期保存
         h.set('Cache-Control', 'private, max-age=3600');
-        h.set('Content-Type', file.mimetype || contentType || 'application/octet-stream');
+        h.set('Content-Type', file.thumb_file_id
+            ? (contentType && contentType.startsWith('image/') ? contentType : 'image/jpeg')
+            : (file.mimetype || contentType || 'application/octet-stream'));
         return new Response(stream, { headers: h });
-    } catch(e) {
+    } catch (e) {
         console.error('Thumbnail failed:', e);
         return c.text('缩略图不可用', 404);
     }
@@ -1270,7 +1629,6 @@ app.post('/api/user/change-password', async (c) => {
     }
 
     const userInfo = await data.findUserByName(db, user.username);
-    const bcrypt = await import('bcryptjs');
     if (!userInfo || !bcrypt.compareSync(oldPassword, userInfo.password)) {
         return c.json({ success: false, message: '旧密码错误' }, 403);
     }
@@ -1344,8 +1702,16 @@ app.post('/api/delete', async (c) => {
             }
         }
 
-        if(permanent) await data.unifiedDelete(db, c.get('storage'), null, null, userId, fIds, dIds);
-        else await data.softDeleteItems(db, fIds, dIds, userId);
+        if (permanent) {
+            const config = c.get('config');
+            const storage = c.get('storage');
+            const resolveStorage = (row) => resolveStorageForFile(row, config, c.env, storage);
+            await data.unifiedDelete(db, storage, null, null, userId, fIds, dIds, resolveStorage);
+            audit(c, 'delete_permanent', { userId, detail: `files=${fIds.length} folders=${dIds.length}` });
+        } else {
+            await data.softDeleteItems(db, fIds, dIds, userId);
+            audit(c, 'delete', { userId, detail: `files=${fIds.length} folders=${dIds.length}` });
+        }
         return c.json({success:true});
     } catch(e) { return c.json({success: false, message: e.message}, 400); }
 });
@@ -1385,7 +1751,12 @@ app.post('/api/trash/restore', async (c) => {
 
 app.post('/api/trash/empty', async (c) => {
     try {
-        return c.json(await data.emptyTrash(c.get('db'), c.get('storage'), c.get('user').id));
+        const config = c.get('config');
+        const storage = c.get('storage');
+        const resolveStorage = (row) => resolveStorageForFile(row, config, c.env, storage);
+        const result = await data.emptyTrash(c.get('db'), storage, c.get('user').id, resolveStorage);
+        audit(c, 'trash_empty', { userId: c.get('user').id });
+        return c.json(result);
     } catch (e) {
         return c.json({ success: false, message: e.message || '清空回收站失败' }, 400);
     }
@@ -1434,7 +1805,8 @@ app.get('/api/search', async (c) => {
     if (q.length > 100) return c.json({ success: false, message: '搜索关键词过长' }, 400);
     return c.json(await data.searchItems(c.get('db'), q, c.get('user').id));
 });
-app.get('/api/shares', async (c) => c.json(await data.getActiveShares(c.get('db'), c.get('user').id)));
+// ---- 分享链接管理（同一项目可创建多条链接，各自独立密码/有效期/下载上限） ----
+app.get('/api/shares', async (c) => c.json(await shares.listShares(c.get('db'), c.get('user').id)));
 
 app.post('/api/share/create', async (c) => {
     let body;
@@ -1444,12 +1816,12 @@ app.post('/api/share/create', async (c) => {
         return c.json({ success: false, message: '请求格式错误' }, 400);
     }
 
-    const { itemId, itemType, expiresIn, customExpiresAt } = body || {};
+    const { itemId, itemType, expiresIn, customExpiresAt, maxDownloads } = body || {};
     if (!['file', 'folder'].includes(itemType)) {
         return c.json({ success: false, message: '类型错误' }, 400);
     }
 
-    const sharePassword = typeof body?.password === 'string' ? body.password : null;
+    const sharePassword = typeof body?.password === 'string' && body.password.length > 0 ? body.password : null;
     if (sharePassword && sharePassword.length > 128) {
         return c.json({ success: false, message: '分享密码过长' }, 400);
     }
@@ -1460,24 +1832,548 @@ app.post('/api/share/create', async (c) => {
     }
 
     try {
-        const res = await data.createShareLink(
-            c.get('db'), itemId, itemType, expiresIn, c.get('user').id, sharePassword, customExpiresAt
-        );
-        return res.success
-            ? c.json({ success: true, link: `/share/view/${itemType}/${res.token}` })
-            : c.json(res, 400);
+        const res = await shares.createShare(c.get('db'), {
+            itemType,
+            itemId,
+            userId: c.get('user').id,
+            password: sharePassword,
+            expiresIn: expiresIn ?? '24h',
+            customExpiresAt,
+            maxDownloads
+        });
+        if (!res.success) return c.json(res, 400);
+        audit(c, 'share_create', { userId: c.get('user').id, target: `${itemType}:${itemId}`, detail: `token=${res.token}` });
+        return c.json({ success: true, token: res.token, link: `/share/view/${itemType}/${res.token}`, expiresAt: res.expiresAt, maxDownloads: res.maxDownloads });
     } catch (e) {
         return c.json({ success: false, message: e.message || '创建分享失败' }, 400);
     }
 });
 
+// 撤销：传 token 撤销单条链接；传 itemType + itemId 撤销该项目的全部链接
 app.post('/api/share/cancel', async (c) => {
     const body = await c.req.json().catch(() => ({}));
+    const db = c.get('db');
+    const userId = c.get('user').id;
+
+    if (typeof body.token === 'string' && body.token) {
+        const removed = await shares.revokeShare(db, body.token, userId);
+        if (removed) audit(c, 'share_revoke', { userId, target: body.token });
+        return c.json({ success: removed, removed: removed ? 1 : 0 });
+    }
+
     if (!['file', 'folder'].includes(body.itemType)) {
         return c.json({ success: false, message: '类型错误' }, 400);
     }
-    await data.cancelShare(c.get('db'), body.itemType === 'folder' ? parseInt(body.itemId) : String(body.itemId), body.itemType, c.get('user').id);
+    const removed = await shares.revokeSharesForItem(db, body.itemType, body.itemType === 'folder' ? parseInt(body.itemId) : String(body.itemId), userId);
+    if (removed) audit(c, 'share_revoke', { userId, target: `${body.itemType}:${body.itemId}`, detail: `count=${removed}` });
+    return c.json({ success: true, removed });
+});
+
+// =================================================================================
+// 8b. 收藏 / 标签 / 最近访问 / 批量重命名 / 版本历史 / 直链 / 会话 / 两步验证
+// =================================================================================
+
+// 取当前用户的文件并校验加密目录访问权
+async function getOwnedFile(c, messageId) {
+    const user = c.get('user');
+    const db = c.get('db');
+    if (!messageId) return { error: c.json({ success: false, message: '缺少文件 ID' }, 400) };
+    const files = await data.getFilesByIds(db, [String(messageId)], user.id);
+    if (!files.length) return { error: c.json({ success: false, message: '文件不存在或无权访问' }, 404) };
+    const file = files[0];
+    const access = await getFolderAccess(c, db, file.folder_id, user.id);
+    if (!access.allowed) {
+        return { error: c.json({ success: false, error: 'LOCKED', message: '文件所在目录已加密，请先解锁' }, 403) };
+    }
+    return { db, user, file };
+}
+
+// ---- 收藏 / 标签 ----
+app.post('/api/item/meta', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    if (!body || !['file', 'folder'].includes(body.itemType)) {
+        return c.json({ success: false, message: '类型错误' }, 400);
+    }
+    const user = c.get('user');
+    const db = c.get('db');
+    const itemId = body.itemType === 'folder' ? parseInt(body.itemId, 10) : String(body.itemId);
+    if (body.itemType === 'folder' && !Number.isInteger(itemId)) {
+        return c.json({ success: false, message: '无效的文件夹 ID' }, 400);
+    }
+
+    // 加密目录内的项目必须先解锁，否则会通过“收藏/标签”泄露目录内容
+    if (await data.isItemLocked(db, itemId, body.itemType, user.id)) {
+        return c.json({ success: false, message: '项目位于已加密目录，请先解锁' }, 403);
+    }
+
+    const updates = {};
+    if (body.starred !== undefined) updates.starred = !!body.starred;
+    if (body.tags !== undefined && body.itemType === 'file') updates.tags = body.tags;
+    if (Object.keys(updates).length === 0) return c.json({ success: false, message: '没有需要更新的字段' }, 400);
+
+    try {
+        const result = await data.setItemMeta(db, body.itemType, itemId, updates, user.id);
+        if (!result.success) return c.json({ success: false, message: '项目不存在' }, 404);
+        return c.json({
+            success: true,
+            starred: updates.starred,
+            tags: updates.tags !== undefined ? data.normalizeTags(updates.tags) : undefined
+        });
+    } catch (e) {
+        return c.json({ success: false, message: e.message || '更新失败' }, 400);
+    }
+});
+
+app.get('/api/items/starred', async (c) => c.json(await data.getStarredItems(c.get('db'), c.get('user').id)));
+
+app.get('/api/items/recent', async (c) => {
+    const limit = Math.max(1, Math.min(parseInt(c.req.query('limit'), 10) || 50, 200));
+    return c.json(await data.getRecentItems(c.get('db'), c.get('user').id, limit));
+});
+
+app.get('/api/items/tag', async (c) => {
+    const tag = (c.req.query('tag') || '').trim();
+    if (!tag) return c.json({ folders: [], files: [] });
+    return c.json(await data.getItemsByTag(c.get('db'), c.get('user').id, tag));
+});
+
+app.get('/api/tags', async (c) => c.json({ tags: await data.listTags(c.get('db'), c.get('user').id) }));
+
+// ---- 批量重命名 ----
+app.post('/api/rename/batch', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const items = Array.isArray(body?.items) ? body.items : null;
+    if (!items || items.length === 0 || items.length > 500) {
+        return c.json({ success: false, message: '请选择 1-500 个需要重命名的项目' }, 400);
+    }
+    const normalized = items.map(item => ({
+        id: item?.type === 'folder' ? item.id : String(item?.id ?? ''),
+        type: item?.type,
+        name: typeof item?.name === 'string' ? item.name : ''
+    }));
+    const results = await data.batchRename(c.get('db'), c.get('storage'), normalized, c.get('user').id);
+    const failed = results.filter(r => !r.success);
+    if (results.length > 0) {
+        audit(c, 'batch_rename', { userId: c.get('user').id, detail: `total=${results.length} failed=${failed.length}` });
+    }
+    return c.json({ success: failed.length === 0, results });
+});
+
+// ---- 版本历史 ----
+app.get('/api/file/versions', async (c) => {
+    const loaded = await getOwnedFile(c, c.req.query('messageId'));
+    if (loaded.error) return loaded.error;
+    const { db, user, file } = loaded;
+    const list = await versions.listVersions(db, file.message_id, user.id);
+    return c.json({
+        success: true,
+        current: { size: file.size, date: file.date, storageType: file.storage_type },
+        maxVersions: versions.MAX_VERSIONS_PER_FILE,
+        versions: list.map(v => ({ id: v.id, size: v.size, createdAt: v.created_at, storageType: v.storage_type }))
+    });
+});
+
+app.get('/api/file/version/download', async (c) => {
+    const loaded = await getOwnedFile(c, c.req.query('messageId'));
+    if (loaded.error) return loaded.error;
+    const { db, user, file } = loaded;
+    const versionId = parseInt(c.req.query('versionId'), 10);
+    if (!Number.isInteger(versionId)) return c.json({ success: false, message: '版本 ID 无效' }, 400);
+
+    const version = await versions.getVersion(db, versionId, file.message_id, user.id);
+    if (!version) return c.json({ success: false, message: '版本不存在' }, 404);
+
+    // 历史版本与当前文件共用同一套响应逻辑（Range / ETag / 按后端读取）
+    const pseudoFile = {
+        message_id: `${file.message_id}@${version.id}`,
+        file_id: version.file_id,
+        storage_type: version.storage_type,
+        size: version.size,
+        date: version.created_at,
+        mimetype: file.mimetype,
+        fileName: file.fileName
+    };
+    try {
+        return await sendFile(c, pseudoFile, { userId: user.id });
+    } catch (e) {
+        console.error('Version download failed:', e);
+        return c.text('下载失败', 500);
+    }
+});
+
+app.post('/api/file/version/restore', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const loaded = await getOwnedFile(c, body?.messageId);
+    if (loaded.error) return loaded.error;
+    const { db, user, file } = loaded;
+
+    const versionId = parseInt(body?.versionId, 10);
+    if (!Number.isInteger(versionId)) return c.json({ success: false, message: '版本 ID 无效' }, 400);
+    const version = await versions.getVersion(db, versionId, file.message_id, user.id);
+    if (!version) return c.json({ success: false, message: '版本不存在' }, 404);
+
+    const delta = (Number(version.size) || 0) - (Number(file.size) || 0);
+    if (delta > 0 && !(await data.checkQuota(db, user.id, delta))) {
+        return c.json({ success: false, message: '存储空间不足' }, 413);
+    }
+
+    // 引用转移：当前对象归档为新版本，文件直接指向被恢复版本的对象（无需复制对象）
+    const oldFile = {
+        message_id: file.message_id,
+        file_id: file.file_id,
+        tg_message_id: file.tg_message_id,
+        thumb_file_id: file.thumb_file_id,
+        storage_type: file.storage_type,
+        size: file.size
+    };
+
+    await data.updateFile(db, file.message_id, {
+        file_id: version.file_id,
+        size: version.size,
+        date: Date.now(),
+        thumb_file_id: version.thumb_file_id || null,
+        tg_message_id: version.tg_message_id ?? null,
+        storage_type: version.storage_type ?? file.storage_type ?? null
+    }, user.id);
+    // 被恢复的版本行不再需要：其对象已成为当前对象，不能回收
+    await versions.deleteVersion(db, version.id, user.id);
+
+    if (oldFile.file_id && oldFile.file_id !== version.file_id) {
+        await versions.addVersion(db, {
+            messageId: oldFile.message_id,
+            userId: user.id,
+            fileId: oldFile.file_id,
+            tgMessageId: oldFile.tg_message_id ?? null,
+            thumbFileId: oldFile.thumb_file_id ?? null,
+            storageType: oldFile.storage_type ?? null,
+            size: Number(oldFile.size) || 0
+        });
+        const evicted = await versions.pruneVersions(db, oldFile.message_id, user.id);
+        if (evicted.length > 0) recycleObjects(c, evicted, user.id);
+    }
+
+    audit(c, 'version_restore', { userId: user.id, target: file.fileName, detail: `version=${version.id}` });
+    return c.json({ success: true, size: version.size });
+});
+
+app.post('/api/file/version/delete', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const loaded = await getOwnedFile(c, body?.messageId);
+    if (loaded.error) return loaded.error;
+    const { db, user, file } = loaded;
+
+    const versionId = parseInt(body?.versionId, 10);
+    if (!Number.isInteger(versionId)) return c.json({ success: false, message: '版本 ID 无效' }, 400);
+    const version = await versions.getVersion(db, versionId, file.message_id, user.id);
+    if (!version) return c.json({ success: false, message: '版本不存在' }, 404);
+
+    await versions.deleteVersion(db, version.id, user.id);
+    recycleObjects(c, [version], user.id);
     return c.json({ success: true });
+});
+
+app.post('/api/file/versions/clear', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const loaded = await getOwnedFile(c, body?.messageId);
+    if (loaded.error) return loaded.error;
+    const { db, user, file } = loaded;
+
+    const list = await versions.getVersionsForFile(db, file.message_id, user.id);
+    await versions.deleteVersionsForFiles(db, [file.message_id], user.id);
+    recycleObjects(c, list, user.id);
+    return c.json({ success: true, removed: list.length });
+});
+
+// ---- 预签名直链：浏览器直接连 S3，不经过 Worker ----
+app.get('/api/file/presign/:messageId', async (c) => {
+    const loaded = await getOwnedFile(c, c.req.param('messageId'));
+    if (loaded.error) return loaded.error;
+    const { user, file } = loaded;
+
+    if (!hasStorageObject(file)) {
+        return c.json({ success: false, supported: false, message: '空文件没有可直链下载的对象' }, 400);
+    }
+    const storage = storageForRow(c, file);
+    if (!storage || typeof storage.presignDownload !== 'function') {
+        return c.json({ success: false, supported: false, message: '当前存储后端不支持直链下载（仅 S3 兼容后端支持）' }, 400);
+    }
+    try {
+        const url = await storage.presignDownload(file.file_id, {
+            expires: 3600,
+            filename: file.fileName,
+            contentType: file.mimetype
+        });
+        recordUsage(c, user.id, 'download', Number(file.size) || 0);
+        return c.json({ success: true, supported: true, url, expiresIn: 3600 });
+    } catch (e) {
+        return c.json({ success: false, message: '生成直链失败: ' + e.message }, 500);
+    }
+});
+
+app.post('/api/upload/presign', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    if (!body) return c.json({ success: false, message: '请求格式错误' }, 400);
+
+    const user = c.get('user');
+    const db = c.get('db');
+    const storage = c.get('storage');
+    if (!storage || typeof storage.presignUpload !== 'function') {
+        return c.json({ success: false, supported: false, message: '当前存储后端不支持直传（仅 S3 兼容后端支持）' }, 400);
+    }
+
+    const folderId = parseInt(decrypt(body.folderId));
+    if (isNaN(folderId)) return c.json({ success: false, message: '无效的目录 ID' }, 400);
+    const folder = await data.getFolder(db, folderId, user.id);
+    if (!folder) return c.json({ success: false, message: '目标目录不存在' }, 404);
+    const access = await getFolderAccess(c, db, folderId, user.id);
+    if (!access.allowed) return c.json({ success: false, message: '目标目录已加密且未解锁，禁止上传' }, 403);
+
+    const size = Number(body.size);
+    if (!Number.isFinite(size) || size < 0) return c.json({ success: false, message: '文件大小无效' }, 400);
+    if (size > 5 * 1024 * 1024 * 1024) return c.json({ success: false, message: '单个文件不能超过 5 GB' }, 400);
+    if (!(await data.checkQuota(db, user.id, size))) return c.json({ success: false, message: '空间不足' }, 413);
+
+    const conflictMode = body.conflictMode === 'overwrite' ? 'overwrite' : 'rename';
+    let finalName = data.sanitizeName(body.fileName);
+    if (!finalName) return c.json({ success: false, message: '文件名无效' }, 400);
+    if (conflictMode !== 'overwrite') {
+        finalName = await data.getUniqueName(db, folderId, finalName, user.id, 'file');
+    }
+
+    try {
+        const key = buildObjectKey(user.id, folderId, finalName);
+        const url = await storage.presignUpload(key, { expires: 900 });
+        // 票据：完成上传时用来证明这个 key 确实是本次为该用户签发的
+        const ticket = createSignedToken(`upload:${user.id}:${key}`, 30 * 60 * 1000);
+        return c.json({ success: true, supported: true, url, key, ticket, name: finalName, expiresIn: 900 });
+    } catch (e) {
+        return c.json({ success: false, message: '生成上传直链失败: ' + e.message }, 500);
+    }
+});
+
+app.post('/api/upload/complete', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    if (!body) return c.json({ success: false, message: '请求格式错误' }, 400);
+
+    const user = c.get('user');
+    const db = c.get('db');
+    const config = c.get('config');
+    const storage = c.get('storage');
+    if (!storage) return c.json({ success: false, message: '存储服务未配置' }, 500);
+
+    const key = typeof body.key === 'string' ? body.key : '';
+    if (!key || !verifySignedToken(`upload:${user.id}:${key}`, body.ticket)) {
+        return c.json({ success: false, message: '上传票据无效或已过期' }, 403);
+    }
+
+    const folderId = parseInt(decrypt(body.folderId));
+    if (isNaN(folderId)) return c.json({ success: false, message: '无效的目录 ID' }, 400);
+    const folder = await data.getFolder(db, folderId, user.id);
+    if (!folder) return c.json({ success: false, message: '目标目录不存在' }, 404);
+    const access = await getFolderAccess(c, db, folderId, user.id);
+    if (!access.allowed) return c.json({ success: false, message: '目标目录已加密且未解锁' }, 403);
+
+    const finalName = data.sanitizeName(body.name);
+    if (!finalName) return c.json({ success: false, message: '文件名无效' }, 400);
+    // key 必须落在该用户、该目录的命名空间内
+    if (!key.startsWith(`${user.id}/${folderId}/`)) {
+        return c.json({ success: false, message: '对象路径与目标目录不匹配' }, 403);
+    }
+
+    let head;
+    try {
+        head = await storage.head(key);
+    } catch (e) {
+        return c.json({ success: false, message: '无法确认上传结果: ' + e.message }, 500);
+    }
+    if (!head) return c.json({ success: false, message: '存储后端未找到已上传的对象' }, 400);
+
+    const size = Number(head.size) || 0;
+    const contentType = typeof body.contentType === 'string' && body.contentType ? body.contentType : (head.contentType || 'application/octet-stream');
+    const conflictMode = body.conflictMode === 'overwrite' ? 'overwrite' : 'rename';
+
+    let existing = null;
+    if (conflictMode === 'overwrite') {
+        existing = await db.get(
+            "SELECT * FROM files WHERE fileName = ? AND folder_id = ? AND user_id = ? AND deleted_at IS NULL",
+            [finalName, folderId, user.id]
+        );
+    }
+    const delta = size - (existing ? (Number(existing.size) || 0) : 0);
+    if (delta > 0 && !(await data.checkQuota(db, user.id, delta))) {
+        return c.json({ success: false, message: '空间不足' }, 413);
+    }
+
+    try {
+        if (existing) {
+            const oldFile = {
+                message_id: existing.message_id,
+                file_id: existing.file_id,
+                tg_message_id: existing.tg_message_id,
+                thumb_file_id: existing.thumb_file_id,
+                storage_type: existing.storage_type,
+                size: existing.size
+            };
+            await data.updateFile(db, existing.message_id, {
+                file_id: key,
+                size,
+                date: Date.now(),
+                mimetype: contentType,
+                thumb_file_id: null,
+                tg_message_id: null,
+                storage_type: config.storageMode || existing.storage_type || null
+            }, user.id);
+            if (oldFile.file_id && oldFile.file_id !== key) await archiveOrRecycle(c, db, oldFile, user.id);
+        } else {
+            await data.addFile(db, {
+                message_id: crypto.randomUUID(),
+                fileName: finalName,
+                mimetype: contentType,
+                size,
+                file_id: key,
+                thumb_file_id: null,
+                tg_message_id: null,
+                date: Date.now()
+            }, folderId, user.id, config.storageMode);
+        }
+        recordUsage(c, user.id, 'upload', size);
+        return c.json({ success: true, name: finalName, size });
+    } catch (e) {
+        console.error('Complete presigned upload failed:', e);
+        return c.json({ success: false, message: '保存文件记录失败' }, 500);
+    }
+});
+
+// ---- 会话管理 ----
+app.get('/api/sessions', async (c) => {
+    const user = c.get('user');
+    const rows = await data.listAuthTokens(c.get('db'), user.id);
+    return c.json({
+        sessions: rows.map(row => ({
+            id: row.id,
+            createdAt: row.created_at,
+            expiresAt: row.expires_at,
+            userAgent: row.user_agent,
+            ip: row.ip,
+            current: row.id === user.sessionId
+        }))
+    });
+});
+
+app.delete('/api/sessions/:id', async (c) => {
+    const user = c.get('user');
+    const id = parseInt(c.req.param('id'), 10);
+    if (!Number.isInteger(id)) return c.json({ success: false, message: '会话 ID 无效' }, 400);
+
+    const removed = await data.deleteAuthTokenById(c.get('db'), id, user.id);
+    if (!removed) return c.json({ success: false, message: '会话不存在' }, 404);
+    if (id === user.sessionId) deleteCookie(c, 'remember_me');
+    audit(c, 'session_revoke', { userId: user.id, target: String(id) });
+    return c.json({ success: true });
+});
+
+app.post('/api/sessions/revoke-others', async (c) => {
+    const user = c.get('user');
+    await data.deleteAuthTokensForUser(c.get('db'), user.id, user.sessionToken);
+    audit(c, 'session_revoke_others', { userId: user.id });
+    return c.json({ success: true });
+});
+
+// ---- 两步验证 (TOTP) ----
+const verifyUserPassword = async (db, userId, password) => {
+    const row = await data.findUserById(db, userId);
+    if (!row || typeof password !== 'string' || !password) return null;
+    return bcrypt.compareSync(password, row.password) ? row : null;
+};
+
+app.get('/api/2fa/status', async (c) => {
+    const row = await data.findUserById(c.get('db'), c.get('user').id);
+    return c.json({
+        enabled: !!(row && row.totp_enabled),
+        backupCodesLeft: data.parseBackupCodes(row && row.totp_backup_codes).length
+    });
+});
+
+app.post('/api/2fa/setup', async (c) => {
+    const user = c.get('user');
+    const db = c.get('db');
+    const body = await c.req.json().catch(() => ({}));
+
+    const row = await verifyUserPassword(db, user.id, body?.password);
+    if (!row) return c.json({ success: false, message: '密码错误' }, 403);
+    if (row.totp_enabled) return c.json({ success: false, message: '两步验证已开启' }, 400);
+
+    const secret = generateSecret();
+    await data.setTotpSecret(db, user.id, secret);
+    return c.json({ success: true, secret, otpauthUri: buildOtpAuthUri(secret, user.username) });
+});
+
+app.post('/api/2fa/enable', async (c) => {
+    const user = c.get('user');
+    const db = c.get('db');
+    const body = await c.req.json().catch(() => ({}));
+
+    const row = await data.findUserById(db, user.id);
+    if (!row || row.totp_enabled) return c.json({ success: false, message: '状态异常，请重新开始设置' }, 400);
+    if (!row.totp_secret) return c.json({ success: false, message: '请先生成密钥' }, 400);
+
+    const step = await verifyTotp(row.totp_secret, body?.code);
+    if (step === null) return c.json({ success: false, message: '验证码错误，请确认手机时间准确' }, 400);
+
+    const { plain, hashed } = await generateBackupCodes(8);
+    // 不把启用时用掉的验证码记为“已使用”：否则用户紧接着登录时会被防重放逻辑拦下
+    await data.enableTotp(db, user.id, { backupCodes: hashed, lastStep: null });
+    audit(c, '2fa_enable', { userId: user.id });
+    // 明文恢复码只展示这一次
+    return c.json({ success: true, backupCodes: plain });
+});
+
+app.post('/api/2fa/disable', async (c) => {
+    const user = c.get('user');
+    const db = c.get('db');
+    const body = await c.req.json().catch(() => ({}));
+
+    const row = await verifyUserPassword(db, user.id, body?.password);
+    if (!row) return c.json({ success: false, message: '密码错误' }, 403);
+    if (!row.totp_enabled) return c.json({ success: false, message: '两步验证未开启' }, 400);
+
+    // 关闭安全功能需要再次提供验证码或恢复码，防止会话被劫持后直接关闭
+    const code = typeof body?.code === 'string' ? body.code.trim() : '';
+    const step = await verifyTotp(row.totp_secret, code);
+    const backupOk = step === null && await matchBackupCode(code, data.parseBackupCodes(row.totp_backup_codes));
+    if (step === null && !backupOk) {
+        return c.json({ success: false, message: '验证码或恢复码错误' }, 403);
+    }
+
+    await data.disableTotp(db, user.id);
+    audit(c, '2fa_disable', { userId: user.id });
+    return c.json({ success: true });
+});
+
+app.post('/api/2fa/backup-codes', async (c) => {
+    const user = c.get('user');
+    const db = c.get('db');
+    const body = await c.req.json().catch(() => ({}));
+
+    const row = await verifyUserPassword(db, user.id, body?.password);
+    if (!row) return c.json({ success: false, message: '密码错误' }, 403);
+    if (!row.totp_enabled) return c.json({ success: false, message: '两步验证未开启' }, 400);
+
+    const { plain, hashed } = await generateBackupCodes(8);
+    await data.updateTotpBackupCodes(db, user.id, hashed);
+    audit(c, '2fa_backup_codes', { userId: user.id });
+    return c.json({ success: true, backupCodes: plain });
+});
+
+// ---- 个人用量 / 操作记录 ----
+app.get('/api/user/metrics', async (c) => {
+    const days = parseInt(c.req.query('days'), 10) || 30;
+    return c.json({ series: await getMetrics(c.get('db'), { userId: c.get('user').id, days }) });
+});
+
+app.get('/api/user/audit', async (c) => {
+    const limit = parseInt(c.req.query('limit'), 10) || 50;
+    return c.json({ logs: await listAuditLogs(c.get('db'), { userId: c.get('user').id, limit }) });
 });
 
 // =================================================================================
@@ -1494,16 +2390,93 @@ app.get('/api/admin/users-with-quota', adminMiddleware, async (c) => {
     catch(e) { return c.json({success:false, message:e.message}, 500); }
 });
 
-app.get('/api/admin/storage-mode', adminMiddleware, async (c) => c.json({ mode: c.get('config').storageMode }));
+app.get('/api/admin/storage-mode', adminMiddleware, async (c) => c.json({
+    mode: c.get('config').storageMode,
+    available: STORAGE_MODES,
+    r2Bound: !!c.env.R2,
+    presignSupported: c.get('config').storageMode === 's3'
+}));
 
 app.post('/api/admin/storage-mode', adminMiddleware, async (c) => {
     const body = await c.req.json().catch(() => ({}));
-    const allowed = ['', 's3', 'webdav', 'telegram'];
+    const allowed = ['', ...STORAGE_MODES];
     if (!allowed.includes(body.mode)) {
         return c.json({ success: false, message: '不支持的存储模式' }, 400);
     }
+    if (body.mode === 'r2' && !c.env.R2) {
+        return c.json({ success: false, message: '未绑定 R2 存储桶。请在 wrangler.toml 中添加 [[r2_buckets]] 绑定（变量名 R2）后重新部署。' }, 400);
+    }
     await c.get('configManager').save({ storageMode: body.mode });
+    audit(c, 'storage_mode_change', { userId: c.get('user').id, target: body.mode || 'none' });
     return c.json({ success: true });
+});
+
+// 连接测试：允许使用表单中尚未保存的配置；留空的密钥沿用已保存的值
+app.post('/api/admin/storage-test', adminMiddleware, async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    const mode = body.mode;
+    if (!STORAGE_MODES.includes(mode)) {
+        return c.json({ success: false, message: '不支持的存储模式' }, 400);
+    }
+
+    const saved = await c.get('configManager').load();
+    const tempConfig = { ...saved, storageMode: mode };
+    for (const section of ['s3', 'webdav', 'telegram']) {
+        if (!body[section] || typeof body[section] !== 'object') continue;
+        const merged = { ...(saved[section] || {}) };
+        for (const [key, value] of Object.entries(body[section])) {
+            if (['password', 'secretAccessKey', 'botToken'].includes(key) && value === '') continue;
+            merged[key] = value;
+        }
+        tempConfig[section] = merged;
+    }
+
+    try {
+        const storage = getStorage(mode, tempConfig, c.env);
+        if (typeof storage.test !== 'function') {
+            return c.json({ success: false, message: '该后端不支持连接测试' }, 400);
+        }
+        const startedAt = Date.now();
+        const result = await storage.test();
+        return c.json({ success: true, message: result.message, latencyMs: Date.now() - startedAt });
+    } catch (e) {
+        return c.json({ success: false, message: e.message || '连接失败' }, 400);
+    }
+});
+
+// 存储对账：数据库记录 ↔ 存储对象
+app.post('/api/admin/reconcile', adminMiddleware, async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    const config = c.get('config');
+    if (!config.storageMode) return c.json({ success: false, message: '尚未配置存储后端' }, 400);
+
+    const db = c.get('db');
+    const rawUserId = body.userId;
+    const targetUserId = rawUserId === undefined || rawUserId === null || rawUserId === ''
+        ? c.get('user').id
+        : parseInt(rawUserId, 10);
+    if (!Number.isInteger(targetUserId)) return c.json({ success: false, message: '用户 ID 无效' }, 400);
+    if (!(await data.findUserById(db, targetUserId))) return c.json({ success: false, message: '用户不存在' }, 404);
+
+    try {
+        const storage = c.get('storage') || initStorage(config, c.env);
+        const report = await data.reconcileStorage(db, storage, targetUserId, config.storageMode, {
+            limit: Number(body.limit) || 2000
+        });
+        let removedOrphans = 0;
+        if (body.deleteOrphans && report.orphans.length > 0) {
+            removedOrphans = await data.removeOrphanObjects(storage, report.orphans, targetUserId);
+            audit(c, 'storage_reconcile', {
+                userId: c.get('user').id,
+                target: String(targetUserId),
+                detail: `orphans=${removedOrphans} missing=${report.missing.length}`
+            });
+        }
+        return c.json({ success: true, report, removedOrphans });
+    } catch (e) {
+        console.error('Reconcile failed:', e);
+        return c.json({ success: false, message: e.message || '对账失败' }, 500);
+    }
 });
 
 app.get('/api/admin/webdav', adminMiddleware, async (c) => {
@@ -1635,7 +2608,6 @@ app.post('/api/admin/add-user', adminMiddleware, async (c) => {
         return c.json({ success: false, message: '用户已存在' }, 400);
     }
 
-    const bcrypt = await import('bcryptjs');
     const created = await data.createUser(c.get('db'), username, bcrypt.hashSync(password, 10));
     if (created && created.id) {
         await data.createFolder(c.get('db'), '/', null, created.id);
@@ -1656,7 +2628,6 @@ app.post('/api/admin/change-password', adminMiddleware, async (c) => {
         return c.json({ success: false, message: '用户不存在' }, 404);
     }
 
-    const bcrypt = await import('bcryptjs');
     await data.changeUserPassword(c.get('db'), userId, bcrypt.hashSync(newPassword, 10));
     await data.deleteAuthTokensForUser(c.get('db'), userId);
     return c.json({ success: true });
@@ -1669,11 +2640,85 @@ app.post('/api/admin/delete-user', adminMiddleware, async (c) => {
     if (userId === c.get('user').id) return c.json({ success: false, message: '不能删除当前登录账号' }, 400);
 
     try {
-        const result = await data.deleteUserWithData(c.get('db'), c.get('storage'), userId);
+        const config = c.get('config');
+        const storage = c.get('storage');
+        const resolveStorage = (row) => resolveStorageForFile(row, config, c.env, storage);
+        const result = await data.deleteUserWithData(c.get('db'), storage, userId, resolveStorage);
+        audit(c, 'user_delete', { userId: c.get('user').id, target: String(userId) });
         return c.json(result);
     } catch (e) {
         return c.json({ success: false, message: e.message || '删除失败' }, 400);
     }
+});
+
+// ---- 审计日志 ----
+app.get('/api/admin/audit', adminMiddleware, async (c) => {
+    const rawUserId = c.req.query('userId');
+    const userId = rawUserId ? parseInt(rawUserId, 10) : null;
+    const logs = await listAuditLogs(c.get('db'), {
+        userId: Number.isInteger(userId) ? userId : null,
+        limit: parseInt(c.req.query('limit'), 10) || 100,
+        before: c.req.query('before') ? Number(c.req.query('before')) : null
+    });
+    return c.json({ logs });
+});
+
+// ---- 用量统计 ----
+app.get('/api/admin/metrics', adminMiddleware, async (c) => {
+    const days = parseInt(c.req.query('days'), 10) || 30;
+    const rawUserId = c.req.query('userId');
+    const userId = rawUserId ? parseInt(rawUserId, 10) : null;
+
+    const series = await getMetrics(c.get('db'), { userId: Number.isInteger(userId) ? userId : null, days });
+    const users = await data.listAllUsersWithQuota(c.get('db'));
+    return c.json({
+        series,
+        users: users.map(u => ({
+            id: u.id,
+            username: u.username,
+            isAdmin: !!u.is_admin,
+            usedBytes: u.used_storage_bytes,
+            maxBytes: u.max_storage_bytes
+        }))
+    });
+});
+
+// ---- 邀请码 ----
+app.get('/api/admin/invites', adminMiddleware, async (c) => {
+    return c.json({ invites: await invites.listInvites(c.get('db')) });
+});
+
+app.post('/api/admin/invites', adminMiddleware, async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    try {
+        const invite = await invites.createInvite(c.get('db'), {
+            createdBy: c.get('user').id,
+            maxUses: body.maxUses ?? 1,
+            expiresInDays: body.expiresInDays ?? 7
+        });
+        audit(c, 'invite_create', { userId: c.get('user').id, target: invite.code, detail: `maxUses=${invite.maxUses}` });
+        return c.json({ success: true, invite });
+    } catch (e) {
+        return c.json({ success: false, message: e.message || '创建邀请码失败' }, 400);
+    }
+});
+
+app.delete('/api/admin/invites/:code', adminMiddleware, async (c) => {
+    const removed = await invites.revokeInvite(c.get('db'), c.req.param('code'));
+    if (!removed) return c.json({ success: false, message: '邀请码不存在' }, 404);
+    audit(c, 'invite_revoke', { userId: c.get('user').id, target: c.req.param('code') });
+    return c.json({ success: true });
+});
+
+// ---- 强制下线某个用户的全部会话 ----
+app.post('/api/admin/revoke-sessions', adminMiddleware, async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    const userId = parseInt(body.userId, 10);
+    if (!Number.isInteger(userId)) return c.json({ success: false, message: '无效的用户 ID' }, 400);
+    if (!(await data.findUserById(c.get('db'), userId))) return c.json({ success: false, message: '用户不存在' }, 404);
+    await data.deleteAuthTokensForUser(c.get('db'), userId);
+    audit(c, 'admin_revoke_sessions', { userId: c.get('user').id, target: String(userId) });
+    return c.json({ success: true });
 });
 
 app.post('/api/admin/set-quota', adminMiddleware, async (c) => {
@@ -1690,13 +2735,29 @@ app.post('/api/admin/set-quota', adminMiddleware, async (c) => {
     }
 });
 
+// =================================================================================
+// 10. WebDAV 服务端：把网盘本身暴露为 WebDAV（Basic 认证）
+// =================================================================================
+// Hono 默认的 RegExpRouter 只认识标准 HTTP 方法，遇到 PROPFIND / MKCOL / MOVE / COPY 会直接抛错，
+// 所以 WebDAV 用一个 TrieRouter 的独立实例处理，并在进入主应用之前分流。
+const handleWebDav = createWebDavHandler({ rateLimit, clientIp });
+const davApp = new Hono({ router: new TrieRouter() });
+davApp.use('*', initMiddleware);
+davApp.all('*', handleWebDav);
+
 app.get('/*', async (c) => {
     if (c.env.ASSETS) return toMutableResponse(await c.env.ASSETS.fetch(c.req.raw));
     return c.text('Not Found', 404);
 });
 
 export default {
-    fetch: app.fetch,
+    fetch(request, env, ctx) {
+        const { pathname } = new URL(request.url);
+        if (pathname === '/dav' || pathname.startsWith('/dav/')) {
+            return davApp.fetch(request, env, ctx);
+        }
+        return app.fetch(request, env, ctx);
+    },
     async scheduled(event, env, ctx) {
         console.log('[Cron] 开始执行定时清理任务...');
         const db = new Database(env.DB);
@@ -1718,14 +2779,25 @@ export default {
                 if (config.storageMode) {
                      storage = initStorage(config, env);
                 }
-                
+
                 if (storage) {
                     const retentionDays = Number(env.TRASH_RETENTION_DAYS) > 0 ? Number(env.TRASH_RETENTION_DAYS) : 30;
-                    await data.cleanupTrash(db, storage, retentionDays);
+                    const resolveStorage = (row) => resolveStorageForFile(row, config, env, storage);
+                    await data.cleanupTrash(db, storage, retentionDays, resolveStorage);
                     console.log('[Cron] 回收站清理完成');
                 }
             } catch (e) {
                 console.error('[Cron] 回收站清理/存储初始化失败:', e);
+            }
+        })());
+
+        ctx.waitUntil((async () => {
+            try {
+                await cleanupAuditLogs(db, 90);
+                await cleanupMetrics(db, 180);
+                console.log('[Cron] 审计日志与用量统计清理完成');
+            } catch (e) {
+                console.error('[Cron] 审计/统计清理失败:', e);
             }
         })());
     }

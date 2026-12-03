@@ -2,7 +2,7 @@
 
 可以直接通过 Cloudflare 网页控制台完成部署。这种方式非常直观，适合手动发布。
 # 支持webdav/S3/telegram,打造属于自己的专属网盘。
-## 受限于Cloudflare的内存和CPU的限制无法完成在线打包，所以不支持文件夹下载。
+## 受限于Cloudflare的内存和CPU的限制，文件夹下载由浏览器端打包（JSZip）；公开分享的文件夹则由服务端流式输出 ZIP。
 ### 1. 准备工作
     * 登录 Cloudflare Dashboard。
     * 在左侧菜单 Workers & Pages-> KV 中，创建一个命名空间（建议命名：netdrv-kv）。
@@ -41,6 +41,13 @@
     * **Variable name (变量名)**: `DB`
     * **D1 Database**: 选择你在第 1 步创建的 D1 数据库（如 `netfile-db`）。
     * 点击 **Save**。
+
+3.  **R2 Bucket Binding（可选）**:
+    * 点击 **Add binding**。
+    * **Variable name (变量名)**: `R2`
+    * **R2 Bucket**: 选择或新建一个存储桶。
+    * 点击 **Save**。
+    * *只有绑定了 `R2`，后台的存储模式里才会出现 “Cloudflare R2” 选项。R2 走 Workers 内部绑定，不需要填写密钥，也不能生成预签名直链。*
 
 #### C. 设置环境变量（必须）
 1.  点击左侧菜单的 **Environment variables (环境变量)**。
@@ -86,6 +93,7 @@
 * *请登录后立即修改密码。*
 
 > 匿名注册默认关闭。需要开放时设置 `ALLOW_REGISTRATION=true`，或由管理员在后台添加用户。
+> 也可以保持关闭、在后台「邀请码」里生成邀请码（形如 `XXXX-XXXX-XXXX`，可限制使用次数与有效期），把邀请码发给对方在注册页填写即可。
 
 ### 6.1 定时清理
 Pages Functions 不支持 `scheduled` 事件，因此应用会在请求路径上执行“每天最多一次”的兜底清理（过期会话、回收站超过保留期的内容）；管理员也可以调用 `POST /api/admin/maintenance` 手动触发。若以 Worker + Cron Trigger 方式部署，`scheduled` 处理器同样会工作。
@@ -108,3 +116,30 @@ SELECT id, name, user_id FROM folders WHERE name = '你的加密文件夹名称'
 UPDATE folders SET password = NULL WHERE id = 文件夹ID
 ```   
 可清除密码
+
+### 9. 功能速览
+
+**传输与预览**
+* 断点续传 / 拖动进度条：下载与预览支持 `Range`（HTTP 206）。
+* 上传：最多 3 个并发，5xx / 429 / 408 / 网络错误自动重试 2 次；大于 4 MB 的文件优先走预签名直传（仅 S3），失败时回退到服务端中转（单文件上限 95 MB）。
+* 缩略图：图片在文件列表中直接显示缩略图。
+* 在线预览：代码高亮（highlight.js）、Markdown（marked + DOMPurify）、图片、音视频、PDF；文本编辑器支持 `Ctrl+S` 保存并保留历史版本。
+
+**分享**
+* 同一文件 / 文件夹可创建多条分享链接，每条可单独设置密码、有效期、下载次数上限，并生成二维码。
+* 公开分享页支持文件夹浏览、预览与打包下载；管理入口：`/shares`。
+
+**WebDAV**
+* 挂载地址：`https://你的域名/dav/`，使用网盘的用户名和密码进行 Basic 认证。
+* 支持 `PROPFIND / GET / HEAD / PUT / MKCOL / DELETE / MOVE / COPY / OPTIONS`；删除进入回收站，不保留历史版本；单次上传上限 95 MB。
+
+**文件管理**
+* 收藏、标签、最近打开、批量重命名（前后缀 / 查找替换 / 序号）、Shift 范围选择、`Ctrl+A` / `Delete` / `F2` / `Esc` 快捷键。
+* 历史版本：覆盖上传或在线保存时自动归档，最多保留最近 10 个，可下载、恢复或删除。
+
+**账号与安全**
+* 两步验证（TOTP）与备份码、登录会话管理（查看 / 踢出其他设备）、操作记录、用量统计。
+* 管理员后台：存储连接测试、存储对账（找出丢失对象与孤儿对象）、邀请码、用量与审计、强制下线、用户存储模式切换（S3 / WebDAV / Telegram / R2）。
+
+**本地测试**
+* `npm test`：后端接口测试（`tests/*.test.mjs`）与前端页面冒烟测试（`tests/frontend/*.test.mjs`，基于 jsdom）。

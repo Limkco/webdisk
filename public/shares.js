@@ -1,21 +1,42 @@
-// public/shares.js
-
+// public/shares.js - 分享链接管理（同一项目可有多条链接，独立统计与撤销）
 document.addEventListener('DOMContentLoaded', () => {
     const sharesTable = document.getElementById('sharesTable');
     const sharesTableBody = document.getElementById('sharesTableBody');
     const loadingMessage = document.getElementById('loading-message');
+    const qrModal = document.getElementById('qrModal');
+    const qrBox = document.getElementById('qrBox');
+    const qrLink = document.getElementById('qrLink');
 
-    // 初始化加载
+    function escapeHtml(text) {
+        return String(text ?? '').replace(/[&<>"']/g, m => ({
+            '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;'
+        })[m]);
+    }
+
+    function renderQrSvg(text) {
+        try {
+            const qr = qrcode(0, 'M');
+            qr.addData(text);
+            qr.make();
+            return qr.createSvgTag({ scalable: true, margin: 2 });
+        } catch (e) {
+            return '';
+        }
+    }
+
+    document.getElementById('closeQrBtn').addEventListener('click', () => qrModal.classList.remove('open'));
+    qrModal.addEventListener('click', (e) => { if (e.target === qrModal) qrModal.classList.remove('open'); });
+
     loadShares();
 
     async function loadShares() {
         try {
-            // 注意：需要在 worker.js 中补充 GET /api/shares 路由
             const res = await axios.get('/api/shares');
-            const shares = res.data;
+            const shares = Array.isArray(res.data) ? res.data : (res.data.shares || []);
 
             if (shares.length === 0) {
-                loadingMessage.textContent = '当前没有活跃的分享链接。';
+                loadingMessage.textContent = '当前没有分享链接。在文件上右键 → “分享” 即可创建。';
+                loadingMessage.style.display = 'block';
                 sharesTable.style.display = 'none';
                 return;
             }
@@ -26,54 +47,47 @@ document.addEventListener('DOMContentLoaded', () => {
 
             shares.forEach(item => {
                 const tr = document.createElement('tr');
-                
-                // 构造完整的分享链接
-                const shareLink = `${window.location.origin}/share/view/${item.type}/${item.share_token}`;
-                
-                // 格式化过期时间
-                let expiresText = '永久有效';
-                if (item.share_expires_at) {
-                    const expiresDate = new Date(item.share_expires_at);
-                    if (expiresDate < new Date()) {
-                        expiresText = '<span style="color:red;">已过期</span>';
-                    } else {
-                        expiresText = expiresDate.toLocaleString();
-                    }
+                const shareLink = `${window.location.origin}${item.link}`;
+
+                let expiresText = '<span class="badge badge-ok">永久有效</span>';
+                if (item.expired) {
+                    expiresText = '<span class="badge badge-expired">已过期</span>';
+                } else if (item.expiresAt) {
+                    expiresText = escapeHtml(new Date(item.expiresAt).toLocaleString());
                 }
 
-                const icon = item.type === 'folder' ? '<i class="fas fa-folder" style="color:#fbc02d;"></i>' : '<i class="fas fa-file" style="color:#007bff;"></i>';
-                
-                // 定位按钮
-                const locationBtn = item.encrypted_parent_id 
-                    ? `<a href="/view/${item.encrypted_parent_id}" class="locate-btn upload-link-btn" style="background-color: #17a2b8; color: white; padding: 5px 10px; font-size: 12px; text-decoration: none; margin-right: 5px; margin-top: 0;"><i class="fas fa-folder-open"></i> 定位</a>`
-                    : '<span style="color:#ccc;">根目录</span>';
+                const icon = item.itemType === 'folder'
+                    ? '<i class="fas fa-folder" style="color:#fbc02d;"></i>'
+                    : '<i class="fas fa-file" style="color:#007bff;"></i>';
+
+                const usage = item.maxDownloads
+                    ? `${item.downloadCount || 0} / ${item.maxDownloads}`
+                    : `${item.downloadCount || 0} / 不限`;
 
                 tr.innerHTML = `
                     <td>
-                        <div style="display:flex; align-items:center;">
-                            ${icon} <span style="margin-left:8px;">${escapeHtml(item.name)}</span>
+                        <div style="display:flex; align-items:center; gap:8px;">
+                            ${icon}<span>${escapeHtml(item.name || '(已删除)')}</span>
                         </div>
                     </td>
                     <td>
-                        <div class="link-container">
-                            <input type="text" value="${shareLink}" readonly onclick="this.select()" style="width: 200px; padding: 4px;">
-                            <button class="copy-btn upload-link-btn" data-link="${shareLink}" style="padding: 4px 8px; font-size: 12px; margin-top: 0;">复制</button>
-                        </div>
+                        <input type="text" class="link-input" value="${escapeHtml(shareLink)}" readonly onclick="this.select()">
+                        <button class="btn btn-sm copy-btn" data-link="${escapeHtml(shareLink)}"><i class="fas fa-copy"></i> 复制</button>
                     </td>
+                    <td>${item.hasPassword ? '<span class="badge"><i class="fas fa-lock"></i> 已设置</span>' : '<span class="muted">公开</span>'}</td>
                     <td>${expiresText}</td>
-                    <td>${locationBtn}</td>
+                    <td><span class="badge"><i class="fas fa-eye"></i> ${item.viewCount || 0}</span> <span class="badge"><i class="fas fa-download"></i> ${escapeHtml(usage)}</span></td>
+                    <td class="muted">${item.createdAt ? escapeHtml(new Date(item.createdAt).toLocaleString()) : '-'}</td>
                     <td>
-                        <button class="cancel-share-btn upload-link-btn" data-id="${item.id || item.message_id}" data-type="${item.type}" style="background-color: #dc3545; color: white; padding: 5px 10px; font-size: 12px; margin-top: 0;">
-                            <i class="fas fa-times"></i> 取消分享
-                        </button>
-                    </td>
-                `;
+                        <button class="btn btn-sm qr-btn" data-link="${escapeHtml(shareLink)}"><i class="fas fa-qrcode"></i> 二维码</button>
+                        <button class="btn btn-sm danger-btn cancel-share-btn" data-token="${escapeHtml(item.token)}"><i class="fas fa-times"></i> 撤销</button>
+                    </td>`;
                 sharesTableBody.appendChild(tr);
             });
-
         } catch (error) {
             loadingMessage.textContent = '加载失败: ' + (error.response?.data?.message || error.message);
             loadingMessage.style.color = 'red';
+            loadingMessage.style.display = 'block';
         }
     }
 
@@ -82,44 +96,35 @@ document.addEventListener('DOMContentLoaded', () => {
         const target = e.target.closest('button');
         if (!target) return;
 
-        // 复制链接
         if (target.classList.contains('copy-btn')) {
             const link = target.dataset.link;
             try {
                 await navigator.clipboard.writeText(link);
-                const originalText = target.textContent;
-                target.textContent = '已复制';
-                target.style.backgroundColor = '#28a745';
-                setTimeout(() => {
-                    target.textContent = originalText;
-                    target.style.backgroundColor = '';
-                }, 2000);
+                const originalHtml = target.innerHTML;
+                target.innerHTML = '<i class="fas fa-check"></i> 已复制';
+                setTimeout(() => { target.innerHTML = originalHtml; }, 2000);
             } catch (err) {
                 alert('复制失败，请手动复制');
             }
+            return;
         }
 
-        // 取消分享
+        if (target.classList.contains('qr-btn')) {
+            const link = target.dataset.link;
+            qrBox.innerHTML = renderQrSvg(link);
+            qrLink.textContent = link;
+            qrModal.classList.add('open');
+            return;
+        }
+
         if (target.classList.contains('cancel-share-btn')) {
-            if (!confirm('确定要取消此分享吗？链接将立即失效。')) return;
-
-            const id = target.dataset.id;
-            const type = target.dataset.type;
-
+            if (!confirm('确定要撤销这条分享链接吗？链接将立即失效。')) return;
             try {
-                // 注意：需要在 worker.js 中补充 POST /api/share/cancel 路由
-                await axios.post('/api/share/cancel', { itemId: id, itemType: type });
-                loadShares(); // 重新加载列表
+                await axios.post('/api/share/cancel', { token: target.dataset.token });
+                loadShares();
             } catch (error) {
                 alert('操作失败: ' + (error.response?.data?.message || error.message));
             }
         }
     });
-
-    function escapeHtml(text) {
-        if (!text) return '';
-        return text.replace(/[&<>"']/g, m => ({ 
-            '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;' 
-        })[m]);
-    }
 });

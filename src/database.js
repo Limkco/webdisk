@@ -66,6 +66,72 @@ export default class Database {
         `);
 
         // ---------------------------------------------------------------------
+        // 功能扩展表：文件版本历史 / 多条分享链接 / 审计日志 / 邀请码 / 用量统计
+        // ---------------------------------------------------------------------
+        await this.run(`
+            CREATE TABLE IF NOT EXISTS file_versions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                message_id TEXT NOT NULL,
+                user_id INTEGER NOT NULL,
+                file_id TEXT NOT NULL,          -- 空文件为 ''
+                tg_message_id INTEGER,
+                thumb_file_id TEXT,
+                storage_type TEXT,
+                size INTEGER DEFAULT 0,
+                created_at INTEGER NOT NULL
+            );
+        `);
+
+        await this.run(`
+            CREATE TABLE IF NOT EXISTS shares (
+                token TEXT PRIMARY KEY,
+                item_type TEXT NOT NULL,        -- 'file' | 'folder'
+                item_id TEXT NOT NULL,          -- files.message_id 或 folders.id（文本）
+                user_id INTEGER NOT NULL,
+                password TEXT,                  -- bcrypt 哈希
+                expires_at INTEGER,
+                max_downloads INTEGER,          -- NULL 表示不限
+                download_count INTEGER DEFAULT 0,
+                view_count INTEGER DEFAULT 0,
+                created_at INTEGER NOT NULL
+            );
+        `);
+
+        await this.run(`
+            CREATE TABLE IF NOT EXISTS audit_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                action TEXT NOT NULL,
+                target TEXT,
+                detail TEXT,
+                ip TEXT,
+                created_at INTEGER NOT NULL
+            );
+        `);
+
+        await this.run(`
+            CREATE TABLE IF NOT EXISTS invites (
+                code TEXT PRIMARY KEY,
+                created_by INTEGER NOT NULL,
+                max_uses INTEGER DEFAULT 1,
+                used_count INTEGER DEFAULT 0,
+                expires_at INTEGER,
+                created_at INTEGER NOT NULL
+            );
+        `);
+
+        await this.run(`
+            CREATE TABLE IF NOT EXISTS metrics_daily (
+                day TEXT NOT NULL,              -- 'YYYY-MM-DD' (UTC)
+                user_id INTEGER NOT NULL,
+                metric TEXT NOT NULL,           -- 'upload' | 'download' | 'share_download'
+                count INTEGER DEFAULT 0,
+                bytes INTEGER DEFAULT 0,
+                PRIMARY KEY (day, user_id, metric)
+            );
+        `);
+
+        // ---------------------------------------------------------------------
         // 老版本升级：补齐缺失列（列已存在时忽略）
         // ---------------------------------------------------------------------
         const migrations = [
@@ -76,6 +142,9 @@ export default class Database {
             ['files', 'share_token', 'TEXT'],
             ['files', 'share_expires_at', 'INTEGER'],
             ['files', 'share_password', 'TEXT'],
+            ['files', 'starred', 'INTEGER DEFAULT 0'],
+            ['files', 'tags', 'TEXT'],
+            ['files', 'last_opened_at', 'INTEGER'],
             ['folders', 'password', 'TEXT'],
             ['folders', 'is_deleted', 'INTEGER DEFAULT 0'],
             ['folders', 'deleted_at', 'INTEGER'],
@@ -83,7 +152,15 @@ export default class Database {
             ['folders', 'share_expires_at', 'INTEGER'],
             ['folders', 'share_password', 'TEXT'],
             ['folders', 'created_at', 'INTEGER'],
-            ['users', 'max_storage_bytes', 'INTEGER DEFAULT 1073741824']
+            ['folders', 'starred', 'INTEGER DEFAULT 0'],
+            ['users', 'max_storage_bytes', 'INTEGER DEFAULT 1073741824'],
+            ['users', 'totp_secret', 'TEXT'],
+            ['users', 'totp_enabled', 'INTEGER DEFAULT 0'],
+            ['users', 'totp_backup_codes', 'TEXT'],
+            ['users', 'totp_last_step', 'INTEGER'],
+            ['auth_tokens', 'created_at', 'INTEGER'],
+            ['auth_tokens', 'user_agent', 'TEXT'],
+            ['auth_tokens', 'ip', 'TEXT']
         ];
 
         for (const [table, column, type] of migrations) {
@@ -109,6 +186,43 @@ export default class Database {
         }
 
         // ---------------------------------------------------------------------
+        // 旧版分享链接迁移：files/folders 上的 share_* 列 → shares 表（每个项目一条）
+        // 迁移完成后清空旧列，保证重复执行不会把已撤销的链接“复活”。
+        // ---------------------------------------------------------------------
+        try {
+            const legacyFiles = await this.all(
+                `SELECT share_token, CAST(message_id AS TEXT) AS item_id, user_id, share_password, share_expires_at
+                 FROM files WHERE share_token IS NOT NULL AND share_token != ''`
+            );
+            const legacyFolders = await this.all(
+                `SELECT share_token, CAST(id AS TEXT) AS item_id, user_id, share_password, share_expires_at
+                 FROM folders WHERE share_token IS NOT NULL AND share_token != ''`
+            );
+            const now = Date.now();
+            for (const row of legacyFiles) {
+                await this.run(
+                    `INSERT OR IGNORE INTO shares (token, item_type, item_id, user_id, password, expires_at, created_at)
+                     VALUES (?, 'file', ?, ?, ?, ?, ?)`,
+                    [row.share_token, row.item_id, row.user_id, row.share_password, row.share_expires_at, now]
+                );
+            }
+            for (const row of legacyFolders) {
+                await this.run(
+                    `INSERT OR IGNORE INTO shares (token, item_type, item_id, user_id, password, expires_at, created_at)
+                     VALUES (?, 'folder', ?, ?, ?, ?, ?)`,
+                    [row.share_token, row.item_id, row.user_id, row.share_password, row.share_expires_at, now]
+                );
+            }
+            if (legacyFiles.length > 0 || legacyFolders.length > 0) {
+                await this.run(`UPDATE files SET share_token = NULL, share_expires_at = NULL, share_password = NULL WHERE share_token IS NOT NULL`);
+                await this.run(`UPDATE folders SET share_token = NULL, share_expires_at = NULL, share_password = NULL WHERE share_token IS NOT NULL`);
+                console.log(`Migration: 已迁移 ${legacyFiles.length + legacyFolders.length} 条旧版分享链接`);
+            }
+        } catch (e) {
+            console.warn('Migration Warning (legacy shares):', e.message);
+        }
+
+        // ---------------------------------------------------------------------
         // 索引（此前 schema.js 中定义但从未执行；现在真正创建）
         // ---------------------------------------------------------------------
         const indexes = [
@@ -116,12 +230,20 @@ export default class Database {
             'CREATE INDEX IF NOT EXISTS idx_files_user ON files(user_id)',
             'CREATE INDEX IF NOT EXISTS idx_files_deleted ON files(is_deleted)',
             'CREATE INDEX IF NOT EXISTS idx_files_share ON files(share_token)',
+            'CREATE INDEX IF NOT EXISTS idx_files_starred ON files(user_id, starred)',
+            'CREATE INDEX IF NOT EXISTS idx_files_opened ON files(user_id, last_opened_at)',
             'CREATE INDEX IF NOT EXISTS idx_folders_parent ON folders(parent_id)',
             'CREATE INDEX IF NOT EXISTS idx_folders_user ON folders(user_id)',
             'CREATE INDEX IF NOT EXISTS idx_folders_deleted ON folders(is_deleted)',
             'CREATE INDEX IF NOT EXISTS idx_folders_share ON folders(share_token)',
             'CREATE INDEX IF NOT EXISTS idx_auth_tokens_token ON auth_tokens(token)',
-            'CREATE INDEX IF NOT EXISTS idx_auth_tokens_user ON auth_tokens(user_id)'
+            'CREATE INDEX IF NOT EXISTS idx_auth_tokens_user ON auth_tokens(user_id)',
+            'CREATE INDEX IF NOT EXISTS idx_versions_file ON file_versions(message_id)',
+            'CREATE INDEX IF NOT EXISTS idx_shares_item ON shares(item_type, item_id)',
+            'CREATE INDEX IF NOT EXISTS idx_shares_user ON shares(user_id)',
+            'CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at)',
+            'CREATE INDEX IF NOT EXISTS idx_audit_user ON audit_logs(user_id, created_at)',
+            'CREATE INDEX IF NOT EXISTS idx_metrics_day ON metrics_daily(day)'
         ];
         for (const sql of indexes) {
             try {

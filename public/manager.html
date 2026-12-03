@@ -6,11 +6,16 @@
     <title>网络文件管理器</title>
     <link rel="stylesheet" href="/manager.css">
     <link rel="stylesheet" href="/vendor/fontawesome/css/all.min.css">
+    <link rel="stylesheet" href="/vendor/highlight/github.min.css">
     
     <script src="/vendor/jszip.min.js"></script>
     <script src="/vendor/FileSaver.min.js"></script>
     
     <script src="/vendor/axios/axios.min.js"></script>
+    <script src="/vendor/highlight/highlight.min.js"></script>
+    <script src="/vendor/marked/marked.umd.js"></script>
+    <script src="/vendor/dompurify/purify.min.js"></script>
+    <script src="/vendor/qrcode/qrcode.js"></script>
     <script type="module" src="/manager.js"></script>
 </head>
 <body>
@@ -26,6 +31,8 @@
             </form>
         </div>
         <div class="user-controls">
+            <button id="accountBtn" class="icon-btn" title="账户与安全"><i class="fas fa-user-shield"></i></button>
+            <button id="adminBtn" class="icon-btn" title="管理后台" style="display:none;" onclick="window.location.href='/admin'"><i class="fas fa-cogs"></i></button>
             <button id="shareMgrBtn" class="icon-btn" title="分享管理" onclick="window.location.href='/shares'"><i class="fas fa-share-alt-square"></i></button>
             <button id="changePasswordBtn" class="icon-btn" title="修改密码"><i class="fas fa-key"></i></button>
             <button id="trashBtn" class="icon-btn" title="回收站"><i class="fas fa-trash"></i></button>
@@ -48,6 +55,10 @@
         <div class="left-tools normal-mode-btn">
             <button id="showUploadModalBtn" class="btn primary-btn"><i class="fas fa-cloud-upload-alt"></i> 上传文件</button>
             <button onclick="location.reload()" class="btn"><i class="fas fa-sync-alt"></i> 刷新</button>
+            <span class="toolbar-divider"></span>
+            <button id="starredViewBtn" class="btn" title="查看收藏"><i class="fas fa-star"></i> 收藏</button>
+            <button id="recentViewBtn" class="btn" title="最近访问的文件"><i class="fas fa-clock"></i> 最近</button>
+            <button id="tagsViewBtn" class="btn" title="按标签筛选"><i class="fas fa-tags"></i> 标签</button>
         </div>
         <div class="right-tools">
             <button id="multiSelectToggleBtn" class="icon-btn" title="多选模式"><i class="fas fa-check-square"></i></button>
@@ -119,6 +130,10 @@
         <div class="menu-item normal-mode-btn item-action" id="shareBtn"><i class="fas fa-share-alt"></i> 分享</div>
         <div class="menu-item normal-mode-btn item-action" id="moveBtn"><i class="fas fa-arrows-alt"></i> 移动</div>
         <div class="menu-item normal-mode-btn item-action" id="renameBtn"><i class="fas fa-signature"></i> 重命名</div>
+        <div class="menu-item normal-mode-btn item-action" id="batchRenameBtn"><i class="fas fa-pen"></i> 批量重命名</div>
+        <div class="menu-item normal-mode-btn item-action" id="starBtn"><i class="fas fa-star"></i> 收藏</div>
+        <div class="menu-item normal-mode-btn item-action" id="tagsBtn"><i class="fas fa-tags"></i> 标签</div>
+        <div class="menu-item normal-mode-btn item-action" id="versionsBtn"><i class="fas fa-history"></i> 历史版本</div>
         <div class="menu-item normal-mode-btn item-action" id="lockBtn"><i class="fas fa-lock"></i> 加密/解锁</div>
         <div class="menu-separator normal-mode-btn item-action"></div>
         <div class="menu-item text-danger normal-mode-btn item-action" id="deleteBtn"><i class="fas fa-trash-alt"></i> 删除</div>
@@ -202,6 +217,10 @@
                     <label>提取密码 (选填):</label>
                     <input type="text" id="sharePasswordInput" class="form-control" placeholder="留空则公开">
                 </div>
+                <div class="form-group">
+                    <label>下载次数上限 (选填):</label>
+                    <input type="number" id="shareMaxDownloadsInput" class="form-control" min="1" step="1" placeholder="留空则不限次数">
+                </div>
                 <div class="modal-actions">
                     <button id="cancelShareBtn" class="btn">取消</button>
                     <button id="confirmShareBtn" class="btn primary-btn">生成链接</button>
@@ -211,6 +230,8 @@
                 <p>分享链接已生成:</p>
                 <div id="shareLinkContainer" class="code-box"></div>
                 <button id="copyLinkBtn" class="btn primary-btn" style="margin-top:10px;">复制链接</button>
+                <div id="shareQrContainer" class="qr-box"></div>
+                <p style="margin-top:12px; font-size:0.85rem;"><a href="/shares">管理全部分享链接 →</a></p>
             </div>
         </div>
     </div>
@@ -281,6 +302,81 @@
                     <button type="submit" class="btn primary-btn">解锁</button>
                 </div>
             </form>
+        </div>
+    </div>
+
+    <!-- 批量重命名模态弹窗 -->
+    <div id="batchRenameModal" class="modal">
+        <div class="modal-content" style="width:620px; max-width:95vw; max-height:88vh; display:flex; flex-direction:column;">
+            <span class="close-button" id="closeBatchRenameBtn">&times;</span>
+            <h3><i class="fas fa-pen"></i> 批量重命名</h3>
+            <div class="batch-tools">
+                <input type="text" id="batchPrefix" class="form-control" placeholder="添加前缀">
+                <input type="text" id="batchSuffix" class="form-control" placeholder="添加后缀">
+                <input type="text" id="batchFind" class="form-control" placeholder="查找">
+                <input type="text" id="batchReplace" class="form-control" placeholder="替换为">
+                <button type="button" id="batchApplyToolsBtn" class="btn">应用到列表</button>
+            </div>
+            <div id="batchRenameList" class="batch-list"></div>
+            <div class="modal-actions">
+                <button type="button" id="cancelBatchRenameBtn" class="btn">取消</button>
+                <button type="button" id="confirmBatchRenameBtn" class="btn primary-btn">开始重命名</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 历史版本模态弹窗 -->
+    <div id="versionsModal" class="modal">
+        <div class="modal-content" style="width:560px; max-width:95vw;">
+            <span class="close-button" id="closeVersionsBtn">&times;</span>
+            <h3><i class="fas fa-history"></i> 历史版本</h3>
+            <div id="versionsInfo" class="versions-info"></div>
+            <div id="versionsList" class="versions-list">加载中...</div>
+            <div class="modal-actions">
+                <button type="button" id="clearVersionsBtn" class="btn danger-btn">清空历史</button>
+                <button type="button" id="closeVersionsBtn2" class="btn">关闭</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 标签编辑模态弹窗 -->
+    <div id="tagsModal" class="modal">
+        <div class="modal-content" style="width:420px; max-width:95vw;">
+            <span class="close-button" id="closeTagsBtn">&times;</span>
+            <h3><i class="fas fa-tags"></i> 文件标签</h3>
+            <div class="form-group">
+                <label>标签（多个用逗号分隔，最多 20 个）:</label>
+                <input type="text" id="tagsInput" class="form-control" placeholder="例如：工作, 重要">
+                <div id="tagsSuggestions" class="tag-suggestions"></div>
+            </div>
+            <div class="modal-actions">
+                <button type="button" id="cancelTagsBtn" class="btn">取消</button>
+                <button type="button" id="confirmTagsBtn" class="btn primary-btn">保存</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 全部标签模态弹窗 -->
+    <div id="tagListModal" class="modal">
+        <div class="modal-content" style="width:420px; max-width:95vw; max-height:80vh; overflow:auto;">
+            <span class="close-button" id="closeTagListBtn">&times;</span>
+            <h3><i class="fas fa-tags"></i> 全部标签</h3>
+            <div id="tagListBody">加载中...</div>
+        </div>
+    </div>
+
+    <!-- 账户与安全模态弹窗 -->
+    <div id="accountModal" class="modal">
+        <div class="modal-content" style="width:680px; max-width:95vw; max-height:88vh; display:flex; flex-direction:column;">
+            <span class="close-button" id="closeAccountBtn">&times;</span>
+            <h3><i class="fas fa-user-shield"></i> 账户与安全</h3>
+            <div class="tab-bar" id="accountTabs">
+                <button type="button" class="tab-btn active" data-tab="sessions">登录会话</button>
+                <button type="button" class="tab-btn" data-tab="twofa">两步验证</button>
+                <button type="button" class="tab-btn" data-tab="usage">用量统计</button>
+                <button type="button" class="tab-btn" data-tab="audit">操作记录</button>
+            </div>
+            <div id="accountTabBody" class="tab-body">加载中...</div>
         </div>
     </div>
 

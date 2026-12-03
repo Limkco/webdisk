@@ -1,0 +1,257 @@
+// 前端冒烟测试：公开分享页、分享管理页、管理后台、在线编辑器、注册页
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { boot, readPublic, stubAxios, tick } from './helpers.mjs';
+
+const click = (window, el) => el.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
+const submit = (window, el) => el.dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+
+test('share.js：密码解锁 → 单文件视图（文本预览必须转义）', async () => {
+    const { window, document, errors } = boot('share.html', { url: 'http://localhost/share/view/file/tok123' });
+    const calls = [];
+    let shareResponse = { data: { isLocked: true, isUnlocked: false, name: 'secret.txt', type: 'file' } };
+    stubAxios(window, {
+        'GET /api/public/share/tok123': () => shareResponse,
+        'POST /api/public/share/tok123/auth': { data: { success: true } },
+        'GET /share/preview/tok123': { data: 'hello <b>world</b>' }
+    }, calls);
+
+    await tick(100);
+    window.eval(readPublic('share.js'));
+    await tick(30);
+
+    assert.ok(document.getElementById('unlockForm'), '锁定时应显示密码表单');
+    document.getElementById('sharePassword').value = 'pw';
+    submit(window, document.getElementById('unlockForm'));
+
+    shareResponse = { data: {
+        type: 'file', name: 'note.txt', size: 2048, date: 1700000000000, mimetype: 'text/plain',
+        downloadUrl: '/share/download/tok123', previewUrl: '/share/preview/tok123',
+        viewCount: 3, downloadCount: 1, maxDownloads: 5, remaining: 4, expiresAt: null
+    } };
+    await tick(30);
+
+    assert.ok(calls.some(c => c[0] === 'POST' && c[1] === '/api/public/share/tok123/auth' && c[2].password === 'pw'));
+    const card = document.querySelector('.share-card');
+    assert.match(card.textContent, /note\.txt/);
+    assert.match(card.textContent, /访问 3 次 · 已下载 1 次 \/ 上限 5 次/);
+    assert.match(card.textContent, /永久有效/);
+    assert.equal(card.querySelector('a.download-btn').getAttribute('href'), '/share/download/tok123');
+    assert.match(document.getElementById('previewBox').innerHTML, /hello &lt;b&gt;world&lt;\/b&gt;/);
+    assert.deepEqual(errors, []);
+});
+
+test('share.js：文件夹浏览、面包屑、预览弹窗', async () => {
+    const { window, document, errors } = boot('share.html', { url: 'http://localhost/share/view/folder/tokF' });
+    const calls = [];
+    stubAxios(window, {
+        'GET /api/public/share/tokF': (url) => {
+            const id = Number(new URL(url, 'http://x').searchParams.get('folder')) || 10;
+            return { data: {
+                type: 'folder', name: 'root-share', folderId: id,
+                path: id === 10 ? [{ id: 10, name: 'root-share' }] : [{ id: 10, name: 'root-share' }, { id, name: 'sub' }],
+                folders: id === 11 ? [] : [{ id: 11, name: 'sub', type: 'folder' }],
+                files: [{ id: 'f1', name: 'a.png', fileName: 'a.png', mimetype: 'image/png', size: 100, date: 1, type: 'file' }],
+                zipUrl: `/share/download-folder/tokF?folder=${id}`,
+                viewCount: 1, downloadCount: 0, maxDownloads: null, remaining: null, expiresAt: 1800000000000
+            } };
+        },
+        'GET /share/preview/tokF/f1': { data: 'x' }
+    }, calls);
+
+    await tick(100);
+    window.eval(readPublic('share.js'));
+    await tick(30);
+
+    assert.equal(document.querySelectorAll('.item-card').length, 2, '1 个子目录 + 1 个文件');
+    assert.match(document.querySelector('.breadcrumb').textContent, /root-share/);
+    assert.match(document.querySelector('.header a.download-btn').getAttribute('href'), /download-folder\/tokF\?folder=10/);
+    assert.ok(document.querySelector('.item-icon img'), '图片应使用预览地址作为缩略图');
+
+    click(window, document.querySelector('[data-folder="11"]'));
+    await tick(30);
+    assert.ok(calls.some(c => c[0] === 'GET' && c[1] === '/api/public/share/tokF?folder=11'));
+    assert.match(document.querySelector('.breadcrumb').textContent, /root-share\/sub/);
+    assert.match(window.location.search, /folder=11/);
+
+    click(window, document.querySelector('[data-file-id="f1"]'));
+    await tick(30);
+    assert.ok(document.getElementById('previewModal').classList.contains('open'));
+    assert.equal(document.getElementById('previewTitle').textContent, 'a.png');
+    assert.equal(document.getElementById('previewDownload').getAttribute('href'), '/share/download/tokF/f1');
+    assert.deepEqual(errors, []);
+});
+
+test('share.js：失效链接给出明确提示', async () => {
+    const { window, document, errors } = boot('share.html', { url: 'http://localhost/share/view/file/gone' });
+    stubAxios(window, {
+        'GET /api/public/share/gone': () => {
+            const e = new Error('404');
+            e.response = { status: 404, data: { message: '分享不存在或已过期' } };
+            throw e;
+        }
+    }, []);
+
+    await tick(100);
+    window.eval(readPublic('share.js'));
+    await tick(30);
+
+    assert.match(document.getElementById('app').textContent, /分享不存在或已过期/);
+    assert.deepEqual(errors, []);
+});
+
+test('shares.js：链接列表、二维码、按 token 撤销', async () => {
+    const { window, document, errors } = boot('shares.html');
+    const calls = [];
+    stubAxios(window, {
+        'GET /api/shares': { data: [
+            { token: 't1', itemType: 'file', itemId: 'f1', name: 'a.txt', hasPassword: true, expiresAt: 1800000000000, maxDownloads: 5, downloadCount: 2, viewCount: 9, createdAt: 1700000000000, expired: false, link: '/share/view/file/t1' },
+            { token: 't2', itemType: 'folder', itemId: '3', name: 'docs', hasPassword: false, expiresAt: null, maxDownloads: null, downloadCount: 0, viewCount: 0, createdAt: 1700000001000, expired: false, link: '/share/view/folder/t2' }
+        ] },
+        'POST /api/share/cancel': { data: { success: true, removed: 1 } }
+    }, calls);
+
+    await tick(100);
+    window.eval(readPublic('shares.js'));
+    document.dispatchEvent(new window.Event('DOMContentLoaded'));
+    await tick(30);
+
+    assert.equal(document.querySelectorAll('#sharesTableBody tr').length, 2);
+    assert.match(document.querySelector('#sharesTableBody').textContent, /2 \/ 5/);
+    assert.match(document.querySelector('#sharesTableBody').textContent, /已设置/);
+    assert.equal(document.querySelector('.link-input').value, 'http://localhost/share/view/file/t1');
+
+    click(window, document.querySelector('.qr-btn'));
+    assert.ok(document.getElementById('qrModal').classList.contains('open'));
+    assert.equal(document.getElementById('qrBox').innerHTML, '<svg id="qr"></svg>');
+    click(window, document.getElementById('closeQrBtn'));
+    assert.ok(!document.getElementById('qrModal').classList.contains('open'));
+
+    click(window, document.querySelector('.cancel-share-btn'));
+    await tick(30);
+    assert.ok(calls.some(c => c[0] === 'POST' && c[1] === '/api/share/cancel' && c[2].token === 't1'));
+    assert.deepEqual(errors, []);
+});
+
+test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / 强制下线', async () => {
+    const { window, document, inline, errors } = boot('admin.html');
+    const calls = [];
+    stubAxios(window, {
+        'GET /api/admin/storage-mode': { data: { mode: 'webdav', available: ['s3', 'webdav', 'telegram', 'r2'], r2Bound: false, presignSupported: false } },
+        'GET /api/admin/s3': { data: { s3: { endpoint: 'https://s3.example.com', region: 'auto', bucketName: 'b', accessKeyId: 'AK', hasSecretAccessKey: true } } },
+        'GET /api/admin/webdav': { data: [{ endpoint: 'https://dav.example.com', username: 'u', hasPassword: true }] },
+        'GET /api/admin/telegram': { data: { chatId: '-100', hasBotToken: true } },
+        'GET /api/admin/users-with-quota': { data: { users: [
+            { id: 1, username: 'admin', is_admin: 1, used_storage_bytes: 100, max_storage_bytes: 1000 },
+            { id: 2, username: 'bob', is_admin: 0, used_storage_bytes: 50, max_storage_bytes: 0 }
+        ] } },
+        'GET /api/admin/invites': { data: { invites: [{ code: 'ABCD-EFGH-JKLM', maxUses: 3, usedCount: 1, expiresAt: 1800000000000, createdAt: 1, createdBy: 'admin', expired: false, exhausted: false }] } },
+        'GET /api/admin/metrics': { data: {
+            series: [{ day: '2026-12-02', upload: 1, uploadBytes: 10, download: 2, downloadBytes: 20, shareDownload: 0 }],
+            users: [{ id: 1, username: 'admin', isAdmin: true, usedBytes: 100, maxBytes: 1000 }]
+        } },
+        'GET /api/admin/audit': { data: { logs: [{ id: 1, username: 'admin', action: 'login', target: null, detail: null, ip: '1.1.1.1', created_at: 1700000000000 }] } },
+        'POST /api/admin/storage-test': { data: { success: true, message: 'WebDAV 连接成功', latencyMs: 12 } },
+        'POST /api/admin/reconcile': { data: { success: true, report: { storageType: 'webdav', checked: 3, truncated: false, missing: [{ fileName: 'lost.txt', error: null }], orphans: [{ fileId: '2/1/x.bin', size: 10 }], orphanScan: 'ok' }, removedOrphans: 0 } },
+        'POST /api/admin/invites': { data: { success: true, invite: { code: 'NEW1-NEW2-NEW3', maxUses: 2, expiresAt: 1 } } },
+        'POST /api/admin/revoke-sessions': { data: { success: true } }
+    }, calls);
+
+    await tick(100);
+    inline.forEach(code => window.eval(code));
+    document.dispatchEvent(new window.Event('DOMContentLoaded'));
+    await tick(50);
+
+    assert.equal(document.getElementById('r2Option').disabled, true, '未绑定 R2 时应禁用选项');
+    assert.match(document.getElementById('currentModeLabel').textContent, /WebDAV/);
+    assert.equal(document.querySelectorAll('#userList .user-list-item').length, 2);
+    assert.equal(document.getElementById('reconcileUserSelect').options.length, 2);
+    assert.equal(document.getElementById('metricsUserSelect').options.length, 3);
+    assert.match(document.getElementById('inviteList').textContent, /ABCD-EFGH-JKLM/);
+    assert.equal(document.querySelectorAll('#metricsChart .usage-col').length, 1);
+    assert.match(document.getElementById('metricsUsers').textContent, /admin/);
+    assert.match(document.querySelector('#auditTable tbody').textContent, /login/);
+
+    window.testStorage('webdav');
+    await tick(20);
+    const testCall = calls.find(c => c[0] === 'POST' && c[1] === '/api/admin/storage-test');
+    assert.equal(testCall[2].mode, 'webdav');
+    assert.equal(testCall[2].webdav.endpoint, 'https://dav.example.com');
+
+    window.runReconcile();
+    await tick(20);
+    assert.match(document.getElementById('reconcileResult').textContent, /检查了 3 个文件/);
+    assert.match(document.getElementById('reconcileResult').textContent, /lost\.txt/);
+
+    window.createInvite();
+    await tick(20);
+    assert.ok(calls.some(c => c[0] === 'POST' && c[1] === '/api/admin/invites'));
+
+    window.revokeSessions(2, 'bob');
+    await tick(20);
+    assert.ok(calls.some(c => c[0] === 'POST' && c[1] === '/api/admin/revoke-sessions' && c[2].userId === 2));
+    assert.deepEqual(errors, []);
+});
+
+test('editor.html：加载 / Markdown 预览 / 历史版本 / 保存', async () => {
+    const { window, document, inline, errors } = boot('editor.html', { url: 'http://localhost/editor.html?id=f1&name=readme.md' });
+    const calls = [];
+    stubAxios(window, {
+        'GET /download/proxy/f1': { data: '# Title\n\nbody' },
+        'GET /api/file/versions': { data: { versions: [{ id: 3, size: 5, createdAt: 1700000000000 }] } },
+        'POST /api/file/version/restore': { data: { success: true } },
+        'POST /api/file/save': { data: { success: true } }
+    }, calls);
+
+    await tick(100);
+    inline.forEach(code => window.eval(code));
+    await tick(30);
+
+    assert.equal(document.getElementById('editor').value, '# Title\n\nbody');
+    assert.equal(document.getElementById('saveBtn').disabled, false);
+
+    click(window, document.getElementById('previewBtn'));
+    assert.match(document.getElementById('preview').innerHTML, /markdown-body/);
+    assert.equal(document.getElementById('preview').style.display, 'block');
+
+    click(window, document.getElementById('versionsBtn'));
+    await tick(30);
+    assert.equal(document.getElementById('versions-panel').style.display, 'block');
+    assert.equal(document.querySelectorAll('#versionsList .version-item').length, 1);
+
+    document.getElementById('editor').value = 'changed';
+    click(window, document.getElementById('saveBtn'));
+    await tick(30);
+    assert.ok(calls.some(c => c[0] === 'POST' && c[1] === '/api/file/save' && c[2].content === 'changed'));
+    assert.deepEqual(errors, []);
+});
+
+test('register.html：密码确认与邀请码提交', async () => {
+    const { window, document, inline, errors } = boot('register.html');
+    const calls = [];
+    stubAxios(window, { 'POST /register': { data: '<html>login</html>' } }, calls);
+
+    await tick(100);
+    inline.forEach(code => window.eval(code));
+
+    document.getElementById('password').value = 'secret123';
+    document.getElementById('confirm_password').value = 'different';
+    submit(window, document.getElementById('registerForm'));
+    await tick(20);
+    assert.match(document.getElementById('errorMessage').textContent, /不一致/);
+    assert.equal(calls.length, 0, '密码不一致时不应发请求');
+
+    document.getElementById('confirm_password').value = 'secret123';
+    document.getElementById('username').value = 'alice';
+    document.getElementById('inviteCode').value = 'abcd-efgh-jklm';
+    submit(window, document.getElementById('registerForm'));
+    await tick(30);
+
+    const post = calls.find(c => c[0] === 'POST' && c[1] === '/register');
+    assert.ok(post, '应提交注册请求');
+    assert.equal(post[2].get('username'), 'alice');
+    assert.equal(post[2].get('inviteCode'), 'abcd-efgh-jklm');
+    assert.equal(post[2].get('password'), 'secret123');
+    assert.deepEqual(errors, []);
+});

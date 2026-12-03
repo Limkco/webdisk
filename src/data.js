@@ -1,13 +1,12 @@
 import path from 'node:path';
-import bcrypt from 'bcryptjs';
 import { encrypt, decrypt } from './crypto.js';
 
 // [修复] 增加 tg_message_id 字段
-const ALL_FILE_COLUMNS = `
-    fileName, mimetype, file_id, thumb_file_id, tg_message_id, date, size, folder_id, user_id, storage_type, is_deleted, deleted_at
+export const ALL_FILE_COLUMNS = `
+    fileName, mimetype, file_id, thumb_file_id, tg_message_id, date, size, folder_id, user_id, storage_type, is_deleted, deleted_at, starred, tags, last_opened_at
 `;
 
-const SAFE_SELECT_MESSAGE_ID = `CAST(message_id AS TEXT) AS message_id`;
+export const SAFE_SELECT_MESSAGE_ID = `CAST(message_id AS TEXT) AS message_id`;
 const SAFE_SELECT_ID_AS_TEXT = `CAST(message_id AS TEXT) AS id`;
 
 // =================================================================================
@@ -230,26 +229,34 @@ export async function deleteAuthTokensForUser(db, userId, exceptToken = null) {
 }
 
 // 删除用户及其全部数据（先清理存储对象，再删除数据库行）
-export async function deleteUserWithData(db, storage, userId) {
+export async function deleteUserWithData(db, storage, userId, resolveStorage = null) {
     const user = await findUserById(db, userId);
     if (!user) throw new Error('用户不存在');
     if (user.is_admin) throw new Error('不能删除管理员账号');
 
     const files = await db.all(
-        `SELECT ${SAFE_SELECT_MESSAGE_ID}, file_id, tg_message_id FROM files WHERE user_id = ?`,
+        `SELECT ${SAFE_SELECT_MESSAGE_ID}, file_id, tg_message_id, thumb_file_id, storage_type FROM files WHERE user_id = ?`,
         [userId]
     );
     const folders = await db.all(`SELECT id FROM folders WHERE user_id = ?`, [userId]);
+    const { getVersionsForFiles, deleteVersionsForUser } = await import('./versions.js');
+    const versions = files.length > 0
+        ? await getVersionsForFiles(db, files.map(f => f.message_id), userId)
+        : [];
 
-    if (storage && storage.remove && files.length > 0) {
-        try {
-            await storage.remove(files, folders, userId);
-        } catch (e) {
-            // 存储清理失败不阻断数据库清理，但记录日志
-            console.error('删除用户时清理存储失败:', e);
-        }
+    try {
+        await removeObjects(storage, files, folders, userId, resolveStorage);
+        await removeObjects(storage, versions, [], userId, resolveStorage);
+    } catch (e) {
+        // 存储清理失败不阻断数据库清理，但记录日志
+        console.error('删除用户时清理存储失败:', e);
     }
 
+    await deleteVersionsForUser(db, userId);
+    await db.run(`DELETE FROM shares WHERE user_id = ?`, [userId]);
+    await db.run(`DELETE FROM audit_logs WHERE user_id = ?`, [userId]);
+    await db.run(`DELETE FROM metrics_daily WHERE user_id = ?`, [userId]);
+    await db.run(`DELETE FROM invites WHERE created_by = ?`, [userId]);
     await db.run(`DELETE FROM files WHERE user_id = ?`, [userId]);
     await db.run(`DELETE FROM folders WHERE user_id = ?`, [userId]);
     await db.run(`DELETE FROM auth_tokens WHERE user_id = ?`, [userId]);
@@ -352,15 +359,19 @@ export async function updateFile(db, fileId, updates, userId) {
         if (!updates.fileName) throw new Error('文件名无效');
     }
     const fields = []; const values = [];
-    const validKeys = ['fileName', 'mimetype', 'file_id', 'thumb_file_id', 'tg_message_id', 'size', 'date', 'message_id'];
+    const validKeys = ['fileName', 'mimetype', 'file_id', 'thumb_file_id', 'tg_message_id', 'size', 'date', 'message_id', 'storage_type', 'starred', 'tags', 'last_opened_at'];
     for (const key in updates) {
         if (Object.hasOwnProperty.call(updates, key) && validKeys.includes(key)) {
             fields.push(`${key} = ?`);
             values.push(updates[key]);
         }
     }
-    fields.push('is_deleted = 0');
-    fields.push('deleted_at = NULL');
+    // 仅更新元数据（收藏/标签/最近访问）时不要顺带还原回收站中的项目
+    const touchesContent = fields.length > 0;
+    if (touchesContent) {
+        fields.push('is_deleted = 0');
+        fields.push('deleted_at = NULL');
+    }
     
     if (fields.length === 0) return { success: true, changes: 0 };
     values.push(fileId, userId);
@@ -441,7 +452,7 @@ export async function getFolder(db, folderId, userId) {
 }
 
 export async function getFolderContents(db, folderId, userId) {
-    const sqlFolders = `SELECT id, name, parent_id, 'folder' as type, (password IS NOT NULL AND password != '') as is_locked FROM folders WHERE parent_id = ? AND user_id = ? AND is_deleted = 0 AND deleted_at IS NULL ORDER BY name ASC`;
+    const sqlFolders = `SELECT id, name, parent_id, starred, 'folder' as type, (password IS NOT NULL AND password != '') as is_locked FROM folders WHERE parent_id = ? AND user_id = ? AND is_deleted = 0 AND deleted_at IS NULL ORDER BY name ASC`;
     const sqlFiles = `SELECT ${SAFE_SELECT_MESSAGE_ID}, ${ALL_FILE_COLUMNS}, ${SAFE_SELECT_ID_AS_TEXT}, fileName as name, 'file' as type FROM files WHERE folder_id = ? AND user_id = ? AND is_deleted = 0 AND deleted_at IS NULL ORDER BY fileName ASC`;
     
     const folders = await db.all(sqlFolders, [folderId, userId]);
@@ -577,7 +588,7 @@ export async function searchItems(db, query, userId) {
         ORDER BY f.date DESC;
     `;
     const sqlFolders = baseQuery + `
-        SELECT f.id, f.name, f.parent_id, 'folder' as type, (f.password IS NOT NULL AND f.password != '') as is_locked
+        SELECT f.id, f.name, f.parent_id, f.starred, 'folder' as type, (f.password IS NOT NULL AND f.password != '') as is_locked
         FROM folders f JOIN folder_status fs ON f.id = fs.id
         WHERE f.name LIKE ? AND f.user_id = ? AND fs.is_path_locked = 0
         AND fs.is_path_deleted = 0
@@ -594,7 +605,39 @@ export async function searchItems(db, query, userId) {
 // 7. 回收站与删除
 // =================================================================================
 
-export async function unifiedDelete(db, storage, itemId, itemType, userId, explicitFileIds = null, explicitFolderIds = null) {
+// 按对象实际所在的存储后端分组后删除。
+// resolveStorage(row) 可选：切换过存储后端时，旧文件/旧版本要交给原来的后端回收。
+async function removeObjects(storage, rows, folders, userId, resolveStorage = null) {
+    if (!storage || !storage.remove || !rows || rows.length === 0) return;
+
+    const groups = new Map();
+    for (const row of rows) {
+        let target = storage;
+        if (resolveStorage) {
+            try {
+                target = resolveStorage(row) || storage;
+            } catch (e) {
+                console.warn('解析存储后端失败，改用当前后端:', e.message);
+            }
+        }
+        if (!groups.has(target)) groups.set(target, []);
+        groups.get(target).push({ file_id: row.file_id, tg_message_id: row.tg_message_id ?? null });
+        // 独立缩略图对象也要回收（Telegram 的缩略图随消息删除，缺少 tg_message_id 的行会被忽略）
+        if (row.thumb_file_id) {
+            groups.get(target).push({ file_id: row.thumb_file_id, tg_message_id: null });
+        }
+    }
+
+    for (const [target, list] of groups) {
+        try {
+            await target.remove(list, folders, userId);
+        } catch (err) {
+            console.error('实体删除失败:', err);
+        }
+    }
+}
+
+export async function unifiedDelete(db, storage, itemId, itemType, userId, explicitFileIds = null, explicitFolderIds = null, resolveStorage = null) {
     let checkIds = [];
     if (explicitFolderIds && explicitFolderIds.length > 0) {
         checkIds = explicitFolderIds;
@@ -649,11 +692,22 @@ export async function unifiedDelete(db, storage, itemId, itemType, userId, expli
             filesForStorage.push(...await getFilesByIds(db, [itemId], userId));
         }
     }
-    if (storage && storage.remove) {
-        try { await storage.remove(filesForStorage, foldersForStorage, userId); } catch (err) { console.error("实体删除失败:", err); }
-    }
-    
+    await removeObjects(storage, filesForStorage, foldersForStorage, userId, resolveStorage);
+
     const fileIdsToDelete = filesForStorage.map(f => f.message_id);
+
+    // 版本历史：先回收旧对象，再删记录
+    const { getVersionsForFiles, deleteVersionsForFiles } = await import('./versions.js');
+    if (fileIdsToDelete.length > 0) {
+        const versionRows = await getVersionsForFiles(db, fileIdsToDelete, userId);
+        await removeObjects(storage, versionRows, [], userId, resolveStorage);
+        await deleteVersionsForFiles(db, fileIdsToDelete, userId);
+    }
+
+    // 彻底删除后，指向这些项目的分享链接一并作废
+    const { deleteSharesForItems } = await import('./shares.js');
+    await deleteSharesForItems(db, 'file', fileIdsToDelete, userId);
+    await deleteSharesForItems(db, 'folder', foldersForStorage.map(f => f.id), userId);
     let folderIdsToDelete = foldersForStorage.map(f => f.id);
     if (explicitFolderIds) folderIdsToDelete = [...new Set([...folderIdsToDelete, ...explicitFolderIds])];
     else if (itemType === 'folder') folderIdsToDelete.push(itemId);
@@ -762,6 +816,11 @@ export async function softDeleteItems(db, fileIds = [], folderIds = [], userId) 
             [now, ...finalFolderIds, userId]
         );
     }
+
+    // 分享记录现在存放在独立的 shares 表中，需要一并撤销
+    const { deleteSharesForItems } = await import('./shares.js');
+    await deleteSharesForItems(db, 'file', finalFileIds, userId);
+    await deleteSharesForItems(db, 'folder', finalFolderIds, userId);
     return { success: true };
 }
 
@@ -1190,108 +1249,19 @@ export async function getTrashContents(db, userId) {
     };
 }
 
-export async function emptyTrash(db, storage, userId) {
+export async function emptyTrash(db, storage, userId, resolveStorage = null) {
     const files = await db.all(`SELECT ${SAFE_SELECT_MESSAGE_ID}, file_id FROM files WHERE is_deleted = 1 AND user_id = ?`, [userId]);
     const folders = await db.all(`SELECT id FROM folders WHERE is_deleted = 1 AND user_id = ?`, [userId]);
     const fileIds = files.map(f => f.message_id);
     const folderIds = folders.map(f => f.id);
     if (fileIds.length === 0 && folderIds.length === 0) return { success: true };
-    await unifiedDelete(db, storage, null, null, userId, fileIds, folderIds);
+    await unifiedDelete(db, storage, null, null, userId, fileIds, folderIds, resolveStorage);
     return { success: true };
 }
 
 // =================================================================================
-// 9. 分享与加密
+// 9. 文件夹加密
 // =================================================================================
-
-export async function createShareLink(db, itemId, itemType, expiresIn, userId, password = null, customExpiresAt = null) {
-    if (!['file', 'folder'].includes(itemType)) throw new Error('无效的分享类型');
-    if (password && typeof password === 'string' && password.length > 128) throw new Error('分享密码过长');
-
-    const tokenArray = new Uint8Array(16); crypto.getRandomValues(tokenArray);
-    const token = Array.from(tokenArray).map(b => b.toString(16).padStart(2, '0')).join('');
-
-    const now = Date.now();
-    const hour = 3600000;
-    const day = 24 * hour;
-    let expiresAt = null;
-
-    if (expiresIn !== '0') {
-        if (expiresIn === 'custom' && customExpiresAt) {
-            const parsed = parseInt(customExpiresAt, 10);
-            if (!Number.isFinite(parsed) || parsed <= now) throw new Error('自定义过期时间必须晚于当前时间');
-            if (parsed > now + 365 * day) throw new Error('分享有效期不能超过 1 年');
-            expiresAt = parsed;
-        } else if (expiresIn === '1h') expiresAt = now + hour;
-        else if (expiresIn === '24h') expiresAt = now + day;
-        else if (expiresIn === '7d') expiresAt = now + 7 * day;
-        else expiresAt = now + day;
-    }
-    const table = itemType === 'folder' ? 'folders' : 'files';
-    const idColumn = itemType === 'folder' ? 'id' : 'message_id';
-    let hashedPassword = null;
-    if (password && password.length > 0) { const salt = await bcrypt.genSalt(10); hashedPassword = await bcrypt.hash(password, salt); }
-    const sql = `UPDATE ${table} SET share_token = ?, share_expires_at = ?, share_password = ? WHERE ${idColumn} = ? AND user_id = ?`;
-    const result = await db.run(sql, [token, expiresAt, hashedPassword, itemId, userId]);
-    if (result.meta.changes === 0) return { success: false, message: '项目未找到。' };
-    return { success: true, token };
-}
-
-export async function getFileByShareToken(db, token) {
-    const row = await db.get(
-        `SELECT ${SAFE_SELECT_MESSAGE_ID}, ${ALL_FILE_COLUMNS}, share_password, share_expires_at
-         FROM files
-         WHERE share_token = ? AND is_deleted = 0 AND deleted_at IS NULL`,
-        [token]
-    );
-    if (!row) return null;
-    if (row.share_expires_at && Date.now() > row.share_expires_at) return null;
-    return row;
-}
-
-export async function getFolderByShareToken(db, token) {
-    const row = await db.get(
-        "SELECT * FROM folders WHERE share_token = ? AND is_deleted = 0 AND deleted_at IS NULL",
-        [token]
-    );
-    if (!row) return null;
-    if (row.share_expires_at && Date.now() > row.share_expires_at) return null;
-    return row;
-}
-
-export async function cancelShare(db, itemId, itemType, userId) {
-    const table = itemType === 'folder' ? 'folders' : 'files';
-    const idColumn = itemType === 'folder' ? 'id' : 'message_id';
-    const result = await db.run(`UPDATE ${table} SET share_token = NULL, share_expires_at = NULL, share_password = NULL WHERE ${idColumn} = ? AND user_id = ?`, [itemId, userId]);
-    return { success: result.meta.changes > 0, changes: result.meta.changes };
-}
-
-export async function getActiveShares(db, userId) {
-    const now = Date.now();
-    const files = await db.all(
-        `SELECT ${SAFE_SELECT_ID_AS_TEXT}, fileName as name, 'file' as type, share_token, share_expires_at, folder_id as parent_id 
-         FROM files 
-         WHERE share_token IS NOT NULL AND (share_expires_at IS NULL OR share_expires_at > ?)
-           AND user_id = ? AND is_deleted = 0 AND deleted_at IS NULL`,
-         [now, userId]
-    );
-    const folders = await db.all(
-        `SELECT id, name, 'folder' as type, share_token, share_expires_at, parent_id
-         FROM folders
-         WHERE share_token IS NOT NULL AND (share_expires_at IS NULL OR share_expires_at > ?)
-           AND user_id = ? AND is_deleted = 0 AND deleted_at IS NULL`,
-         [now, userId]
-    );
-    
-    const results = [...files, ...folders];
-    return results.map(item => {
-        let pid = item.parent_id;
-        return {
-            ...item,
-            encrypted_parent_id: encrypt && pid ? encrypt(pid) : null 
-        };
-    });
-}
 
 export async function setFolderPassword(db, folderId, password, userId) {
     const finalPassword = (password && password.length > 0) ? password : null;
@@ -1342,16 +1312,37 @@ export async function renameFolder(db, storage, folderId, newFolderName, userId)
 // 11. 认证 Token
 // =================================================================================
 
-export async function createAuthToken(db, userId, token, expiresAt) {
-    await db.run(`INSERT INTO auth_tokens (user_id, token, expires_at) VALUES (?, ?, ?)`, [userId, token, expiresAt]);
+export async function createAuthToken(db, userId, token, expiresAt, meta = {}) {
+    await db.run(
+        `INSERT INTO auth_tokens (user_id, token, expires_at, created_at, user_agent, ip) VALUES (?, ?, ?, ?, ?, ?)`,
+        [userId, token, expiresAt, Date.now(), meta.userAgent ? String(meta.userAgent).slice(0, 255) : null, meta.ip || null]
+    );
 }
 
 export async function findAuthToken(db, token) {
-    return await db.get(`SELECT t.id, t.user_id, t.expires_at, u.username, u.is_admin FROM auth_tokens t JOIN users u ON t.user_id = u.id WHERE t.token = ?`, [token]);
+    return await db.get(
+        `SELECT t.id, t.user_id, t.expires_at, t.created_at, t.user_agent, t.ip, u.username, u.is_admin
+         FROM auth_tokens t JOIN users u ON t.user_id = u.id WHERE t.token = ?`,
+        [token]
+    );
 }
 
 export async function deleteAuthToken(db, token) {
     await db.run(`DELETE FROM auth_tokens WHERE token = ?`, [token]);
+}
+
+// 会话管理：列出当前有效会话（不返回 token 本身，避免被前端脚本窃取）
+export async function listAuthTokens(db, userId) {
+    return await db.all(
+        `SELECT id, created_at, expires_at, user_agent, ip FROM auth_tokens
+         WHERE user_id = ? AND expires_at > ? ORDER BY created_at DESC, id DESC`,
+        [userId, Date.now()]
+    );
+}
+
+export async function deleteAuthTokenById(db, id, userId) {
+    const result = await db.run(`DELETE FROM auth_tokens WHERE id = ? AND user_id = ?`, [parseInt(id, 10), userId]);
+    return (result?.meta?.changes || 0) > 0;
 }
 
 // =================================================================================
@@ -1378,7 +1369,7 @@ export async function scanStorageAndImport(db, storage, userId, storageType, log
             await addFile(db, {
                 message_id: messageId, fileName: uniqueName, mimetype: 'application/octet-stream', 
                 file_id: remote.fileId, thumb_file_id: null, date: remote.updatedAt || Date.now(), size: remote.size
-            }, rootFolder.id, userId, 'imported'); 
+            }, rootFolder.id, userId, storageType); 
             await log(`[导入] ${uniqueName} (${formatSize(remote.size)})`);
             importCount++;
         }
@@ -1432,7 +1423,7 @@ export async function cleanupExpiredTokens(db) {
     await db.run("DELETE FROM auth_tokens WHERE expires_at < ?", [now]);
 }
 
-export async function cleanupTrash(db, storage, retentionDays = 30) {
+export async function cleanupTrash(db, storage, retentionDays = 30, resolveStorage = null) {
     const cutoff = Date.now() - (retentionDays * 24 * 60 * 60 * 1000);
 
     const files = await db.all(`SELECT ${SAFE_SELECT_MESSAGE_ID}, user_id FROM files WHERE is_deleted = 1 AND deleted_at < ?`, [cutoff]);
@@ -1460,10 +1451,302 @@ export async function cleanupTrash(db, storage, retentionDays = 30) {
                 console.warn(`[AutoCleanup] User ${userId}: skipped, locked folder "${lockedName}" is in trash.`);
                 continue;
             }
-            await unifiedDelete(db, storage, null, null, userId, ops.files, ops.folders);
+            await unifiedDelete(db, storage, null, null, userId, ops.files, ops.folders, resolveStorage);
             console.log(`[AutoCleanup] User ${userId}: Cleaned ${ops.files.length} files, ${ops.folders.length} folders.`);
         } catch (e) {
             console.error(`[AutoCleanup] Failed for user ${userId}:`, e);
         }
     }
+}
+
+// =================================================================================
+// 14. 收藏 / 标签 / 最近访问 / 批量重命名
+// =================================================================================
+
+// 标签：接受数组或逗号分隔字符串；去重、去空白、限制数量与长度
+export function normalizeTags(tags) {
+    const list = Array.isArray(tags) ? tags : String(tags || '').split(/[，,]/);
+    const seen = new Set();
+    const out = [];
+    for (const raw of list) {
+        const tag = String(raw || '').normalize('NFC').replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 24);
+        if (!tag || seen.has(tag)) continue;
+        seen.add(tag);
+        out.push(tag);
+        if (out.length >= 20) break;
+    }
+    return out;
+}
+
+// 更新收藏状态 / 标签。直接写列而不是走 updateFile，避免把回收站里的项目意外还原。
+export async function setItemMeta(db, itemType, itemId, { starred, tags } = {}, userId) {
+    const fields = [];
+    const params = [];
+    if (starred !== undefined) {
+        fields.push('starred = ?');
+        params.push(starred ? 1 : 0);
+    }
+    if (tags !== undefined && itemType === 'file') {
+        fields.push('tags = ?');
+        params.push(normalizeTags(tags).join(',') || null);
+    }
+    if (fields.length === 0) return { success: true, changes: 0 };
+
+    if (itemType === 'file') {
+        params.push(String(itemId), userId);
+        const result = await db.run(`UPDATE files SET ${fields.join(', ')} WHERE message_id = ? AND user_id = ?`, params);
+        return { success: result.meta.changes > 0, changes: result.meta.changes };
+    }
+    if (itemType === 'folder') {
+        const folderId = parseInt(itemId, 10);
+        if (!Number.isInteger(folderId)) return { success: false, changes: 0 };
+        params.push(folderId, userId);
+        const result = await db.run(`UPDATE folders SET ${fields.join(', ')} WHERE id = ? AND user_id = ?`, params);
+        return { success: result.meta.changes > 0, changes: result.meta.changes };
+    }
+    throw new Error('类型错误');
+}
+
+export async function markFileOpened(db, messageId, userId) {
+    await db.run(`UPDATE files SET last_opened_at = ? WHERE message_id = ? AND user_id = ?`, [Date.now(), String(messageId), userId]);
+}
+
+// 收藏 / 最近访问 / 标签视图：与搜索一致，只返回未删除且不在加密路径下的项目
+async function queryVisibleItems(db, userId, { fileWhere = '1=1', folderWhere = '1=1', fileParams = [], folderParams = [], fileOrder, folderOrder, limit = 200 }) {
+    const baseQuery = `
+        WITH RECURSIVE folder_ancestry(id, parent_id, is_locked, is_deleted, depth) AS (
+            SELECT id, parent_id, (password IS NOT NULL AND password != ''), is_deleted, 0
+            FROM folders WHERE user_id = ?
+            UNION ALL
+            SELECT fa.id, f.parent_id, (fa.is_locked OR (f.password IS NOT NULL AND f.password != '')), (fa.is_deleted OR f.is_deleted), fa.depth + 1
+            FROM folders f JOIN folder_ancestry fa ON f.id = fa.parent_id WHERE f.user_id = ? AND fa.depth < 100
+        ),
+        folder_status AS ( SELECT id, MAX(is_locked) as is_path_locked, MAX(is_deleted) as is_path_deleted FROM folder_ancestry GROUP BY id )
+    `;
+    const safeLimit = Math.max(1, Math.min(Number(limit) || 200, 500));
+
+    const files = await db.all(baseQuery + `
+        SELECT ${SAFE_SELECT_MESSAGE_ID}, ${ALL_FILE_COLUMNS}, ${SAFE_SELECT_ID_AS_TEXT}, f.fileName as name, 'file' as type
+        FROM files f JOIN folder_status fs ON f.folder_id = fs.id
+        WHERE f.user_id = ? AND f.is_deleted = 0 AND f.deleted_at IS NULL
+          AND fs.is_path_locked = 0 AND fs.is_path_deleted = 0 AND (${fileWhere})
+        ORDER BY ${fileOrder} LIMIT ?`,
+        [userId, userId, userId, ...fileParams, safeLimit]
+    );
+    const folders = await db.all(baseQuery + `
+        SELECT f.id, f.name, f.parent_id, f.starred, 'folder' as type, (f.password IS NOT NULL AND f.password != '') as is_locked
+        FROM folders f JOIN folder_status fs ON f.id = fs.id
+        WHERE f.user_id = ? AND f.is_deleted = 0 AND f.deleted_at IS NULL
+          AND fs.is_path_locked = 0 AND fs.is_path_deleted = 0 AND (${folderWhere})
+        ORDER BY ${folderOrder} LIMIT ?`,
+        [userId, userId, userId, ...folderParams, safeLimit]
+    );
+    return { folders: folders.map(f => ({ ...f, encrypted_id: encrypt ? encrypt(f.id) : f.id })), files };
+}
+
+export async function getStarredItems(db, userId) {
+    return await queryVisibleItems(db, userId, {
+        fileWhere: 'f.starred = 1',
+        folderWhere: 'f.starred = 1',
+        fileOrder: 'f.fileName ASC',
+        folderOrder: 'f.name ASC'
+    });
+}
+
+export async function getRecentItems(db, userId, limit = 50) {
+    return await queryVisibleItems(db, userId, {
+        fileWhere: 'f.last_opened_at IS NOT NULL',
+        folderWhere: '0',
+        fileOrder: 'f.last_opened_at DESC',
+        folderOrder: 'f.name ASC',
+        limit
+    });
+}
+
+export async function getItemsByTag(db, userId, tag) {
+    const normalized = normalizeTags([tag])[0];
+    if (!normalized) return { folders: [], files: [] };
+    return await queryVisibleItems(db, userId, {
+        fileWhere: `f.tags IS NOT NULL AND (',' || f.tags || ',') LIKE ?`,
+        fileParams: [`%,${normalized},%`],
+        folderWhere: '0',
+        fileOrder: 'f.fileName ASC',
+        folderOrder: 'f.name ASC'
+    });
+}
+
+export async function listTags(db, userId) {
+    const rows = await db.all(
+        `SELECT tags FROM files
+         WHERE user_id = ? AND is_deleted = 0 AND deleted_at IS NULL AND tags IS NOT NULL AND tags != ''`,
+        [userId]
+    );
+    const counts = new Map();
+    for (const row of rows) {
+        for (const tag of normalizeTags(row.tags)) {
+            counts.set(tag, (counts.get(tag) || 0) + 1);
+        }
+    }
+    return Array.from(counts.entries())
+        .map(([name, count]) => ({ name, count }))
+        .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'zh-CN'));
+}
+
+// 批量重命名：逐项处理并返回每项结果，单项失败不影响其他项
+export async function batchRename(db, storage, items, userId) {
+    const results = [];
+    for (const item of items) {
+        try {
+            if (!['file', 'folder'].includes(item.type)) throw new Error('类型错误');
+            const name = sanitizeName(item.name);
+            if (!name) throw new Error('名称不能为空');
+            const id = item.type === 'folder' ? parseInt(item.id, 10) : String(item.id);
+            if (item.type === 'folder' && !Number.isInteger(id)) throw new Error('无效的文件夹 ID');
+            const exists = item.type === 'folder'
+                ? await db.get(`SELECT parent_id FROM folders WHERE id = ? AND user_id = ? AND is_deleted = 0 AND deleted_at IS NULL`, [id, userId])
+                : await db.get(`SELECT folder_id AS parent_id FROM files WHERE message_id = ? AND user_id = ? AND is_deleted = 0 AND deleted_at IS NULL`, [id, userId]);
+            if (!exists) throw new Error('项目不存在或已在回收站');
+            if (await isItemLocked(db, id, item.type, userId)) throw new Error('位于已加密目录，无法重命名');
+
+            // files 表没有同名唯一约束，这里主动拦截，避免批量重命名制造重名文件
+            const conflict = item.type === 'folder'
+                ? await db.get(
+                    `SELECT 1 AS ok FROM folders WHERE parent_id = ? AND name = ? AND user_id = ? AND id != ? AND is_deleted = 0 AND deleted_at IS NULL`,
+                    [exists.parent_id, name, userId, id]
+                )
+                : await db.get(
+                    `SELECT 1 AS ok FROM files WHERE folder_id = ? AND fileName = ? AND user_id = ? AND message_id != ? AND is_deleted = 0 AND deleted_at IS NULL`,
+                    [exists.parent_id, name, userId, id]
+                );
+            if (conflict) throw new Error('同名项目已存在');
+
+            if (item.type === 'file') await renameFile(db, storage, id, name, userId);
+            else await renameFolder(db, storage, id, name, userId);
+            results.push({ id: item.id, type: item.type, success: true, name });
+        } catch (e) {
+            results.push({ id: item.id, type: item.type, success: false, message: e.message || '重命名失败' });
+        }
+    }
+    return results;
+}
+
+// =================================================================================
+// 15. 两步验证 (TOTP)
+// =================================================================================
+
+// 写入待激活的密钥：仅在尚未启用时允许覆盖，避免攻击者借已登录会话替换已启用的密钥
+export async function setTotpSecret(db, userId, secret) {
+    const result = await db.run(
+        `UPDATE users SET totp_secret = ? WHERE id = ? AND (totp_enabled = 0 OR totp_enabled IS NULL)`,
+        [secret, userId]
+    );
+    return (result?.meta?.changes || 0) > 0;
+}
+
+export async function enableTotp(db, userId, { backupCodes, lastStep }) {
+    const result = await db.run(
+        `UPDATE users SET totp_enabled = 1, totp_backup_codes = ?, totp_last_step = ? WHERE id = ? AND totp_secret IS NOT NULL`,
+        [JSON.stringify(backupCodes || []), lastStep, userId]
+    );
+    return (result?.meta?.changes || 0) > 0;
+}
+
+export async function disableTotp(db, userId) {
+    await db.run(
+        `UPDATE users SET totp_enabled = 0, totp_secret = NULL, totp_backup_codes = NULL, totp_last_step = NULL WHERE id = ?`,
+        [userId]
+    );
+    return { success: true };
+}
+
+// 记录已使用的时间步，防止同一验证码被重放
+export async function updateTotpLastStep(db, userId, step) {
+    await db.run(`UPDATE users SET totp_last_step = ? WHERE id = ?`, [step, userId]);
+}
+
+export async function updateTotpBackupCodes(db, userId, codes) {
+    await db.run(`UPDATE users SET totp_backup_codes = ? WHERE id = ?`, [JSON.stringify(codes || []), userId]);
+}
+
+export function parseBackupCodes(raw) {
+    if (!raw) return [];
+    try {
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? parsed.map(String) : [];
+    } catch (e) {
+        return [];
+    }
+}
+
+// =================================================================================
+// 16. 存储对账：找出「数据库有记录但对象丢失」与「对象存在但数据库无引用」的文件
+// =================================================================================
+export async function reconcileStorage(db, storage, userId, storageType, { limit = 2000, concurrency = 10 } = {}) {
+    const safeLimit = Math.max(1, Math.min(Number(limit) || 2000, 20000));
+
+    // 该后端负责的文件（空值 / imported 视为当前后端）
+    const files = await db.all(
+        `SELECT ${SAFE_SELECT_MESSAGE_ID}, ${ALL_FILE_COLUMNS} FROM files
+         WHERE user_id = ? AND file_id IS NOT NULL AND file_id != ''
+           AND (storage_type IS NULL OR storage_type = '' OR storage_type = 'imported' OR storage_type = ?)
+         ORDER BY id DESC LIMIT ?`,
+        [userId, storageType, safeLimit]
+    );
+
+    const missing = [];
+    for (let i = 0; i < files.length; i += concurrency) {
+        const batch = files.slice(i, i + concurrency);
+        const results = await Promise.all(batch.map(async (file) => {
+            try {
+                const info = await storage.head(file.file_id);
+                return info ? null : file;
+            } catch (e) {
+                // 网络/权限错误不能当作“对象丢失”，否则会误报
+                return { ...file, error: e.message };
+            }
+        }));
+        for (const row of results) if (row) missing.push(row);
+    }
+
+    // 对象存在但没有任何数据库行引用
+    let orphans = [];
+    let orphanScan = 'ok';
+    try {
+        const remote = await storage.list(`${userId}/`);
+        const referenced = new Set(files.map(f => f.file_id));
+        const versions = await db.all(`SELECT file_id FROM file_versions WHERE user_id = ?`, [userId]);
+        for (const v of versions) referenced.add(v.file_id);
+
+        // 回收站中的文件仍然引用对象，不能算孤儿
+        const trashed = await db.all(
+            `SELECT file_id FROM files WHERE user_id = ? AND file_id IS NOT NULL AND file_id != ''`,
+            [userId]
+        );
+        for (const t of trashed) referenced.add(t.file_id);
+
+        orphans = remote
+            .filter(item => item.fileId && !referenced.has(item.fileId))
+            .map(item => ({ fileId: item.fileId, size: item.size || 0, updatedAt: item.updatedAt || null }))
+            .slice(0, safeLimit);
+    } catch (e) {
+        orphanScan = e.message || 'list failed';
+    }
+
+    return {
+        storageType,
+        checked: files.length,
+        truncated: files.length >= safeLimit,
+        missing: missing.map(f => ({
+            messageId: f.message_id, fileName: f.fileName, fileId: f.file_id, size: f.size, error: f.error || null
+        })),
+        orphans,
+        orphanScan
+    };
+}
+
+export async function removeOrphanObjects(storage, orphans, userId) {
+    const rows = (orphans || []).map(o => ({ file_id: o.fileId, tg_message_id: null }));
+    if (rows.length === 0) return 0;
+    await storage.remove(rows, [], userId);
+    return rows.length;
 }

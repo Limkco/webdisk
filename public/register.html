@@ -1,83 +1,173 @@
 <!DOCTYPE html>
-<html lang="zh-Hant">
+<html lang="zh-CN">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>功能暂未开放</title>
-    <link rel="stylesheet" href="/vendor/fontawesome/css/all.min.css">
-    <style>
-        :root {
-            --primary-color: #007bff;
-            --background-color: #f4f7f6;
-            --card-background: #ffffff;
-            --text-color: #333;
-            --text-light-color: #6c757d;
-        }
-
-        body {
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-            background-color: var(--background-color);
-            display: flex;
-            justify-content: center;
-            align-items: center;
-            height: 100vh;
-            margin: 0;
-            color: var(--text-color);
-        }
-
-        .container {
-            background-color: var(--card-background);
-            padding: 50px;
-            border-radius: 8px;
-            box-shadow: 0 4px 15px rgba(0, 0, 0, 0.1);
-            width: 90%;
-            max-width: 500px;
-            text-align: center;
-        }
-
-        .icon {
-            font-size: 60px;
-            color: var(--primary-color);
-            margin-bottom: 20px;
-        }
-
-        h1 {
-            font-size: 28px;
-            margin: 0 0 15px 0;
-        }
-
-        p {
-            color: var(--text-light-color);
-            font-size: 16px;
-            line-height: 1.6;
-            margin-bottom: 30px;
-        }
-
-        .back-btn {
-            display: inline-block;
-            background-color: var(--primary-color);
-            color: white;
-            padding: 12px 25px;
-            border-radius: 5px;
-            text-decoration: none;
-            font-weight: 500;
-            transition: background-color 0.3s;
-        }
-
-        .back-btn:hover {
-            background-color: #0056b3;
-        }
-    </style>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>注册账号</title>
+  <style>
+    :root {
+      --primary-color: #28a745; /* 使用绿色区分注册 */
+      --background-color: #f4f7f6;
+      --card-background: #ffffff;
+      --text-color: #333;
+      --input-border-color: #ccc;
+      --button-hover-color: #218838;
+    }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      background-color: var(--background-color);
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      height: 100vh;
+      margin: 0;
+      color: var(--text-color);
+    }
+    .login-container {
+      background-color: var(--card-background);
+      padding: 40px;
+      border-radius: 8px;
+      box-shadow: 0 4px 15px rgba(0, 0, 0, 0.1);
+      width: 100%;
+      max-width: 400px;
+      text-align: center;
+      box-sizing: border-box;
+    }
+    .login-container h2 {
+      margin-bottom: 24px;
+      font-size: 24px;
+      color: var(--text-color);
+    }
+    .form-group {
+      margin-bottom: 20px;
+      text-align: left;
+    }
+    .form-group label {
+      display: block;
+      margin-bottom: 8px;
+      font-weight: 500;
+    }
+    .form-group input {
+      width: 100%;
+      padding: 12px;
+      border: 1px solid var(--input-border-color);
+      border-radius: 4px;
+      box-sizing: border-box;
+      transition: border-color 0.3s;
+    }
+    .form-group input:focus {
+      outline: none;
+      border-color: var(--primary-color);
+      box-shadow: 0 0 0 2px rgba(40, 167, 69, 0.25);
+    }
+    .form-group small {
+      display: block;
+      margin-top: 6px;
+      color: #6c757d;
+      font-size: 12px;
+    }
+    button[type="submit"] {
+      width: 100%;
+      padding: 12px;
+      border: none;
+      border-radius: 4px;
+      background-color: var(--primary-color);
+      color: white;
+      font-size: 16px;
+      font-weight: bold;
+      cursor: pointer;
+      transition: background-color 0.3s;
+    }
+    button[type="submit"]:hover {
+      background-color: var(--button-hover-color);
+    }
+    button[type="submit"]:disabled {
+      background-color: #6c757d;
+      cursor: not-allowed;
+    }
+    .error-message {
+      color: #dc3545;
+      min-height: 20px;
+      margin: 0 0 12px;
+      font-size: 14px;
+    }
+    .login-link {
+        margin-top: 20px;
+        font-size: 14px;
+    }
+    .login-link a {
+        color: #007bff;
+        text-decoration: none;
+    }
+    .login-link a:hover {
+        text-decoration: underline;
+    }
+  </style>
 </head>
 <body>
-    <div class="container">
-        <div class="icon">
-            <i class="fas fa-tools"></i>
-        </div>
-        <h1>功能正在开发中</h1>
-        <p>很抱歉，您所访问的功能目前尚未开放。我们的团队正在努力开发，敬请期待！</p>
-        <a href="javascript:history.back()" class="back-btn">返回上一页</a>
+  <div class="login-container">
+    <h2>注册新账号</h2>
+    <form id="registerForm">
+      <div class="form-group">
+        <label for="username">用户名</label>
+        <input id="username" name="username" placeholder="2-32 个字符，不能包含空格或斜杠" required autocomplete="username">
+      </div>
+      <div class="form-group">
+        <label for="password">密码</label>
+        <input id="password" name="password" type="password" placeholder="至少 6 位" required autocomplete="new-password">
+      </div>
+      <div class="form-group">
+        <label for="confirm_password">确认密码</label>
+        <input id="confirm_password" name="confirm_password" type="password" placeholder="再次输入密码" required autocomplete="new-password">
+      </div>
+      <div class="form-group">
+        <label for="inviteCode">邀请码</label>
+        <input id="inviteCode" name="inviteCode" placeholder="XXXX-XXXX-XXXX" autocomplete="off">
+        <small>管理员关闭自由注册时必须填写；开放注册时可留空。</small>
+      </div>
+      <p class="error-message" id="errorMessage"></p>
+      <button type="submit" id="submitBtn">立即注册</button>
+    </form>
+    <div class="login-link">
+        已有账号？ <a href="/login">返回登录</a>
     </div>
+  </div>
+
+  <script src="/vendor/axios/axios.min.js"></script>
+  <script>
+    const form = document.getElementById('registerForm');
+    const errorMessage = document.getElementById('errorMessage');
+    const submitBtn = document.getElementById('submitBtn');
+
+    form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        errorMessage.textContent = '';
+
+        const password = document.getElementById('password').value;
+        const confirm = document.getElementById('confirm_password').value;
+        if (password !== confirm) {
+            errorMessage.textContent = '两次输入的密码不一致！';
+            return;
+        }
+
+        submitBtn.disabled = true;
+        submitBtn.textContent = '注册中...';
+        try {
+            await axios.post('/register', new URLSearchParams({
+                username: document.getElementById('username').value.trim(),
+                password,
+                inviteCode: document.getElementById('inviteCode').value.trim()
+            }));
+            window.location.href = '/login?registered=true';
+        } catch (err) {
+            const data = err.response?.data;
+            errorMessage.textContent = typeof data === 'string' && data
+                ? data
+                : (data?.message || err.message || '注册失败');
+            submitBtn.disabled = false;
+            submitBtn.textContent = '立即注册';
+        }
+    });
+  </script>
 </body>
 </html>
-
