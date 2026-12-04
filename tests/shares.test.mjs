@@ -221,3 +221,55 @@ test('分享下载计入用量统计；加密子目录不会出现在分享内�
     const today = metrics.series[0];
     assert.equal(today.shareDownload, 1);
 });
+
+test('纯文本文件分享链接直接返回原文（便于订阅客户端等非浏览器程序拉取）', async (t) => {
+    const { app, fileId } = await setup(t);
+    await app.upload([
+        { name: 'pic.png', content: 'img', type: 'image/png' },
+        { name: 'page.html', content: '<script>alert(1)</script>', type: 'text/html' }
+    ]);
+
+    const share = await createShare(app, { itemType: 'file', itemId: fileId('root.txt') });
+
+    // 不带 Cookie、不带浏览器环境也能直接拿到原文
+    const res = await app.anonymous(`/share/view/file/${share.token}`, { headers: { 'User-Agent': 'Clash/1.0' } });
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get('content-type') || '', /^text\/plain/);
+    assert.equal(res.headers.get('content-disposition'), 'inline');
+    assert.equal(await res.text(), 'root-file');
+
+    // 直出原文不扣下载次数
+    const info = await (await app.anonymous(`/api/public/share/${share.token}`)).json();
+    assert.equal(info.downloadCount, 0);
+
+    // 非文本文件仍然显示分享页
+    const image = await createShare(app, { itemType: 'file', itemId: fileId('pic.png') });
+    const imageRes = await app.anonymous(`/share/view/file/${image.token}`);
+    assert.match(imageRes.headers.get('content-type') || '', /text\/html/);
+
+    // 文本类型也强制 text/plain，避免分享的 .html 在本站执行脚本
+    const html = await createShare(app, { itemType: 'file', itemId: fileId('page.html') });
+    const htmlRes = await app.anonymous(`/share/view/file/${html.token}`);
+    assert.match(htmlRes.headers.get('content-type') || '', /^text\/plain/);
+    assert.equal(await htmlRes.text(), '<script>alert(1)</script>');
+
+    // 带密码的链接：未解锁时显示解锁页，解锁后直出原文
+    const locked = await createShare(app, { itemType: 'file', itemId: fileId('root.txt'), password: 'pw123' });
+    const lockedRes = await app.anonymous(`/share/view/file/${locked.token}`);
+    assert.match(lockedRes.headers.get('content-type') || '', /text\/html/);
+
+    const auth = await app.anonymous(`/api/public/share/${locked.token}/auth`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: 'pw123' })
+    });
+    assert.equal(auth.status, 200);
+    const cookie = (auth.headers.get('set-cookie') || '').split(';')[0];
+    const unlockedRes = await app.anonymous(`/share/view/file/${locked.token}`, { headers: { Cookie: cookie } });
+    assert.equal(await unlockedRes.text(), 'root-file');
+
+    // 失效的 token 回退到分享页，由页面提示错误
+    const missing = await app.anonymous('/share/view/file/does-not-exist');
+    assert.equal(missing.status, 200);
+    assert.match(missing.headers.get('content-type') || '', /text\/html/);
+});

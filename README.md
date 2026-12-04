@@ -128,6 +128,7 @@ UPDATE folders SET password = NULL WHERE id = 文件夹ID
 **分享**
 * 同一文件 / 文件夹可创建多条分享链接，每条可单独设置密码、有效期、下载次数上限，并生成二维码。
 * 公开分享页支持文件夹浏览、预览与打包下载；管理入口：`/shares`。
+* 纯文本文件（`text/*`）的分享链接 `/share/view/file/<token>` 直接返回原文（`text/plain`），可直接当作订阅链接拉取；带密码的链接需先在页面上解锁。
 
 **WebDAV**
 * 挂载地址：`https://你的域名/dav/`，使用网盘的用户名和密码进行 Basic 认证。

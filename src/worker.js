@@ -537,7 +537,32 @@ app.use('*', initMiddleware);
 // =================================================================================
 // 4. 分享页面
 // =================================================================================
-app.get('/share/view/:type/:token', (c) => servePage(c, 'share.html'));
+// 纯文本文件的分享链接直接返回原文（与旧版一致），这样订阅客户端等非浏览器程序
+// 可以直接用分享链接拉取内容；其余情况渲染分享页。
+// 强制 text/plain，避免分享的 .html / .svg 在本站执行脚本。
+app.get('/share/view/:type/:token', async (c) => {
+    if (c.req.param('type') === 'file') {
+        const token = c.req.param('token');
+        try {
+            const loaded = await loadSharedFile(c, token, undefined);
+            if (!loaded.error) {
+                const { share, item, file } = loaded;
+                const unlocked = !share.password || isShareUnlocked(c, token);
+                if (unlocked && typeof file.mimetype === 'string' && file.mimetype.startsWith('text/')) {
+                    return await sendFile(c, file, {
+                        inline: true,
+                        contentType: 'text/plain; charset=utf-8',
+                        userId: item.user_id
+                    });
+                }
+            }
+        } catch (e) {
+            // 读取失败时回退到分享页，由页面给出错误提示
+            console.warn('纯文本分享直出失败，回退到分享页:', e.message);
+        }
+    }
+    return servePage(c, 'share.html');
+});
 app.get('/share/view/:token', (c) => servePage(c, 'share.html'));
 
 // =================================================================================
