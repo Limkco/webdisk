@@ -8,6 +8,11 @@ on:
 permissions:
   contents: read
 
+# artifact 名称固定，重复运行时覆盖旧产物，避免同一次运行里同名 artifact 冲突
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -25,20 +30,35 @@ jobs:
       - name: Install dependencies
         run: npm install
 
+      - name: Build project
+        # 先生成 public/_worker.js：Pages 部署需要它，后面的“组装部署目录”也会校验它存在
+        run: npm run build
+
       - name: Run tests
         run: npm test
 
-      - name: Build project
-        run: npm run build
-
-      - name: Create Zip Archive
+      - name: Assemble deploy folder
+        # public/_worker.js 由 npm run build 生成；其余是 Pages 静态资源。
+        # 部署包只需要这一份目录（Cloudflare Pages 上传的就是 public/ 下的内容）。
         run: |
-          cd public
-          zip -r ../dist-public.zip .
+          mkdir -p build-output
+          cp -R public/. build-output/
+          test -s build-output/_worker.js
 
-      - name: Upload build artifact
+      - name: Create deploy zip
+        # 只在这里打一次包，产物就是可上传到 Cloudflare Pages 的 webdisk-pages.zip
+        run: |
+          cd build-output
+          zip -r -9 ../webdisk-pages.zip .
+          cd ..
+          ls -lh webdisk-pages.zip
+
+      - name: Upload deploy zip
         uses: actions/upload-artifact@v4
         with:
-          name: dist-public
-          path: dist-public.zip
+          name: webdisk-pages
+          path: webdisk-pages.zip
+          # 关键：artifact 本身不再压缩，否则下载下来是「zip 套 zip」
+          compression-level: 0
+          if-no-files-found: error
           retention-days: 14

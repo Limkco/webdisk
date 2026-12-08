@@ -276,3 +276,75 @@ test('manager.js：第二梯队功能的页面交互', async (t) => {
 
     assert.deepEqual(errors, [], '不应有任何脚本错误');
 });
+
+// 回归：切换“最近”视图后，双击文件必须能打开它（并记录访问），而不是被虚拟视图吞掉
+test('manager.js：“最近”视图里双击文件能正常打开，且不会被当成目录跳转', async (t) => {
+    const { window, document, errors } = boot('manager.html', { url: 'http://localhost/view/enc-root' });
+    const calls = [];
+    const responses = {
+        'GET /api/folder/enc-root': { data: {
+            contents: { folders: [], files: [] },
+            path: [{ id: 1, name: '/', encrypted_id: 'enc-root' }]
+        } },
+        'GET /api/user/quota': { data: { used: 0, max: 10240 } },
+        'GET /api/user/me': { data: { id: 1, username: 'tester', isAdmin: false } },
+        'GET /api/items/recent': { data: {
+            folders: [],
+            files: [
+                { message_id: 'r1', name: 'photo.png', fileName: 'photo.png', type: 'file', size: 5, date: 1, mimetype: 'image/png' },
+                { message_id: 'r2', name: 'note.txt', fileName: 'note.txt', type: 'file', size: 5, date: 2, mimetype: 'text/plain' }
+            ]
+        } },
+        'GET /api/tags': { data: { tags: [] } },
+        'GET /api/file/presign/r1': { data: { success: true, supported: false } }
+    };
+    stubAxios(window, responses, calls);
+    window.confirm = () => true;
+    window.alert = (msg) => calls.push(['ALERT', msg]);
+    const opened = [];
+    window.open = (url) => { opened.push(url); return null; };
+
+    await tick(100);
+    window.eval(readPublic('manager.js'));
+    document.dispatchEvent(new window.Event('DOMContentLoaded'));
+    await tick(20);
+
+    const click = (el, init = {}) => el.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true, ...init }));
+    const dblclick = (el) => el.dispatchEvent(new window.MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+
+    click(document.getElementById('recentViewBtn'));
+    await tick(20);
+    const gridItems = () => [...document.querySelectorAll('#itemGrid .grid-item')];
+    assert.equal(gridItems().length, 2, '最近视图应渲染文件');
+
+    calls.length = 0;
+    click(gridItems()[0]);
+    dblclick(gridItems()[0]);
+    await tick(20);
+
+    // 图片：走单文件下载（后端记录访问）。不能去请求 /api/folder/*，那会把虚拟视图打回普通目录
+    assert.deepEqual(calls.filter(c => c[0] === 'GET' && /^\/api\/folder\//.test(c[1])).map(c => c[1]), [],
+        '虚拟视图里双击文件不应请求 /api/folder/*');
+    assert.ok(calls.some(c => c[0] === 'GET' && c[1] === '/api/file/presign/r1'), '应触发下载');
+    assert.ok(document.getElementById('breadcrumb').textContent.includes('最近访问'),
+        '仍应停留在“最近访问”视图');
+
+    // 文本文件：双击打开在线编辑器（编辑器读取文件时记录访问）
+    click(gridItems()[1]);
+    dblclick(gridItems()[1]);
+    await tick(20);
+    assert.deepEqual(opened.map(u => u.split('?')[0]), ['/editor.html'], '文本文件双击应打开在线编辑器');
+    assert.deepEqual(errors, [], errors.join('\n'));
+});
+
+// 回归：打包下载只压缩一层。
+// - 前端用 STORE（仅打包不压缩），因为 Cloudflare 会再压一次传输，且前端压缩大文件会卡死页面
+// - 旧模块 file-operations.js 未接线、且用 DEFLATE，与主实现分叉，不应再存在
+test('manager.js：打包下载使用 STORE（只打一层包），不再 DEFLATE', async () => {
+    const managerSource = readPublic('manager.js');
+    assert.match(managerSource, /compression:\s*"STORE"/, 'manager.js 的 JSZip 应使用 STORE');
+    assert.ok(!/compression:\s*"DEFLATE"/.test(managerSource), 'manager.js 不应再出现 DEFLATE');
+
+    assert.throws(() => readPublic('file-operations.js'),
+        /ENOENT/, '未接线的分叉模块 file-operations.js 应已删除');
+});

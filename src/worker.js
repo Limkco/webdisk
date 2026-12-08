@@ -17,15 +17,16 @@ import { logAudit, listAuditLogs, cleanupAuditLogs } from './audit.js';
 import { recordMetric, getMetrics, cleanupMetrics } from './metrics.js';
 import { generateSecret, verifyTotp, buildOtpAuthUri, generateBackupCodes, matchBackupCode } from './twofa.js';
 import { createWebDavHandler } from './webdav.js';
+import { DEPLOY_VERSION } from './version.js';
 
 const app = new Hono();
 
 // =================================================================================
 // [配置] 部署版本控制
 // =================================================================================
-// 修改此版本号并重新部署，会触发数据库自动迁移（建表 / 补列 / 建索引）
+// 版本号放在 src/version.js，不要从这里 export：Pages 入口的命名导出必须是 handler，
+// 否则打包出的 _worker.js 在 Cloudflare 上无法启动。
 // =================================================================================
-export const DEPLOY_VERSION = 'v1.2.0_20261203_tier12_features';
 
 // =================================================================================
 // 0. 辅助函数：处理 Pages 静态资源
@@ -182,6 +183,30 @@ function recordUsage(c, userId, metric, bytes = 0, count = 1) {
     const db = c.get('db');
     if (!db || !userId) return;
     c.executionCtx.waitUntil(recordMetric(db, userId, metric, { count, bytes }).catch(() => {}));
+}
+
+// 记录“最近访问”。所有会打开文件的入口都必须调用它（预览 / 下载 / 直链 / 在线编辑），
+// 否则只有点过“预览”的文件才会出现在“最近”视图里。
+// - 只负责 last_opened_at，下载用量仍由各路由自己按 Range 规则统计
+// - Range 分段请求（音视频拖动、断点续传）不算一次新的访问；bytes=0- 等同于完整读取
+// - 同一请求内对同一个文件只写一次
+function markOpened(c, file) {
+    const db = c.get('db');
+    const user = c.get('user');
+    if (!db || !user || !file || !file.message_id) return;
+    const range = c.req.header('range');
+    if (range && !/^bytes=0-\s*$/.test(range)) return;
+
+    // 同一请求内对同一个文件只写一次
+    let opened = c.get('openedFiles');
+    if (!opened) {
+        opened = new Set();
+        c.set('openedFiles', opened);
+    }
+    if (opened.has(file.message_id)) return;
+    opened.add(file.message_id);
+
+    c.executionCtx.waitUntil(data.markFileOpened(db, file.message_id, user.id).catch(() => {}));
 }
 
 // 静态资源路径：带扩展名、且不属于 API / WebDAV / 分享 / 下载等动态路由
@@ -1519,7 +1544,13 @@ app.get('/download/proxy/:messageId', async (c) => {
         if (!range || /^bytes=0-\s*$/.test(range)) {
             recordUsage(c, user.id, 'download', Number(fileToDownload.size) || 0);
         }
-        return await sendFile(c, fileToDownload, { userId: user.id });
+        const response = await sendFile(c, fileToDownload, { userId: user.id });
+        // 下载同样算“打开过”：双击文件、在线编辑器加载走的就是这个路由。
+        // 用户每次点击都应把它排到“最近”最前面，所以这里不做时间去重
+        // （同一请求内重复调用由 markOpened 自己保证只写一次）。
+        // 放在 sendFile 之后：存储出错（500）时不该把失败算成一次访问。
+        markOpened(c, fileToDownload);
+        return response;
     } catch (e) {
         console.error('Download failed:', e);
         return c.text('下载失败', 500);
@@ -1540,8 +1571,9 @@ app.get('/api/file/preview/:messageId', async (c) => {
     }
 
     try {
-        c.executionCtx.waitUntil(data.markFileOpened(db, file.message_id, user.id).catch(() => {}));
-        return await sendFile(c, file, { inline: true, userId: user.id, cacheControl: 'private, max-age=300' });
+        const response = await sendFile(c, file, { inline: true, userId: user.id, cacheControl: 'private, max-age=300' });
+        markOpened(c, file);
+        return response;
     } catch (e) {
         console.error('Preview failed:', e);
         return c.text('预览失败', 500);
@@ -2153,15 +2185,31 @@ app.get('/api/file/presign/:messageId', async (c) => {
             contentType: file.mimetype
         });
         // 直链下载不经过 Worker，只能在生成链接时计数；
-        // 同一文件 60 秒内只计一次，避免重试 / 重复点击把用量刷高
+        // 同一文件 60 秒内只计一次用量，避免重试 / 重复点击把用量刷高。
+        // 但“最近访问”必须每次点击都记（用户点了下载就该出现在“最近”里），
+        // 所以两者用不同的去重口径。
         const kv = c.env.CONFIG_KV;
         const dedupeKey = `presign_counted:${user.id}:${file.message_id}`;
         let alreadyCounted = false;
         if (kv) {
-            alreadyCounted = !!(await kv.get(dedupeKey));
-            if (!alreadyCounted) await kv.put(dedupeKey, '1', { expirationTtl: 60 });
+            // 本地 miniflare / 无 KV 的部署也要能正常计数
+            let cached = null;
+            try {
+                cached = await kv.get(dedupeKey);
+            } catch (e) {
+                cached = null;
+            }
+            alreadyCounted = !!cached;
+            if (!alreadyCounted) {
+                try {
+                    await kv.put(dedupeKey, '1', { expirationTtl: 60 });
+                } catch (e) {
+                    // KV 写入失败时仍然计数
+                }
+            }
         }
         if (!alreadyCounted) recordUsage(c, user.id, 'download', Number(file.size) || 0);
+        markOpened(c, file);
         return c.json({ success: true, supported: true, url, expiresIn: 3600 });
     } catch (e) {
         return c.json({ success: false, message: '生成直链失败: ' + e.message }, 500);

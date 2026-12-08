@@ -1520,8 +1520,14 @@ export async function setItemMeta(db, itemType, itemId, { starred, tags } = {}, 
     throw new Error('类型错误');
 }
 
+// 记录一次“最近访问”（files.last_opened_at）。
+// 只允许更新当前用户自己的记录；返回值仅供调试/日志使用。
 export async function markFileOpened(db, messageId, userId) {
-    await db.run(`UPDATE files SET last_opened_at = ? WHERE message_id = ? AND user_id = ?`, [Date.now(), String(messageId), userId]);
+    const result = await db.run(
+        'UPDATE files SET last_opened_at = ? WHERE message_id = ? AND user_id = ?',
+        [Date.now(), String(messageId), userId]
+    );
+    return { updated: !!(result && result.meta && result.meta.changes > 0) };
 }
 
 // 计算“每个目录的整条路径是否被加密 / 是否已删除”的公共 CTE。

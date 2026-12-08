@@ -2,7 +2,10 @@
 
 可以直接通过 Cloudflare 网页控制台完成部署。这种方式非常直观，适合手动发布。
 # 支持webdav/S3/telegram,打造属于自己的专属网盘。
-## 受限于Cloudflare的内存和CPU的限制，文件夹下载由浏览器端打包（JSZip）；公开分享的文件夹则由服务端流式输出 ZIP。
+## 受限于Cloudflare的内存和CPU的限制，文件夹下载由浏览器端打包（JSZip，STORE 模式只打包不压缩）；公开分享的文件夹则由服务端流式输出 ZIP。
+
+> **构建产物只有一层 zip**：GitHub Actions 会生成 `webdisk-pages.zip`（`build-output/` 目录内容，即 `public/` + 构建出的 `_worker.js`），
+> 上传 artifact 时设置 `compression-level: 0`，下载到的就是可直接拖进 Cloudflare Pages 的压缩包，不会再套一层。
 ### 1. 准备工作
     * 登录 Cloudflare Dashboard。
     * 在左侧菜单 Workers & Pages-> KV 中，创建一个命名空间（建议命名：netdrv-kv）。
@@ -137,6 +140,8 @@ UPDATE folders SET password = NULL WHERE id = 文件夹ID
 
 **文件管理**
 * 收藏、标签、最近打开、批量重命名（前后缀 / 查找替换 / 序号）、Shift 范围选择、`Ctrl+A` / `Delete` / `F2` / `Esc` 快捷键。
+* “最近”视图记录的是：**预览、下载、S3 直链下载、在线编辑器打开**（WebDAV 挂载的读取不计），按最后访问时间倒序；
+  拖动进度条这类 Range 分段请求不计，从编辑器保存也不会把文件顶到最前（只有真正“打开/下载”才算一次访问）。
 * 历史版本：覆盖上传或在线保存时自动归档，最多保留最近 10 个，可下载、恢复或删除。
 
 **账号与安全**
