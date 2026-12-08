@@ -10,7 +10,7 @@
   },
   "scripts": {
     "setup": "node setup.js",
-    "build": "esbuild src/worker.js --bundle --outfile=public/_worker.js --format=esm --platform=node --target=esnext --external:__STATIC_CONTENT_MANIFEST",
+    "build": "esbuild src/worker.js --bundle --outfile=public/_worker.js --format=esm --platform=node --target=esnext --external:__STATIC_CONTENT_MANIFEST && node scripts/check-worker-exports.mjs",
     "deploy": "npm run build && wrangler pages deploy public",
     "dev": "npm run build && wrangler pages dev public",
     "start": "npm run dev",

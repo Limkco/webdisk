@@ -3,7 +3,8 @@ import http from 'node:http';
 import bcrypt from 'bcryptjs';
 
 import Database from '../../src/database.js';
-import worker, { DEPLOY_VERSION } from '../../src/worker.js';
+import worker from '../../src/worker.js';
+import { DEPLOY_VERSION } from '../../src/version.js';
 import { initCrypto, encrypt } from '../../src/crypto.js';
 import { invalidateConfigCache } from '../../src/config.js';
 import { createSqliteD1 } from './sqlite-d1.mjs';

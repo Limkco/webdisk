@@ -803,15 +803,34 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function handleItemDblClick(item) {
         if(isTrashMode) return;
-        if (item.type === 'folder') { loadFolder(item.encrypted_id); } 
-        else { 
-            TaskManager.show('正在请求下载...', 'fas fa-download');
-            setTimeout(() => TaskManager.success('下载已开始'), 2000);
+        if (item.type === 'folder') { loadFolder(item.encrypted_id); }
+        else {
             const ext = item.name ? item.name.split('.').pop().toLowerCase() : '';
             if (['txt', 'md', 'js', 'html', 'css', 'json', 'xml', 'py', 'java', 'c', 'cpp', 'h', 'log', 'ini', 'conf'].includes(ext)) {
-                 window.open(`/editor.html?id=${item.message_id}&name=${encodeURIComponent(item.name)}`, '_blank');
-            } else { downloadSingleFile(item); }
+                TaskManager.show('正在打开编辑器...', 'fas fa-edit');
+                setTimeout(() => TaskManager.success('已打开'), 2000);
+                window.open(`/editor.html?id=${item.message_id}&name=${encodeURIComponent(item.name)}`, '_blank');
+            } else {
+                TaskManager.show('正在请求下载...', 'fas fa-download');
+                setTimeout(() => TaskManager.success('下载已开始'), 2000);
+                // 普通目录和虚拟视图（收藏 / 最近 / 标签）都走同一套下载逻辑，
+                // 后端在下载响应里记录“最近访问”
+                downloadSingleFile(item);
+                scheduleVirtualViewRefresh();
+            }
         }
+    }
+
+    // 在收藏 / 最近 / 标签视图里打开文件后，列表顺序和时间会变：
+    // 等后端写完 last_opened_at 再刷新一次（普通目录视图无需处理）
+    function scheduleVirtualViewRefresh(delay = 1200) {
+        if (!virtualView) return;
+        const { kind, tag } = virtualView;
+        setTimeout(() => {
+            if (virtualView && virtualView.kind === kind && (!tag || virtualView.tag === tag)) {
+                loadVirtualView(kind, tag);
+            }
+        }, delay);
     }
 
     // --- 事件绑定区 ---
@@ -1043,6 +1062,8 @@ document.addEventListener('DOMContentLoaded', () => {
             TaskManager.show('正在请求下载...', 'fas fa-download');
             setTimeout(() => TaskManager.success('下载已开始'), 1500);
             downloadSingleFile(item);
+            // 下载响应里会记录最近访问：停一会儿再刷新，避免读到写入前的旧数据
+            scheduleVirtualViewRefresh();
             return;
         }
 
