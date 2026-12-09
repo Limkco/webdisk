@@ -1049,7 +1049,7 @@ function bootstrapPage({ mode = 'form', password = '', error = '', setupTokenReq
     const title = mode === 'done' ? '系统已初始化' : '初始化网盘';
     const passwordBlock = password
         ? `<p class="pw">账号：<b>admin</b><br>密码：<code id="pw">${escapeHtml(password)}</code></p>
-           <p class="hint"><b>请先复制保存</b>（12 位随机串，刷新页面后不会再显示同一个密码）。</p>
+           <p class="hint"><b>请先复制保存</b>（自动生成的随机串刷新后不会显示；忘了可随时在本页重置）。</p>
            <p class="hint">忘了也不要紧：随时回到本页，填「当前密码」或 SETUP_TOKEN 就能再重置一次。</p>`
         : mode === 'done'
             ? '<p class="hint">管理员已存在。用你的密码登录；忘了就在下面重置。</p>'
