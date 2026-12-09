@@ -1045,43 +1045,48 @@ async function findAdmin(db) {
     return await db.get('SELECT id FROM users WHERE is_admin = 1 LIMIT 1');
 }
 
-function bootstrapPage({ mode = 'done', password = '', error = '', setupTokenRequired = false, resetAvailable = false }) {
-    const title = mode === 'done' ? (password ? '✅ 初始化完成' : '系统已初始化') : '需要初始化';
+function bootstrapPage({ mode = 'form', password = '', error = '', setupTokenRequired = false, status = null }) {
+    const title = mode === 'done' ? '系统已初始化' : '初始化网盘';
     const passwordBlock = password
         ? `<p class="pw">账号：<b>admin</b><br>密码：<code id="pw">${escapeHtml(password)}</code></p>
-           <p class="hint">这个密码只显示这一次，请立即保存；登录后可在个人设置里修改。</p>`
+           <p class="hint"><b>请先复制保存</b>（12 位随机串，刷新页面后不会再显示同一个密码）。</p>
+           <p class="hint">忘了也不要紧：随时回到本页，填「当前密码」或 SETUP_TOKEN 就能再重置一次。</p>`
         : mode === 'done'
-            ? '<p class="hint">管理员已存在，直接登录即可。</p>'
-            : '<p class="hint">填写初始管理员密码（留空则自动生成随机密码）。</p>';
+            ? '<p class="hint">管理员已存在。用你的密码登录；忘了就在下面重置。</p>'
+            : '<p class="hint">填一个初始密码（留空则自动生成随机密码）。<b>点提交后密码会显示在本页</b>。</p>';
     const tokenField = setupTokenRequired
         ? '<label>SETUP_TOKEN<input name="token" placeholder="部署时设置的 SETUP_TOKEN" autocomplete="off"></label>'
         : '';
-    const lostHint = !password && mode === 'done' && !resetAvailable
-        ? '<p class="hint">忘记密码：登录后在管理后台重置；或部署时配置 SETUP_TOKEN 后访问 /setup?token=… 重置初始密码。</p>'
-        : '';
-    const resetForm = resetAvailable
-        ? `<details style="margin-top:18px">
+    const actions = mode === 'done'
+        ? `<a class="btn" href="/login">去登录</a>
+           <details style="margin-top:18px"${error ? ' open' : ''}>
              <summary class="hint" style="cursor:pointer">忘了 admin 密码？点这里重置</summary>
              <form method="POST" action="/setup">
-               <label>当前的 admin 密码<input name="currentPassword" type="password" autocomplete="current-password" placeholder="已丢密码时留空并在下方填 SETUP_TOKEN"></label>
+               <label>当前的 admin 密码<input name="currentPassword" type="password" autocomplete="current-password" placeholder="已彻底丢失时留空，改用 SETUP_TOKEN"></label>
                <label>SETUP_TOKEN（若部署时设置过）<input name="token" type="text" autocomplete="off"></label>
                <label>新的密码（留空自动生成）<input name="password" type="password" autocomplete="new-password"></label>
                <button class="btn secondary" type="submit">重置密码</button>
              </form>
            </details>`
-        : '';
-    const actions = mode === 'done'
-        ? `<a class="btn" href="/login">去登录</a>${resetForm}`
         : `<form method="POST" action="/setup">
              ${tokenField}
-             <label>初始管理员密码（可留空）<input name="password" type="password" autocomplete="new-password" placeholder="留空自动生成"></label>
-             <button type="submit">完成初始化</button>
+             <label>初始管理员密码（可留空自动生成）<input name="password" type="password" autocomplete="new-password" placeholder="至少 6 位，留空自动生成"></label>
+             <button type="submit">创建管理员并显示密码</button>
            </form>`;
+
+    const statusBlock = status
+        ? `<p class="hint" style="margin-top:22px;border-top:1px solid #eef2f7;padding-top:14px">
+             <b>状态</b>：管理员 ${status.adminCount ? `已存在（${status.adminCount} 个）` : '尚未创建'}；
+             D1 ${status.db ? '✓' : '✗'}；KV ${status.kv ? '✓' : '✗'}
+             ${status.initialPasswordEnv ? '；已通过 INITIAL_ADMIN_PASSWORD 指定密码' : ''}
+           </p>`
+        : '';
+
     return renderPage(`${title} · 网盘`, `<h1>${title}</h1>
 ${error ? `<p class="err">${escapeHtml(error)}</p>` : ''}
 ${passwordBlock}
-${lostHint}
-${actions}`);
+${actions}
+${statusBlock}`);
 }
 
 app.all('/setup', async (c) => {
@@ -1107,59 +1112,86 @@ app.all('/setup', async (c) => {
         }
 
         const existingAdmin = await findAdmin(db);
-        if (existingAdmin) {
-            // 已初始化：GET 幂等返回“已完成”；重置密码需要额外凭据（SETUP_TOKEN 或
-            // 原管理员密码），避免任何人 POST /setup 就接管实例。
-            if (!isPost) {
-                if (wantsHtml) return c.html(bootstrapPage({ mode: 'done', resetAvailable: true }), 200, BOOTSTRAP_FORM_HEADERS);
-                return c.text('系统已初始化。若需重置管理员密码，请登录后在管理后台操作，或删除 D1 中的 auth_tokens 记录。', 200);
+
+        // ---- GET：只展示状态，绝不创建任何东西 ----
+        // 注意：早期版本在这里会自动建号，导致「先打开一次页面」就把密码用掉了；
+        // 现在必须显式 POST 才会创建，避免链接预览/扫描器把初始化机会消耗掉。
+        if (!isPost) {
+            const adminCount = existingAdmin
+                ? ((await db.get('SELECT COUNT(*) AS n FROM users WHERE is_admin = 1'))?.n || 1)
+                : 0;
+            const status = {
+                adminCount,
+                db: !!c.env.DB,
+                kv: !!c.env.CONFIG_KV,
+                initialPasswordEnv: !!c.env.INITIAL_ADMIN_PASSWORD
+            };
+            if (wantsHtml) {
+                return c.html(bootstrapPage({ mode: existingAdmin ? 'done' : 'form', setupTokenRequired: !!setupToken, status }), 200, BOOTSTRAP_FORM_HEADERS);
             }
-            const adminRow = await db.get('SELECT id, password FROM users WHERE id = ?', [existingAdmin.id]);
-            const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : '';
-            const passwordProven = currentPassword && adminRow && bcrypt.compareSync(currentPassword, adminRow.password);
-            if (!setupToken && !passwordProven) {
-                if (!rateLimit(`setup-reset-denied:${clientIp(c)}`, 10, 60 * 60 * 1000)) {
-                    return c.text('尝试次数过多，请稍后再试', 429);
-                }
-                if (wantsHtml) {
-                    return c.html(bootstrapPage({
-                        mode: 'done',
-                        resetAvailable: true,
-                        error: '重置密码需要 SETUP_TOKEN，或输入当前管理员密码。'
-                    }), 403, BOOTSTRAP_FORM_HEADERS);
-                }
-                return c.text('系统已初始化，无法通过 /setup 重置密码。请登录后在管理后台操作，或在 D1 中执行 DELETE FROM auth_tokens 后重新登录。', 403);
-            }
-            if (!rateLimit(`setup-reset:${clientIp(c)}`, 5, 60 * 60 * 1000)) {
-                return c.text('尝试次数过多，请稍后再试', 429);
-            }
-            const requestedNew = typeof body.password === 'string' ? body.password : '';
-            const resetPassword = c.env.INITIAL_ADMIN_PASSWORD
-                || (requestedNew.length >= 6 ? requestedNew : crypto.randomUUID().replace(/-/g, '').slice(0, 16));
-            await db.run('UPDATE users SET password = ? WHERE id = ?', [bcrypt.hashSync(resetPassword, 10), existingAdmin.id]);
-            await db.run('DELETE FROM auth_tokens WHERE user_id = ?', [existingAdmin.id]);
-            if (wantsHtml) return c.html(bootstrapPage({ mode: 'done', password: resetPassword }), 200, BOOTSTRAP_FORM_HEADERS);
-            return c.text(`✅ 已重置管理员密码：${resetPassword}`, 200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+            return c.json({
+                initialized: !!existingAdmin,
+                adminCount,
+                db: status.db,
+                kv: status.kv,
+                setupTokenRequired: !!setupToken,
+                hint: existingAdmin
+                    ? '已初始化。POST /setup 时带上 currentPassword 或 token 可重置密码。'
+                    : 'POST /setup 创建管理员，响应里会给出一次性密码。'
+            }, 200, { 'Cache-Control': 'no-store' });
         }
 
-        if (!rateLimit(`setup:${clientIp(c)}`, 5, 60 * 60 * 1000)) {
+        if (!rateLimit(`setup:${clientIp(c)}`, 10, 60 * 60 * 1000)) {
             return c.text('尝试次数过多，请稍后再试', 429);
         }
 
-        const requestedPassword = isPost && typeof body.password === 'string' ? body.password : '';
-        const initialPassword = c.env.INITIAL_ADMIN_PASSWORD
-            || (requestedPassword.length >= 6 ? requestedPassword : crypto.randomUUID().replace(/-/g, '').slice(0, 16));
+        // ---- POST：初始化 / 重置 ----
+        const requestedPassword = typeof body.password === 'string' ? body.password : '';
 
-        const newUser = await data.createUser(db, 'admin', bcrypt.hashSync(initialPassword, 10));
-        await data.createFolder(db, '/', null, newUser.id);
-        await db.run('UPDATE users SET is_admin = 1 WHERE id = ?', [newUser.id]);
+        if (!existingAdmin) {
+            const initialPassword = c.env.INITIAL_ADMIN_PASSWORD
+                || (requestedPassword.length >= 6 ? requestedPassword : crypto.randomUUID().replace(/-/g, '').slice(0, 16));
 
-        // 浏览器首次访问 /setup 直接给一张带密码的页面（不用再记命令），脚本访问仍返回纯文本
-        const plain = `✅ 初始化成功\n\n账号: admin\n密码: ${initialPassword}\n\n请立即登录并修改密码。此页面在管理员创建后将自动失效。`;
-        if (wantsHtml) {
-            return c.html(bootstrapPage({ mode: 'done', password: initialPassword, resetAvailable: !!setupToken }), 200, BOOTSTRAP_FORM_HEADERS);
+            const newUser = await data.createUser(db, 'admin', bcrypt.hashSync(initialPassword, 10));
+            await data.createFolder(db, '/', null, newUser.id);
+            await db.run('UPDATE users SET is_admin = 1 WHERE id = ?', [newUser.id]);
+
+            const plain = `✅ 初始化成功\n\n账号: admin\n密码: ${initialPassword}\n\n请立即登录并修改密码（重新访问 /setup 也可以重新生成）。`;
+            if (wantsHtml) {
+                return c.html(bootstrapPage({ mode: 'done', password: initialPassword }), 200, BOOTSTRAP_FORM_HEADERS);
+            }
+            return c.text(plain, 200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
         }
-        return c.text(plain, 200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+
+        // 已初始化：重置需要凭据（原密码或 SETUP_TOKEN），避免任何人 POST 就接管
+        const adminRow = await db.get('SELECT id, password FROM users WHERE id = ?', [existingAdmin.id]);
+        const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : '';
+        const passwordProven = currentPassword && adminRow && bcrypt.compareSync(currentPassword, adminRow.password);
+        if (!setupToken && !passwordProven) {
+            if (!rateLimit(`setup-reset-denied:${clientIp(c)}`, 10, 60 * 60 * 1000)) {
+                return c.text('尝试次数过多，请稍后再试', 429);
+            }
+            if (wantsHtml) {
+                return c.html(bootstrapPage({
+                    mode: 'done',
+                    error: '重置密码需要 SETUP_TOKEN，或输入当前管理员密码。'
+                }), 403, BOOTSTRAP_FORM_HEADERS);
+            }
+            return c.text('系统已初始化，无法通过 /setup 重置密码。请登录后在管理后台操作，或在 D1 中执行 DELETE FROM auth_tokens 后重新登录。', 403);
+        }
+        if (!rateLimit(`setup-reset:${clientIp(c)}`, 5, 60 * 60 * 1000)) {
+            return c.text('尝试次数过多，请稍后再试', 429);
+        }
+
+        const resetPassword = c.env.INITIAL_ADMIN_PASSWORD
+            || (requestedPassword.length >= 6 ? requestedPassword : crypto.randomUUID().replace(/-/g, '').slice(0, 16));
+        await db.run('UPDATE users SET password = ? WHERE id = ?', [bcrypt.hashSync(resetPassword, 10), existingAdmin.id]);
+        await db.run('DELETE FROM auth_tokens WHERE user_id = ?', [existingAdmin.id]);
+
+        if (wantsHtml) {
+            return c.html(bootstrapPage({ mode: 'done', password: resetPassword }), 200, BOOTSTRAP_FORM_HEADERS);
+        }
+        return c.text(`✅ 已重置管理员密码：${resetPassword}`, 200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
     } catch (e) {
         console.error('Setup failed:', e);
         return c.text('初始化失败，请检查数据库绑定与日志。', 500);

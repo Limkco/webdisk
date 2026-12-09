@@ -26,15 +26,38 @@ npm run deploy:pages                # = node scripts/deploy-pages.mjs
 `CF_BRANCH`（默认 `main`）、`SESSION_SECRET`（不设也行）。
 
 部署完成后直接打开 `https://<项目名>.pages.dev/`：没初始化时会自动跳到 `/setup`，
-点一下按钮就创建好管理员（表结构由 `/setup` 自动建，**不需要迁移命令、不需要环境变量**），
-页面会显示一次性的 admin 密码，登录即可用。
+点一下「创建管理员并显示密码」就建好（表结构由 `/setup` 自动建，**不需要迁移命令、不需要环境变量**），
+页面上会显示 16 位随机密码，登录即可用。
+
+### 初始管理员密码是怎么回事
+
+**没有默认密码**（代码里没有硬编码口令）。`/setup` 现在是「无副作用」的：
+
+* **GET**（随便打开/刷新/被链接预览或扫描器访问）只显示表单，**不会创建账号**——
+  不会出现「不知道谁先访问了一次，密码被消耗掉」的情况。
+* **POST**（点按钮）才会建号并给出密码；表单里填了就用你填的。
+* 想自己指定：部署时设 `INITIAL_ADMIN_PASSWORD`，优先级最高。
+
+**忘了密码不用慌**：`/setup` 页面任何时候都能看到「忘了 admin 密码？点这里重置」，
+填**当前密码**或 `SETUP_TOKEN` 换个新的（留空则再随机生成一个，直接显示）。
+
+两者都丢了：在 D1 控制台执行
+
+```sql
+UPDATE users SET password = '$2a$10$KgtZ.y6HUmQBTRUA0FVKqO5s0esptlR5HupHYvgh.H.g7gpDkPDl.' WHERE username = 'admin'
+```
+
+把密码重置成 `admin`，登录后立刻改掉。
+
+> 排查用：`GET /setup` 带 `Accept: application/json` 返回
+> `{"initialized":true,"adminCount":1,"db":true,"kv":true,...}`，能快速确认初始化状态与绑定。
 
 ### 完全不设任何变量也不影响启动
 
 | 变量 | 不设置时的行为 |
 | --- | --- |
 | `SESSION_SECRET` | 首次请求自动生成 24 字节随机密钥并存入 `CONFIG_KV`（跨 isolate 复用，重启不失效）。想自己掌控密钥时再用 `wrangler pages secret put SESSION_SECRET` 覆盖。 |
-| `INITIAL_ADMIN_PASSWORD` | `/setup` 随机生成 16 位密码并显示在页面上，“重置初始密码”可再生成一个。 |
+| `INITIAL_ADMIN_PASSWORD` | `/setup` 随机生成 16 位密码并显示在页面上；随时可回 `/setup` 凭当前密码或 `SETUP_TOKEN` 再生成一个。 |
 | `SETUP_TOKEN` | 不设置时 `/setup` 只对“尚未初始化”的实例有效；已初始化后重置密码需要它或当前 admin 密码（见下文）。 |
 
 ### 为什么不再需要 `nodejs_compat`
