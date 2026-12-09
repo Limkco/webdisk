@@ -238,6 +238,42 @@
     </div>
 
     <div class="section">
+        <h3><i class="fas fa-toggle-on"></i> 记录类功能</h3>
+        <p style="font-size:0.85rem; color:#666; margin-top:0;">
+            默认全部关闭：关闭时不记录、不写数据库，也不展示历史。<b>关闭会同时清空该功能已保存的历史数据</b>（不可恢复）。
+        </p>
+        <table class="data-table" style="margin-bottom:6px;">
+            <thead><tr><th style="width:44%;">功能</th><th>状态</th><th style="width:26%;">操作</th></tr></thead>
+            <tbody>
+                <tr>
+                    <td><b>审计日志</b><br><span style="font-size:0.8rem;color:#888;">管理面板里看到全站操作事件（登录、分享、删除等）</span></td>
+                    <td id="recordingState-auditLogEnabled" style="font-size:0.85rem;">读取中…</td>
+                    <td><label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+                        <input type="checkbox" id="recording-auditLogEnabled" data-action="toggleRecording" data-arg="auditLogEnabled" data-event="change"> 开启
+                    </label></td>
+                </tr>
+                <tr>
+                    <td><b>操作记录</b><br><span style="font-size:0.8rem;color:#888;">普通用户在主界面「账户与安全 → 操作记录」里看自己的操作</span></td>
+                    <td id="recordingState-operationLogEnabled" style="font-size:0.85rem;">读取中…</td>
+                    <td><label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+                        <input type="checkbox" id="recording-operationLogEnabled" data-action="toggleRecording" data-arg="operationLogEnabled" data-event="change"> 开启
+                    </label></td>
+                </tr>
+                <tr>
+                    <td><b>用量统计</b><br><span style="font-size:0.8rem;color:#888;">按天累计上传 / 下载 / 分享下载次数与字节数</span></td>
+                    <td id="recordingState-metricsEnabled" style="font-size:0.85rem;">读取中…</td>
+                    <td><label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+                        <input type="checkbox" id="recording-metricsEnabled" data-action="toggleRecording" data-arg="metricsEnabled" data-event="change"> 开启
+                    </label></td>
+                </tr>
+            </tbody>
+        </table>
+        <p style="font-size:0.8rem;color:#888;margin:0;">
+            「登录会话」（设备 / IP / 登录时间）不在此列：它属于登录凭证本身，关掉会导致所有人都无法登录，因此始终开启。
+        </p>
+    </div>
+
+    <div class="section">
         <h3><i class="fas fa-user-plus"></i> 注册与邀请码</h3>
 
         <div class="form-group" style="margin-bottom:14px;">

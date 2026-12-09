@@ -12,8 +12,18 @@ const DEFAULT_CONFIG = () => ({
     storageMode: '',
     s3: {},
     webdav: {},
-    telegram: {}
+    telegram: {},
+    // 记录类功能开关，默认全部关闭（不记录、不写库）。
+    // 关闭时会顺手清掉该功能的历史数据，避免库里留着一堆“已经不需要”的行。
+    // 说明：审计日志与操作记录写的是同一张 audit_logs 表——任一方开启就会写入，
+    //       两个视图各自受自己的开关控制；只有两个都关闭时才停止写入并清空历史。
+    auditLogEnabled: false,      // 管理员「审计日志」（全站事件）
+    operationLogEnabled: false,  // 用户「操作记录」（自己的操作）
+    metricsEnabled: false        // 用量统计（metrics_daily）
 });
+
+// 允许通过管理面板切换的记录类开关
+export const RECORDING_FLAGS = ['auditLogEnabled', 'operationLogEnabled', 'metricsEnabled'];
 
 let globalConfigCache = null;
 let globalConfigExpiresAt = 0;
@@ -64,6 +74,24 @@ export default class ConfigManager {
         })();
 
         return inflightLoad;
+    }
+
+    // 只把传入的键写入 KV，不把 isolate 内存缓存里的旧值一起回写。
+    // 供管理面板的开关类设置使用：多 isolate 部署时，缓存可能落后于 KV，
+    // 用 save() 会把旧配置整体覆盖回去。
+    async patch(fields) {
+        let stored = null;
+        try {
+            stored = await this.kv.get('config', { type: 'json' });
+        } catch (e) {
+            console.warn('Config Patch Load Error:', e);
+        }
+        const updated = { ...(stored && typeof stored === 'object' ? stored : {}), ...fields };
+        await this.kv.put('config', JSON.stringify(updated));
+
+        globalConfigCache = normalizeCacheEntry(updated);
+        globalConfigExpiresAt = Date.now() + CONFIG_CACHE_TTL;
+        return updated;
     }
 
     async save(newConfig) {

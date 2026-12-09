@@ -8,7 +8,8 @@ import { createTestApp, startFakeWebDAV } from './helpers/test-app.mjs';
 async function setup(t) {
     const webdav = await startFakeWebDAV();
     t.after(() => webdav.server.close());
-    const app = await createTestApp({ config: { storageMode: 'webdav', webdav: { endpoint: webdav.endpoint } } });
+    // 记录类开关默认关闭，这里显式打开才能断言用量写入
+    const app = await createTestApp({ config: { storageMode: 'webdav', webdav: { endpoint: webdav.endpoint }, metricsEnabled: true } });
     t.after(() => app.d1.close());
 
     await app.upload([{ name: 'root.txt', content: 'root-file' }]);

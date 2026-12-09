@@ -337,7 +337,14 @@ test('审计日志与用量统计', async (t) => {
     const webdav = await startFakeWebDAV();
     t.after(() => webdav.server.close());
     const app = await createTestApp({
-        config: { storageMode: 'webdav', webdav: { endpoint: webdav.endpoint } },
+        // 记录类开关默认关闭，这里显式打开才能断言写入
+        config: {
+            storageMode: 'webdav',
+            webdav: { endpoint: webdav.endpoint },
+            auditLogEnabled: true,
+            operationLogEnabled: true,
+            metricsEnabled: true
+        },
         users: [
             { username: 'admin', password: 'password123', isAdmin: true, session: 'admin-token' },
             { username: 'plain', password: 'password123', session: 'plain-token' }

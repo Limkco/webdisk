@@ -19,7 +19,8 @@ const challengeOf = (html) => /name="challenge" value="([^"]+)"/.exec(html)[1];
 async function setup(t, options = {}) {
     const webdav = await startFakeWebDAV();
     t.after(() => webdav.server.close());
-    const app = await createTestApp({ config: { storageMode: 'webdav', webdav: { endpoint: webdav.endpoint } }, ...options });
+    // 记录类开关默认关闭，这里显式打开才能断言用量写入
+    const app = await createTestApp({ config: { storageMode: 'webdav', webdav: { endpoint: webdav.endpoint }, metricsEnabled: true }, ...options });
     t.after(() => app.d1.close());
     const account = app.accounts.tester;
     const idOf = (name) => app.d1.query(`SELECT CAST(message_id AS TEXT) AS message_id FROM files WHERE fileName = ?`, [name])[0].message_id;

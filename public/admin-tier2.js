@@ -135,6 +135,70 @@
     }
 
     // ---------------------------------------------------------------------
+    // 记录类功能开关：审计日志 / 操作记录 / 用量统计，默认全部关闭。
+    // 关闭时会清空对应的历史数据，因此每次切换都先二次确认。
+    // ---------------------------------------------------------------------
+    const RECORDING_LABELS = {
+        auditLogEnabled: '审计日志',
+        operationLogEnabled: '操作记录',
+        metricsEnabled: '用量统计'
+    };
+
+    function setRecordingRow(flag, enabled, counts) {
+        const box = document.getElementById('recording-' + flag);
+        if (box) box.checked = !!enabled;
+        const cell = document.getElementById('recordingState-' + flag);
+        if (!cell) return;
+        let text = enabled ? '<span style="color:#28a745;">已开启</span>' : '<span style="color:#999;">已关闭</span>';
+        if (counts) {
+            if (flag === 'metricsEnabled') text += `　现存 ${counts.metricsRows || 0} 行统计`;
+            else text += `　现存 ${counts.auditLogs || 0} 条记录`;
+        }
+        cell.innerHTML = text;
+    }
+
+    async function loadRecordingSwitches() {
+        try {
+            const res = await axios.get('/api/admin/recording');
+            for (const flag of Object.keys(RECORDING_LABELS)) {
+                setRecordingRow(flag, res.data[flag], res.data.counts);
+            }
+        } catch (e) {
+            for (const flag of Object.keys(RECORDING_LABELS)) {
+                const cell = document.getElementById('recordingState-' + flag);
+                if (cell) cell.textContent = '读取失败：' + (e.response?.data?.message || e.message);
+            }
+        }
+    }
+
+    // 事件委托只传一个参数（data-arg），勾选态从复选框自身读取
+    async function toggleRecording(flag) {
+        if (!RECORDING_LABELS[flag]) return;
+        const box = document.getElementById('recording-' + flag);
+        const target = !!box?.checked;
+        const label = RECORDING_LABELS[flag];
+
+        if (!target && !confirm(`关闭「${label}」后会立即清空已保存的历史数据，且无法恢复。确定关闭吗？`)) {
+            if (box) box.checked = true;
+            return;
+        }
+
+        try {
+            const res = await axios.post('/api/admin/recording', { flag, enabled: target });
+            setRecordingRow(flag, res.data[flag], null);
+            // 共用的 audit_logs 表可能被另一个开关影响，重新读一遍状态与行数
+            await loadRecordingSwitches();
+            const purged = res.data.purgedRows || 0;
+            showMsg(target
+                ? `已开启「${label}」`
+                : `已关闭「${label}」${purged ? `，清空了 ${purged} 行历史数据` : ''}`);
+        } catch (e) {
+            if (box) box.checked = !target;
+            showMsg('保存失败: ' + (e.response?.data?.message || e.message), 'error');
+        }
+    }
+
+    // ---------------------------------------------------------------------
     // 开放注册开关（默认关闭）。在管理面板里点一下即刻生效，不用改环境变量、不用重部署。
     // ---------------------------------------------------------------------
     async function loadRegistrationSwitch() {
