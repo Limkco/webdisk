@@ -110,6 +110,7 @@
             await loadUsers();
 
             // 第二梯队功能
+            if (typeof loadRegistrationSwitch === 'function') loadRegistrationSwitch();
             loadInvites();
             loadMetrics();
             loadAudit();

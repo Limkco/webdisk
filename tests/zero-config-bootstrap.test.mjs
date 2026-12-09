@@ -50,6 +50,13 @@ function call(env, path, init = {}, c = ctx()) {
     return worker.fetch(new Request(`${BASE}${path}`, { ...init, headers }), env, c);
 }
 
+// 新语义：GET /setup 只显示表单，必须 POST 才会创建管理员
+const createAdmin = (env, body = '') => call(env, '/setup', {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body
+});
+
 const originalLog = console.log;
 const originalWarn = console.warn;
 const originalError = console.error;
@@ -79,7 +86,7 @@ test('未配置 SESSION_SECRET 时生成的新密码可以真正登录', async (
     silence();
     t.after(restore);
 
-    const setup = await call(env, '/setup', { method: 'POST', body: new URLSearchParams({ password: 'my-password-123' }) });
+    const setup = await call(env, '/setup', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ password: 'my-password-123' }) });
     assert.equal(setup.status, 200);
     const html = await setup.text();
     assert.match(html, /my-password-123/, '页面应回显本次设置的初始密码');
@@ -88,6 +95,7 @@ test('未配置 SESSION_SECRET 时生成的新密码可以真正登录', async (
     const login = await call(env, '/login', {
         method: 'POST',
         redirect: 'manual',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
         body: new URLSearchParams({ username: 'admin', password: 'my-password-123' })
     });
     assert.equal(login.status, 302);
@@ -115,7 +123,7 @@ test('/ 在未初始化时重定向到 /setup，初始化后重定向到 /login'
     assert.equal(before.status, 302);
     assert.equal(before.headers.get('location'), '/setup');
 
-    const setup = await call(env, '/setup');
+    const setup = await createAdmin(env);
     assert.equal(setup.status, 200);
 
     const after = await call(env, '/', { redirect: 'manual' });
@@ -132,7 +140,7 @@ test('/setup 自动建表并创建 admin（无需迁移、无需环境变量）'
     silence();
     t.after(restore);
 
-    const res = await call(env, '/setup');
+    const res = await createAdmin(env);
     assert.equal(res.status, 200);
     const html = await res.text();
     assert.match(html, /admin/);
@@ -156,7 +164,7 @@ test('/setup 已初始化后 GET 幂等；没有凭据时不允许 POST 重置�
     silence();
     t.after(restore);
 
-    const first = await call(env, '/setup');
+    const first = await createAdmin(env);
     const password = /<code id="pw">([0-9a-f]{16})<\/code>/.exec(await first.text())?.[1];
 
     const again = await call(env, '/setup');
@@ -164,12 +172,13 @@ test('/setup 已初始化后 GET 幂等；没有凭据时不允许 POST 重置�
     assert.match(await again.text(), /系统已初始化/);
 
     // 无 SETUP_TOKEN 且不带原密码：不能接管已有实例
-    const denied = await call(env, '/setup', { method: 'POST' });
+    const denied = await createAdmin(env);
     assert.equal(denied.status, 403);
 
     // 密码错误同样拒绝
     const wrong = await call(env, '/setup', {
         method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
         body: new URLSearchParams({ currentPassword: 'not-the-password' })
     });
     assert.equal(wrong.status, 403);
@@ -177,12 +186,14 @@ test('/setup 已初始化后 GET 幂等；没有凭据时不允许 POST 重置�
     // 带上正确的当前密码：允许重置
     const ok = await call(env, '/setup', {
         method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
         body: new URLSearchParams({ currentPassword: password, password: 'brand-new-pass' })
     });
     assert.equal(ok.status, 200);
     const login = await call(env, '/login', {
         method: 'POST',
         redirect: 'manual',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
         body: new URLSearchParams({ username: 'admin', password: 'brand-new-pass' })
     });
     assert.equal(login.status, 302);
@@ -195,8 +206,16 @@ test('配置 SETUP_TOKEN 后可用 POST /setup 重置初始密码', async (t) =>
     silence();
     t.after(restore);
 
-    await call(env, '/setup?token=reset-me');
-    const reset = await call(env, '/setup?token=reset-me', { method: 'POST' });
+    await call(env, '/setup?token=reset-me', {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: ''
+    });
+    const reset = await call(env, '/setup?token=reset-me', {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: ''
+    });
     assert.equal(reset.status, 200);
     const password = /<code id="pw">([0-9a-f]{16})<\/code>/.exec(await reset.text())?.[1];
     assert.ok(password, '应展示新的随机密码');
@@ -204,6 +223,7 @@ test('配置 SETUP_TOKEN 后可用 POST /setup 重置初始密码', async (t) =>
     const login = await call(env, '/login', {
         method: 'POST',
         redirect: 'manual',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
         body: new URLSearchParams({ username: 'admin', password })
     });
     assert.equal(login.status, 302);
@@ -229,7 +249,11 @@ test('SETUP_TOKEN 生效时，/setup 需要带 token', async (t) => {
     const denied = await call(env, '/setup');
     assert.equal(denied.status, 403);
 
-    const allowed = await call(env, '/setup?token=let-me-in');
+    const allowed = await call(env, '/setup?token=let-me-in', {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: ''
+    });
     assert.equal(allowed.status, 200);
     assert.equal(d1.query('SELECT id FROM users WHERE is_admin = 1').length, 1);
 });
@@ -243,6 +267,7 @@ test('INITIAL_ADMIN_PASSWORD 优先于表单输入', async (t) => {
 
     const res = await call(env, '/setup', {
         method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
         body: new URLSearchParams({ password: 'from-form-123' })
     });
     assert.match(await res.text(), /from-env-123/);
@@ -289,4 +314,74 @@ test('只缺一个绑定时，页面只提示缺的那个', async (t) => {
     const html = await res.text();
     assert.match(html, /CONFIG_KV/);
     assert.match(html, /还差 1 个绑定/);
+});
+
+test('GET /setup 没有副作用：只打开页面不会消耗掉初始化机会', async (t) => {
+    const { d1, env } = await buildWorkerEnv();
+    t.after(() => d1.close());
+    silence();
+    t.after(restore);
+
+    // 模拟链接预览 / 扫描器连续访问
+    for (let i = 0; i < 3; i++) {
+        const res = await call(env, '/setup');
+        assert.equal(res.status, 200);
+        assert.match(await res.text(), /创建管理员并显示密码/, '仍然应该是创建表单');
+    }
+    assert.equal(d1.query('SELECT COUNT(*) AS n FROM users')[0].n, 0, 'GET 不应创建任何账号');
+
+    // 真正的初始化仍然可用，并且能拿到密码
+    const created = await createAdmin(env);
+    const password = /<code id="pw">([0-9a-f]{16})<\/code>/.exec(await created.text())?.[1];
+    assert.ok(password, 'POST 后必须给出密码');
+});
+
+test('忘了密码可以自助找回：GET 展示重置入口，带当前密码即可换新密码', async (t) => {
+    const { d1, env } = await buildWorkerEnv();
+    t.after(() => d1.close());
+    silence();
+    t.after(restore);
+
+    const created = await createAdmin(env);
+    const password = /<code id="pw">([0-9a-f]{16})<\/code>/.exec(await created.text())?.[1];
+
+    // 页面始终提供入口，并显示状态（管理员数 / 绑定情况）
+    const page = await call(env, '/setup');
+    const html = await page.text();
+    assert.match(html, /忘了 admin 密码/);
+    assert.match(html, /管理员 已存在（1 个）/);
+    assert.match(html, /D1 ✓/);
+
+    const reset = await call(env, '/setup', {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ currentPassword: password, password: 'recovered-pass' })
+    });
+    assert.equal(reset.status, 200);
+    assert.match(await reset.text(), /recovered-pass/);
+
+    const login = await call(env, '/login', {
+        method: 'POST',
+        redirect: 'manual',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ username: 'admin', password: 'recovered-pass' })
+    });
+    assert.equal(login.status, 302);
+});
+
+test('GET /setup 支持 JSON：返回初始化状态，方便排查', async (t) => {
+    const { d1, env } = await buildWorkerEnv();
+    t.after(() => d1.close());
+    silence();
+    t.after(restore);
+
+    const before = await (await call(env, '/setup', { headers: { accept: 'application/json' } })).json();
+    assert.equal(before.initialized, false);
+    assert.equal(before.db, true);
+    assert.equal(before.kv, true);
+
+    await createAdmin(env);
+    const after = await (await call(env, '/setup', { headers: { accept: 'application/json' } })).json();
+    assert.equal(after.initialized, true);
+    assert.equal(after.adminCount, 1);
 });

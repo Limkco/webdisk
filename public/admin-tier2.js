@@ -134,6 +134,53 @@
         }
     }
 
+    // ---------------------------------------------------------------------
+    // 开放注册开关（默认关闭）。在管理面板里点一下即刻生效，不用改环境变量、不用重部署。
+    // ---------------------------------------------------------------------
+    async function loadRegistrationSwitch() {
+        const box = document.getElementById('allowRegistration');
+        const hint = document.getElementById('registrationHint');
+        if (!box) return;
+        try {
+            const res = await axios.get('/api/admin/registration');
+            const open = !!res.data.allowRegistration;
+            box.checked = open;
+            updateRegistrationHint(open, res.data);
+        } catch (e) {
+            if (hint) hint.textContent = '读取注册设置失败：' + (e.response?.data?.message || e.message);
+        }
+    }
+
+    function updateRegistrationHint(open, extra = {}) {
+        const hint = document.getElementById('registrationHint');
+        if (!hint) return;
+        let text = open
+            ? '当前：开放 —— 任何人都可以注册账号。'
+            : '当前：关闭（默认）—— 新用户必须凭邀请码注册。';
+        if (!extra.explicit && extra.envDefault) {
+            text += '（当前值来自环境变量 ALLOW_REGISTRATION，保存后会以面板设置为准）';
+        }
+        hint.textContent = text;
+    }
+
+    async function toggleRegistration(checked) {
+        const box = document.getElementById('allowRegistration');
+        const target = typeof checked === 'boolean' ? checked : !!box?.checked;
+        if (target && !confirm('开放自由注册后，任何访问到本站的人都能注册账号。确定开放吗？')) {
+            if (box) box.checked = false;
+            return;
+        }
+        try {
+            const res = await axios.post('/api/admin/registration', { allowRegistration: target });
+            if (box) box.checked = !!res.data.allowRegistration;
+            updateRegistrationHint(!!res.data.allowRegistration, { explicit: true });
+            showMsg(target ? '已开放自由注册' : '已关闭自由注册');
+        } catch (e) {
+            if (box) box.checked = !target;
+            showMsg('保存失败: ' + (e.response?.data?.message || e.message), 'error');
+        }
+    }
+
     async function createInvite() {
         const maxUses = parseInt(document.getElementById('inviteMaxUses').value, 10);
         const expiresInDays = parseInt(document.getElementById('inviteExpiresDays').value, 10);
