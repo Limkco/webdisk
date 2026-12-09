@@ -4,7 +4,7 @@ import bcrypt from './bcrypt-random.js';
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
 
 import Database from './database.js';
-import ConfigManager from './config.js';
+import ConfigManager, { RECORDING_FLAGS } from './config.js';
 import * as data from './data.js';
 import * as shares from './shares.js';
 import * as versions from './versions.js';
@@ -213,15 +213,34 @@ async function archiveOrRecycle(c, db, oldFile, userId) {
     }
 }
 
-function audit(c, action, { userId = null, target = null, detail = null } = {}) {
+// 记录类开关（默认关闭）：见 src/config.js 的 RECORDING_FLAGS。
+// 审计日志与操作记录共用 audit_logs 表，任一方开启就保持写入；两个都关才停写。
+function auditEnabled(c) {
+    const config = c.get('config') || {};
+    return config.auditLogEnabled === true || config.operationLogEnabled === true;
+}
+
+function metricsEnabled(c) {
+    const config = c.get('config') || {};
+    return config.metricsEnabled === true;
+}
+
+// views 限定这条日志归哪个视图：只关掉其中一个开关时，不写「另一个视图看不到、却白占一行」的记录。
+// 例如关闭「审计日志」时，这条 resting 记录只对「操作记录」有意义 —— 而此刻恰好也要清空它。
+function audit(c, action, { userId = null, target = null, detail = null, views = null } = {}) {
     const db = c.get('db');
     if (!db) return;
+    const config = c.get('config') || {};
+    const allowed = views
+        ? views.some(view => config[view] === true)
+        : auditEnabled(c);
+    if (!allowed) return;
     c.executionCtx.waitUntil(logAudit(db, { userId, action, target, detail, ip: clientIp(c) }).catch(() => {}));
 }
 
 function recordUsage(c, userId, metric, bytes = 0, count = 1) {
     const db = c.get('db');
-    if (!db || !userId) return;
+    if (!db || !userId || !metricsEnabled(c)) return;
     c.executionCtx.waitUntil(recordMetric(db, userId, metric, { count, bytes }).catch(() => {}));
 }
 
@@ -2807,11 +2826,18 @@ app.post('/api/2fa/backup-codes', async (c) => {
 // ---- 个人用量 / 操作记录 ----
 app.get('/api/user/metrics', async (c) => {
     const days = parseInt(c.req.query('days'), 10) || 30;
+    if (!metricsEnabled(c)) {
+        return c.json({ series: [], disabled: true, message: '用量统计已在管理面板关闭' });
+    }
     return c.json({ series: await getMetrics(c.get('db'), { userId: c.get('user').id, days }) });
 });
 
 app.get('/api/user/audit', async (c) => {
     const limit = parseInt(c.req.query('limit'), 10) || 50;
+    const config = c.get('config') || {};
+    if (config.operationLogEnabled !== true) {
+        return c.json({ logs: [], disabled: true, message: '操作记录已在管理面板关闭' });
+    }
     return c.json({ logs: await listAuditLogs(c.get('db'), { userId: c.get('user').id, limit }) });
 });
 
@@ -2835,6 +2861,85 @@ app.get('/api/admin/storage-mode', adminMiddleware, async (c) => c.json({
     r2Bound: !!c.env.R2,
     presignSupported: c.get('config').storageMode === 's3'
 }));
+
+// 记录类开关（审计日志 / 操作记录 / 用量统计）：默认全部关闭。
+// 关闭时会顺手清空该功能的历史数据（用户明确要求「关闭即清空」）。
+// 注意：登录会话不在此列 —— 会话令牌是登录凭证，关掉会导致所有人都登录不了。
+const RECORDING_TABLES = {
+    auditLogEnabled: { table: 'audit_logs', label: '审计日志' },
+    operationLogEnabled: { table: 'audit_logs', label: '操作记录' },
+    metricsEnabled: { table: 'metrics_daily', label: '用量统计' }
+};
+
+function recordingState(config) {
+    const state = {};
+    for (const flag of RECORDING_FLAGS) state[flag] = config[flag] === true;
+    return state;
+}
+
+app.get('/api/admin/recording', adminMiddleware, async (c) => {
+    const db = c.get('db');
+    const config = c.get('config') || {};
+    const counts = {};
+    try {
+        counts.auditLogs = (await db.get('SELECT COUNT(*) AS n FROM audit_logs'))?.n || 0;
+        counts.metricsRows = (await db.get('SELECT COUNT(*) AS n FROM metrics_daily'))?.n || 0;
+        counts.sessions = (await db.get('SELECT COUNT(*) AS n FROM auth_tokens'))?.n || 0;
+    } catch (e) {
+        console.warn('读取记录类统计失败:', e.message);
+    }
+    return c.json({ ...recordingState(config), counts });
+});
+
+app.post('/api/admin/recording', adminMiddleware, async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    const flag = body.flag;
+    if (!RECORDING_FLAGS.includes(flag)) {
+        return c.json({ success: false, message: `未知的开关：${flag}` }, 400);
+    }
+    if (typeof body.enabled !== 'boolean') {
+        return c.json({ success: false, message: 'enabled 必须是布尔值' }, 400);
+    }
+
+    const config = c.get('config') || {};
+    const manager = c.get('configManager');
+    await manager.patch({ [flag]: body.enabled });
+
+    const db = c.get('db');
+    let purgedRows = 0;
+    let purgedTable = null;
+
+    if (!body.enabled) {
+        const target = RECORDING_TABLES[flag];
+        // audit_logs 由两个开关共用：只有两个都关闭时才清空，否则会误删另一个视图的数据
+        const stillNeeded = target.table === 'audit_logs'
+            && (flag === 'auditLogEnabled' ? config.operationLogEnabled : config.auditLogEnabled) === true;
+        if (!stillNeeded) {
+            try {
+                const result = await db.run(`DELETE FROM ${target.table}`);
+                purgedRows = result?.meta?.changes || 0;
+                purgedTable = target.table;
+            } catch (e) {
+                console.warn(`[${flag}] 清空历史失败:`, e.message);
+            }
+        }
+    }
+
+    // 这条操作日志只归属被切换的那个视图：
+    //   - 打开开关：视图现在开着，记一条
+    //   - 关闭开关：视图刚刚关掉，它自己看不到这条记录，而且紧接着要清空历史表，
+    //     因此不写（否则界面显示「已清空」，表里却立刻又多一行）
+    const after = { ...config, [flag]: body.enabled };
+    if (body.enabled) {
+        audit(c, 'recording_enable', {
+            userId: c.get('user').id,
+            target: flag,
+            views: [flag]
+        });
+    }
+
+    return c.json({ success: true, ...recordingState(after), purgedRows, purgedTable });
+});
 
 // 开放注册开关：默认关闭。改完立即生效（配置有 15s 进程内缓存，save 会主动失效）。
 app.get('/api/admin/registration', adminMiddleware, async (c) => {
@@ -3120,6 +3225,10 @@ app.post('/api/admin/delete-user', adminMiddleware, async (c) => {
 app.get('/api/admin/audit', adminMiddleware, async (c) => {
     const rawUserId = c.req.query('userId');
     const userId = rawUserId ? parseInt(rawUserId, 10) : null;
+    const config = c.get('config') || {};
+    if (config.auditLogEnabled !== true) {
+        return c.json({ logs: [], disabled: true, message: '审计日志已在管理面板关闭' });
+    }
     const logs = await listAuditLogs(c.get('db'), {
         userId: Number.isInteger(userId) ? userId : null,
         limit: parseInt(c.req.query('limit'), 10) || 100,
@@ -3133,6 +3242,9 @@ app.get('/api/admin/metrics', adminMiddleware, async (c) => {
     const days = parseInt(c.req.query('days'), 10) || 30;
     const rawUserId = c.req.query('userId');
     const userId = rawUserId ? parseInt(rawUserId, 10) : null;
+    if (!metricsEnabled(c)) {
+        return c.json({ series: [], users: [], disabled: true, message: '用量统计已在管理面板关闭' });
+    }
 
     const series = await getMetrics(c.get('db'), { userId: Number.isInteger(userId) ? userId : null, days });
     const users = await data.listAllUsersWithQuota(c.get('db'));

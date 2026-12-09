@@ -123,7 +123,8 @@ test('注册开关只对管理员开放，且拒绝非布尔值', async (t) => {
 });
 
 test('切换开关会写入审计日志', async (t) => {
-    const app = await createTestApp({});
+    // 审计默认关闭，显式打开后再验证「切换开关会留下审计」
+    const app = await createTestApp({ config: { auditLogEnabled: true } });
     t.after(() => app.d1.close());
 
     await app.json('/api/admin/registration', { allowRegistration: true });

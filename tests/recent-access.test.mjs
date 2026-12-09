@@ -9,9 +9,10 @@ import { createTestApp, startFakeWebDAV } from './helpers/test-app.mjs';
 async function setup(t, storageMode = 'webdav', extra = {}) {
     const webdav = await startFakeWebDAV();
     t.after(() => webdav.server.close());
+    // 记录类开关默认关闭，这里显式打开才能断言用量写入
     const config = storageMode === 'webdav'
-        ? { storageMode: 'webdav', webdav: { endpoint: webdav.endpoint }, ...extra }
-        : { storageMode, ...extra };
+        ? { storageMode: 'webdav', webdav: { endpoint: webdav.endpoint }, metricsEnabled: true, ...extra }
+        : { storageMode, metricsEnabled: true, ...extra };
     const app = await createTestApp({ config });
     t.after(() => app.d1.close());
     await app.upload([

@@ -2958,6 +2958,10 @@ document.addEventListener('keydown', (e) => {
     async function renderUsage(body) {
         try {
             const res = await axios.get('/api/user/metrics?days=14');
+            if (res.data.disabled) {
+                body.innerHTML = `<p class="section-note">${escapeHtml(res.data.message || '用量统计已关闭')}。需要查看请联系管理员在管理面板开启。</p>`;
+                return;
+            }
             const series = res.data.series || [];
             const totals = series.reduce((acc, day) => {
                 acc.upload += day.upload || 0;
@@ -2998,6 +3002,10 @@ document.addEventListener('keydown', (e) => {
     async function renderAuditLog(body) {
         try {
             const res = await axios.get('/api/user/audit?limit=50');
+            if (res.data.disabled) {
+                body.innerHTML = `<p class="section-note">${escapeHtml(res.data.message || '操作记录已关闭')}。需要查看请联系管理员在管理面板开启。</p>`;
+                return;
+            }
             const logs = res.data.logs || [];
             if (logs.length === 0) {
                 body.innerHTML = '<p class="section-note">暂无操作记录。</p>';
