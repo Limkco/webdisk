@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { TrieRouter } from 'hono/router/trie-router';
-import bcrypt from 'bcryptjs';
+import bcrypt from './bcrypt-random.js';
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
 
 import Database from './database.js';
@@ -495,7 +495,50 @@ async function runMaintenance(c, { force = false } = {}) {
 // =================================================================================
 // 2. 静态页面路由
 // =================================================================================
-app.get('/login', c => servePage(c, 'login.html'));
+// 首次访问（含拖拽部署后的直接打开）：还没管理员时先引导到 /setup，避免用户卡在登录页。
+// /login 这类静态页路由注册在 initMiddleware 之前，这里可能拿不到 c.get('db')，需要自己兜住。
+async function isUninstalled(c) {
+    try {
+        if (!c.env.DB) return false;
+        // 全新部署时 users 表还不存在：用带缓存的 ensureSchema 建表，避免拖慢每个请求
+        const db = await ensureSchema(c, c.get('db') || new Database(c.env.DB));
+        return !(await findAdmin(db));
+    } catch (e) {
+        // 全新数据库还没有 users 表，这时同样属于“未初始化”
+        if (/no such table/i.test(e.message)) return true;
+        console.warn('[Setup] 检查初始化状态失败:', e.message);
+        return false;
+    }
+}
+
+const redirectToSetupIfUninstalled = async (c, next) => {
+    if (await isUninstalled(c)) return c.redirect('/setup');
+    return await next();
+};
+// /setup 之前的路由就要判断“有没有管理员”，因此把建表做成每实例一次、
+// 结果缓存在 KV（而不是每个请求都跑一遍 CREATE TABLE IF NOT EXISTS）。
+async function ensureSchema(c, db) {
+    const kv = c.env.CONFIG_KV;
+    const key = 'schema_ready_v1';
+    if (kv) {
+        try {
+            if (await kv.get(key)) return db;
+        } catch (e) { /* KV 不可用时退化为直接建表 */ }
+    }
+    const originalLog = console.log;
+    console.log = () => {}; // initDB 的补列日志在这里没有意义
+    try {
+        await db.initDB();
+    } finally {
+        console.log = originalLog;
+    }
+    if (kv) {
+        try { await kv.put(key, String(Date.now())); } catch (e) { /* 忽略 */ }
+    }
+    return db;
+}
+
+app.get('/login', redirectToSetupIfUninstalled, c => servePage(c, 'login.html'));
 app.get('/register', c => servePage(c, 'register.html'));
 app.get('/admin', c => servePage(c, 'admin.html'));
 app.get('/editor', c => servePage(c, 'editor.html'));
@@ -517,10 +560,11 @@ const initMiddleware = async (c, next) => {
         if (!c.env.DB) throw new Error("缺少 D1 数据库绑定 (DB)");
         if (!c.env.CONFIG_KV) throw new Error("缺少 KV 绑定 (CONFIG_KV)");
 
-        const secret = c.env.SESSION_SECRET;
-        // 不再使用内置默认密钥：缺失时直接拒绝服务，避免所有部署共用同一加密/签名密钥
+        // 会话密钥：优先用 SESSION_SECRET；未配置时自动在 CONFIG_KV 里生成并复用，
+        // 这样拖拽部署后无需任何手动配置即可启动（不共用内置默认密钥）。
+        const secret = await resolveSessionSecret(c.env);
         if (!secret || String(secret).length < 16) {
-            const hint = '缺少 SESSION_SECRET（至少 16 字符）。请执行 `wrangler pages secret put SESSION_SECRET` 或在 Cloudflare 控制台添加该环境变量后重新部署。';
+            const hint = '无法确定会话密钥：请配置 SESSION_SECRET（至少 16 字符），并确认 CONFIG_KV 绑定可用。';
             if (path.startsWith('/api')) return c.json({ success: false, message: hint }, 500);
             return c.text(hint, 500);
         }
@@ -605,6 +649,7 @@ const authMiddleware = async (c, next) => {
     const token = getCookie(c, 'remember_me');
     if (!token) {
         if (path.startsWith('/api')) return c.json({ success: false, message: '未登录' }, 401);
+        if (await isUninstalled(c)) return c.redirect('/setup');
         return c.redirect('/login');
     }
 
@@ -881,40 +926,173 @@ app.get('/share/download-folder/:token', async (c) => {
 // =================================================================================
 // 7. 核心业务路由
 // =================================================================================
-// 首次部署初始化：仅在系统中还没有任何管理员时可用。
-// 不再硬编码 SUPER_PASSWORD，也不再每次都强制把 admin 设为管理员。
-app.get('/setup', async (c) => {
+
+// ---- 零配置启动：会话密钥 ----
+// 不配置 SESSION_SECRET 时，第一次请求在 KV 里生成一个随机密钥并复用：
+// 同一部署的所有 isolate 都会读到它，会话/解锁凭证因此能跨请求保持一致。
+// 想更安全（或需要轮换）时，仍可用 secret 覆盖，环境变量优先级最高。
+const FALLBACK_SECRET_KV_KEY = 'auto_session_secret';
+let fallbackSecretPromise = null;
+
+function autoSessionSecret(env) {
+    if (!env || !env.CONFIG_KV) return null;
+    if (!fallbackSecretPromise) {
+        fallbackSecretPromise = (async () => {
+            try {
+                const existing = await env.CONFIG_KV.get(FALLBACK_SECRET_KV_KEY);
+                if (existing && String(existing).length >= 16) return String(existing);
+                const generated = Array.from(crypto.getRandomValues(new Uint8Array(24)))
+                    .map(b => b.toString(16).padStart(2, '0'))
+                    .join('');
+                await env.CONFIG_KV.put(FALLBACK_SECRET_KV_KEY, generated);
+                console.warn('[Security] 未配置 SESSION_SECRET，已在 KV 中生成自动密钥。生产环境建议执行 `wrangler pages secret put SESSION_SECRET`。');
+                return generated;
+            } catch (e) {
+                console.warn('[Security] 自动生成会话密钥失败:', e.message);
+                fallbackSecretPromise = null; // 允许下次重试
+                return null;
+            }
+        })();
+    }
+    return fallbackSecretPromise;
+}
+
+async function resolveSessionSecret(env) {
+    const configured = env && env.SESSION_SECRET;
+    if (configured && String(configured).length >= 16) return String(configured);
+    return await autoSessionSecret(env);
+}
+
+// ---- 零配置启动：自动初始化 ----
+// 已初始化时返回 { done: true }；未初始化时：
+//   - 自动创建 admin（密码来自 INITIAL_ADMIN_PASSWORD，否则随机生成）
+//   - 设置了 SETUP_TOKEN 时，首次访问需要带上 ?token=
+//   - 随机密码只在本次响应里展示，用户没记下可以点“重置初始密码”
+const BOOTSTRAP_FORM_HEADERS = {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Robots-Tag': 'noindex'
+};
+
+async function findAdmin(db) {
+    return await db.get('SELECT id FROM users WHERE is_admin = 1 LIMIT 1');
+}
+
+function bootstrapPage({ mode = 'done', password = '', error = '', setupTokenRequired = false, resetAvailable = false }) {
+    const title = mode === 'done' ? (password ? '✅ 初始化完成' : '系统已初始化') : '需要初始化';
+    const passwordBlock = password
+        ? `<p class="pw">账号：<b>admin</b><br>密码：<code id="pw">${escapeHtml(password)}</code></p>
+           <p class="hint">这个密码只显示这一次，请立即保存；登录后可在个人设置里修改。</p>`
+        : mode === 'done'
+            ? '<p class="hint">管理员已存在，直接登录即可。</p>'
+            : '<p class="hint">填写初始管理员密码（留空则自动生成随机密码）。</p>';
+    const tokenField = setupTokenRequired
+        ? '<label>SETUP_TOKEN<input name="token" placeholder="部署时设置的 SETUP_TOKEN" autocomplete="off"></label>'
+        : '';
+    const lostHint = !password && mode === 'done' && !resetAvailable
+        ? '<p class="hint">忘记密码：登录后在管理后台重置；或部署时配置 SETUP_TOKEN 后访问 /setup?token=… 重置初始密码。</p>'
+        : '';
+    const resetForm = resetAvailable
+        ? `<details style="margin-top:18px">
+             <summary class="hint" style="cursor:pointer">忘了 admin 密码？点这里重置</summary>
+             <form method="POST" action="/setup">
+               <label>当前的 admin 密码<input name="currentPassword" type="password" autocomplete="current-password" placeholder="已丢密码时留空并在下方填 SETUP_TOKEN"></label>
+               <label>SETUP_TOKEN（若部署时设置过）<input name="token" type="text" autocomplete="off"></label>
+               <label>新的密码（留空自动生成）<input name="password" type="password" autocomplete="new-password"></label>
+               <button class="btn secondary" type="submit">重置密码</button>
+             </form>
+           </details>`
+        : '';
+    const actions = mode === 'done'
+        ? `<a class="btn" href="/login">去登录</a>${resetForm}`
+        : `<form method="POST" action="/setup">
+             ${tokenField}
+             <label>初始管理员密码（可留空）<input name="password" type="password" autocomplete="new-password" placeholder="留空自动生成"></label>
+             <button type="submit">完成初始化</button>
+           </form>`;
+    return renderPage(`${title} · 网盘`, `<h1>${title}</h1>
+${error ? `<p class="err">${escapeHtml(error)}</p>` : ''}
+${passwordBlock}
+${lostHint}
+${actions}`);
+}
+
+app.all('/setup', async (c) => {
     const db = c.get('db');
+    const wantsHtml = (c.req.header('accept') || '').includes('text/html');
+    const isPost = c.req.method === 'POST';
     try {
         await db.initDB();
 
-        const existingAdmin = await db.get('SELECT id FROM users WHERE is_admin = 1 LIMIT 1');
-        if (existingAdmin) {
-            return c.text('系统已初始化。若需重置管理员密码，请登录后在管理后台操作，或删除 D1 中的 auth_tokens 记录。', 403);
+        const setupToken = c.env.SETUP_TOKEN;
+        const body = isPost ? await c.req.parseBody().catch(() => ({})) : {};
+        const providedToken = c.req.query('token') || (typeof body.token === 'string' ? body.token : '');
+
+        // 配置了 SETUP_TOKEN 时，带错 token 的请求一律拒绝（按 IP 限速防暴力猜测）
+        if (setupToken && providedToken !== setupToken) {
+            if (!rateLimit(`setup-token:${clientIp(c)}`, 10, 60 * 60 * 1000)) {
+                return c.text('尝试次数过多，请稍后再试', 429);
+            }
+            if (wantsHtml) {
+                return c.html(bootstrapPage({ mode: 'form', setupTokenRequired: true, error: '需要 SETUP_TOKEN 才能完成初始化' }), 403, BOOTSTRAP_FORM_HEADERS);
+            }
+            return c.text('需要 SETUP_TOKEN 才能完成初始化：请访问 /setup?token=<你的 SETUP_TOKEN>', 403);
         }
 
-        const setupToken = c.env.SETUP_TOKEN;
-        if (setupToken && c.req.query('token') !== setupToken) {
-            return c.text('需要 SETUP_TOKEN 才能完成初始化：请访问 /setup?token=<你的 SETUP_TOKEN>', 403);
+        const existingAdmin = await findAdmin(db);
+        if (existingAdmin) {
+            // 已初始化：GET 幂等返回“已完成”；重置密码需要额外凭据（SETUP_TOKEN 或
+            // 原管理员密码），避免任何人 POST /setup 就接管实例。
+            if (!isPost) {
+                if (wantsHtml) return c.html(bootstrapPage({ mode: 'done', resetAvailable: true }), 200, BOOTSTRAP_FORM_HEADERS);
+                return c.text('系统已初始化。若需重置管理员密码，请登录后在管理后台操作，或删除 D1 中的 auth_tokens 记录。', 200);
+            }
+            const adminRow = await db.get('SELECT id, password FROM users WHERE id = ?', [existingAdmin.id]);
+            const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : '';
+            const passwordProven = currentPassword && adminRow && bcrypt.compareSync(currentPassword, adminRow.password);
+            if (!setupToken && !passwordProven) {
+                if (!rateLimit(`setup-reset-denied:${clientIp(c)}`, 10, 60 * 60 * 1000)) {
+                    return c.text('尝试次数过多，请稍后再试', 429);
+                }
+                if (wantsHtml) {
+                    return c.html(bootstrapPage({
+                        mode: 'done',
+                        resetAvailable: true,
+                        error: '重置密码需要 SETUP_TOKEN，或输入当前管理员密码。'
+                    }), 403, BOOTSTRAP_FORM_HEADERS);
+                }
+                return c.text('系统已初始化，无法通过 /setup 重置密码。请登录后在管理后台操作，或在 D1 中执行 DELETE FROM auth_tokens 后重新登录。', 403);
+            }
+            if (!rateLimit(`setup-reset:${clientIp(c)}`, 5, 60 * 60 * 1000)) {
+                return c.text('尝试次数过多，请稍后再试', 429);
+            }
+            const requestedNew = typeof body.password === 'string' ? body.password : '';
+            const resetPassword = c.env.INITIAL_ADMIN_PASSWORD
+                || (requestedNew.length >= 6 ? requestedNew : crypto.randomUUID().replace(/-/g, '').slice(0, 16));
+            await db.run('UPDATE users SET password = ? WHERE id = ?', [bcrypt.hashSync(resetPassword, 10), existingAdmin.id]);
+            await db.run('DELETE FROM auth_tokens WHERE user_id = ?', [existingAdmin.id]);
+            if (wantsHtml) return c.html(bootstrapPage({ mode: 'done', password: resetPassword }), 200, BOOTSTRAP_FORM_HEADERS);
+            return c.text(`✅ 已重置管理员密码：${resetPassword}`, 200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
         }
 
         if (!rateLimit(`setup:${clientIp(c)}`, 5, 60 * 60 * 1000)) {
             return c.text('尝试次数过多，请稍后再试', 429);
         }
 
-        const initialPassword = c.env.INITIAL_ADMIN_PASSWORD || (crypto.randomUUID().replace(/-/g, '').slice(0, 16));
-        const hash = bcrypt.hashSync(initialPassword, 10);
+        const requestedPassword = isPost && typeof body.password === 'string' ? body.password : '';
+        const initialPassword = c.env.INITIAL_ADMIN_PASSWORD
+            || (requestedPassword.length >= 6 ? requestedPassword : crypto.randomUUID().replace(/-/g, '').slice(0, 16));
 
-        const newUser = await data.createUser(db, 'admin', hash);
+        const newUser = await data.createUser(db, 'admin', bcrypt.hashSync(initialPassword, 10));
         await data.createFolder(db, '/', null, newUser.id);
         await db.run('UPDATE users SET is_admin = 1 WHERE id = ?', [newUser.id]);
 
-        return c.text(
-            `✅ 初始化成功\n\n账号: admin\n密码: ${initialPassword}\n\n` +
-            '请立即登录并修改密码。此页面在管理员创建后将自动失效。',
-            200,
-            { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' }
-        );
+        // 浏览器首次访问 /setup 直接给一张带密码的页面（不用再记命令），脚本访问仍返回纯文本
+        const plain = `✅ 初始化成功\n\n账号: admin\n密码: ${initialPassword}\n\n请立即登录并修改密码。此页面在管理员创建后将自动失效。`;
+        if (wantsHtml) {
+            return c.html(bootstrapPage({ mode: 'done', password: initialPassword, resetAvailable: !!setupToken }), 200, BOOTSTRAP_FORM_HEADERS);
+        }
+        return c.text(plain, 200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
     } catch (e) {
         console.error('Setup failed:', e);
         return c.text('初始化失败，请检查数据库绑定与日志。', 500);
@@ -930,6 +1108,30 @@ const SESSION_TTL_LONG_MS = 30 * 24 * 60 * 60 * 1000;
 const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, ch => (
     { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]
 ));
+
+// 极简 HTML 页面封装：只供 SSR 页面（初始化 / 两步验证）使用，避免各页面重复写 <head>。
+function renderPage(title, body, extraCss = '') {
+    return `<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${escapeHtml(title)}</title>
+<style>
+body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:#f5f6f8;margin:0;padding:32px 16px;color:#222}
+.card{max-width:560px;margin:0 auto;background:#fff;border-radius:12px;padding:28px;box-shadow:0 6px 24px rgba(0,0,0,.08)}
+h1{font-size:20px;margin:0 0 16px}
+.pw{background:#f0f7ff;border:1px solid #cfe3ff;border-radius:8px;padding:14px;line-height:1.9}
+code{font-size:16px;background:#fff;border:1px solid #dde4ee;border-radius:4px;padding:2px 6px}
+.hint{color:#666;font-size:14px;line-height:1.7}
+label{display:block;margin:14px 0;font-size:14px;color:#444}
+input{display:block;width:100%;box-sizing:border-box;margin-top:6px;padding:10px;border:1px solid #d7dbe2;border-radius:8px;font-size:15px}
+button,a.btn{display:inline-block;margin-top:16px;padding:10px 18px;border:0;border-radius:8px;background:#2563eb;color:#fff;font-size:15px;text-decoration:none;cursor:pointer}
+a.btn.secondary{background:#eef2f7;color:#334155;margin-left:8px}
+.err{color:#b91c1c;font-size:14px}
+${extraCss}
+</style></head><body><div class="card">
+${body}
+</div></body></html>`;
+}
 
 async function establishSession(c, user, rememberMe) {
     const db = c.get('db');

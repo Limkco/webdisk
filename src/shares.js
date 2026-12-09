@@ -2,7 +2,7 @@
 // 旧实现把 share_token 直接写在 files/folders 行上，一个项目只能有一条链接，
 // 且无法统计访问与下载。这里改为独立的 shares 表。
 
-import bcrypt from 'bcryptjs';
+import bcrypt from './bcrypt-random.js';
 import { ALL_FILE_COLUMNS, SAFE_SELECT_MESSAGE_ID, SQL_CHUNK_SIZE } from './data.js';
 
 const HOUR = 3600000;

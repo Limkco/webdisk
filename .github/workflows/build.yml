@@ -1,7 +1,16 @@
-name: Build
+name: Build & Deploy
 
 on:
   workflow_dispatch:
+    inputs:
+      deploy_target:
+        description: 'build-only 仅构建产物 / pages 自动创建 D1+KV 并部署 Pages'
+        required: false
+        default: 'build-only'
+        type: choice
+        options:
+          - build-only
+          - pages
   push:
     branches: [main]
 
@@ -16,8 +25,6 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    name: Build Project
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -51,7 +58,6 @@ jobs:
           cd build-output
           zip -r -9 ../webdisk-pages.zip .
           cd ..
-          ls -lh webdisk-pages.zip
 
       - name: Upload deploy zip
         uses: actions/upload-artifact@v4
@@ -62,3 +68,40 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 14
+
+  deploy:
+    # 零配置部署：自动创建（或复用）D1 / KV，写回 wrangler.jsonc 后部署 Pages。
+    # 需要仓库 secrets：CLOUDFLARE_API_TOKEN（Pages:Edit + Workers KV Storage:Edit + D1:Edit）
+    #                  CLOUDFLARE_ACCOUNT_ID
+    if: ${{ inputs.deploy_target == 'pages' }}
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Require Cloudflare credentials
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "::error::缺少 CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID（Settings → Secrets and variables → Actions）。也可以本地运行 npm run deploy:pages。"
+            exit 1
+          fi
+
+      - name: Auto create D1/KV and deploy to Pages
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          SESSION_SECRET: ${{ secrets.SESSION_SECRET }}
+          CF_PROJECT_NAME: ${{ vars.CLOUDFLARE_PAGES_PROJECT }}
+        run: npm run deploy:pages
