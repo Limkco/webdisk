@@ -61,40 +61,86 @@ npm run deploy:pages                # = node scripts/deploy-pages.mjs
   `users.password`（bcrypt 哈希）。
 * 没有任何凭据时 `POST /setup` 不会重置密码——否则任何人都能接管实例。
 
-### 为什么不能“拖个 zip 就完事”
+### 为什么「网页拖拽」一定要补绑定（官方限制，不是本项目的问题）
 
-| 需要的东西 | 网页拖拽能做到吗 | 自动化方式 |
+Cloudflare Pages 应用绑定/兼容标志只有两条通道：
+
+| 通道 | 能应用 `wrangler.jsonc` 里的绑定吗 | 说明 |
 | --- | --- | --- |
-| 上传 `public/`（含 `_worker.js`） | ✅ 可以 | `wrangler pages deploy public` |
-| D1 `DB` / KV `CONFIG_KV` 绑定 | ❌ 没有入口 | `npm run deploy:pages` 通过 API 写入（资源也会自动创建） |
-| `SESSION_SECRET` | ❌ | 不需要，worker 自动生成并持久化到 KV |
-| `nodejs_compat` 兼容性标志 | — | **已不再需要**，代码是纯 Web Crypto 实现 |
+| Git 集成（连接 GitHub 仓库） | ✅ 能 | Cloudflare 自己构建，读到仓库里的 `wrangler.jsonc` 并应用 |
+| `wrangler pages deploy`（CLI / Actions） | ✅ 能 | 上传时会把 `wrangler_config_hash` 一起提交，Pages 据此应用配置 |
+| **网页拖拽 / Upload assets** | ❌ **不能** | 只上传静态文件，既不上报配置，也没有绑定输入框 |
 
-如果坚持用网页拖拽：先创建 KV 和 D1，上传后再到 **Settings → Functions** 手动加两个绑定
-并重新部署一次（旧流程见下节）。
+所以「拖 zip → 自动有 D1/KV」在物理上不存在。三条可行路线，按省心程度排序：
 
-### GitHub Actions 一键部署
+#### ① 一条命令（推荐，1 分钟）
 
-仓库的 **Build & Deploy** 工作流支持 `workflow_dispatch` 选择 `deploy_target`：
+```bash
+export CLOUDFLARE_API_TOKEN=...   # Pages:Edit + Workers KV:Edit + D1:Edit
+export CLOUDFLARE_ACCOUNT_ID=...
+npm run deploy:pages              # 建资源 → 回写配置 → 部署 → 写绑定
+```
 
-* `build-only`（默认）：只构建并产出 `webdisk-pages.zip`（`compression-level: 0`，单层，可直接拖进 Pages）。
-* `pages`：自动创建/复用 D1 + KV、回写 `wrangler.jsonc` 并部署 Pages。
+#### ② 已经用网页拖拽传上去了：补一条命令（不用重传、不用 clone 仓库）
 
-需要仓库 secrets：`CLOUDFLARE_API_TOKEN`（Pages:Edit + Workers KV Storage:Edit + D1:Edit）、
-`CLOUDFLARE_ACCOUNT_ID`；可选 vars：`CLOUDFLARE_PAGES_PROJECT`。
+```bash
+export CLOUDFLARE_API_TOKEN=...
+export CLOUDFLARE_ACCOUNT_ID=...
+CF_PAGES_URL=https://你的项目.pages.dev npm run bind
+# 或 npx 直接跑：npm run bind -- --project 你的项目名
+```
 
-### 备选：纯手动
+它会自动找到项目（`--project` > `CF_PROJECT_URL` > `wrangler.jsonc` 的 `name`）、
+创建（或复用）`CONFIG_KV` 与 `netfile-db`、把绑定写进 **production + preview**、
+并清掉老项目残留的 `nodejs_compat`。**最后只需在 Deployments 里点一次 Redeploy。**
 
-1. 在 **Workers & Pages → KV** 创建命名空间（如 `CONFIG_KV`）、在 **D1** 创建数据库（如 `netfile-db`）。
-2. **Create application → Pages → Upload assets**，把构建产物（`public/`，含 `_worker.js`）拖进去部署。
-3. **Settings → Functions**：加 KV 绑定 `CONFIG_KV`、D1 绑定 `DB`（变量名必须完全一致）。
-   *不需要再加 `nodejs_compat`。*
-4. 重新部署一次让配置生效，然后访问 `https://<项目>.pages.dev/setup`。
-5. 可选变量：`SETUP_TOKEN`、`INITIAL_ADMIN_PASSWORD`、`ALLOW_REGISTRATION`、`TRASH_RETENTION_DAYS`、
-   `TG_BOT_TOKEN` / `TG_CHAT_ID`。
+#### ③ 控制台手动（无命令行）
 
-> `wrangler.jsonc` 里带着 `pages_build_output_dir`，Cloudflare 会把它当作 Pages 项目的配置来源；
-> 用 GitHub 集成 / wrangler 部署时，绑定会直接来自这个文件，dashboard 里对应字段变为只读。
+项目 → **Settings → Bindings**：
+
+* **Add → D1 database**：Variable name `DB`，选一个数据库（没有就新建）
+* **Add → KV namespace**：Variable name `CONFIG_KV`，选一个命名空间（没有就新建）
+* 回到 **Deployments** → 对最新部署点 **Redeploy**
+
+配好之前访问站点不会只给一句 500，而是一张**自助修复页**（503 页面），
+直接告诉你缺哪个绑定、三种补法各怎么做。
+
+#### 用 Git 集成就能彻底免手动（推荐长期使用）
+
+把仓库连到 Pages：**Create application → Pages → Connect to Git**，构建设置填：
+
+| 项 | 值 |
+| --- | --- |
+| Framework preset | None |
+| Build command | `npm run build` |
+| Build output directory | `public` |
+| 环境变量 | 可选，一般不需要 |
+
+之后每次 push，Cloudflare 自己构建并读取仓库里的 `wrangler.jsonc` 应用绑定——
+**绑定、兼容性标志、密钥都不用再点**。首次仍需让 KV/D1 存在一次：
+
+* 用 `npm run deploy:pages` 跑一次（顺带把 ID 回写进 `wrangler.jsonc` 并提交），或
+* 在控制台建好两个资源后，把 ID 填进 `wrangler.jsonc` 的 `id` / `database_id` 再 push。
+
+> `wrangler.jsonc` 里带着 `pages_build_output_dir`，一旦被 Pages 采用，dashboard 对应字段会变成只读——
+> 配置只有一个来源（仓库），不会再出现「控制台和代码打架」。
+
+### 静态资源缓存与版本号
+
+前端在 HTML 里引用的是 `/manager.js`、`/manager.css` 这种稳定路径。如果让 CDN/浏览器长期缓存它们，
+发版后用户会「怎么刷都是旧代码」。所以构建时会做两件事：
+
+1. **内容指纹**：`scripts/asset-version.mjs` 对 `public/` 下所有 js/css/字体/图片算哈希（12 位），
+   注入 `_worker.js`，渲染 HTML 时自动把引用改写成 `/manager.js?v=<指纹>`。
+2. **缓存策略**（生成的 `public/_headers`，Pages 自动识别）：
+
+| 路径 | Cache-Control | 理由 |
+| --- | --- | --- |
+| `/`、`*.html` | `no-cache` | 页面必须回源，才能拿到新的版本号 |
+| `/vendor/*`、`*.js`、`*.css` | `public, max-age=31536000, immutable` | URL 带指纹，内容变了 URL 就变 |
+| `/api/*`、`/share/*` | `no-store` | 由 worker 自行控制 |
+
+副作用是好的：发版后用户只要刷新一次 HTML，就会自动拿到全新的 JS/CSS，不会出现新旧混用。
 
 ### 开始使用
 初始化完成后访问首页 `/` 登录即可。
