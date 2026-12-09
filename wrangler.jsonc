@@ -1,0 +1,35 @@
+// Cloudflare Pages 配置（wrangler.jsonc 而不是 wrangler.toml：
+// 只有 JSON/JSONC 才能被 Wrangler 自动回写“自动创建出来的资源 ID”）。
+// 文件名不必改：Pages 认 wrangler.jsonc。
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "cfilemanger",
+
+  // 构建产物目录。存在这个键时，Cloudflare 会把本文件当作 Pages 项目的配置来源。
+  "pages_build_output_dir": "./public",
+
+  // nodejs_compat 是必需的：src/crypto.js、src/data.js 用到 node:crypto / node:buffer / node:path。
+  // 用 `npm run deploy:pages` 部署时脚本会自动把它写进项目配置，无需手动勾选。
+  "compatibility_date": "2023-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+
+  // 下面两个 ID 属于当前部署账号，不是密钥。
+  // 想在自己的账号里从零开始：删掉 id / database_id 两行后执行 `npm run deploy:pages`，
+  // 脚本会创建资源并把新 ID 回写到这里；也可以手动改成本账号的 ID。
+  "kv_namespaces": [
+    { "binding": "CONFIG_KV", "id": "baff4384e03342e599638f826b563940" }
+  ],
+  "d1_databases": [
+    { "binding": "DB", "database_name": "netfile-db", "database_id": "1f21da5d-46b1-4232-bf44-4689b7417467" }
+  ]
+
+  // 环境变量全部可选，不配置也能零配置启动：
+  //   SESSION_SECRET         不配时 worker 首次请求会在 CONFIG_KV 里生成并复用随机密钥
+  //   SETUP_TOKEN            设置后保护 /setup（需要 /setup?token=xxx）
+  //   INITIAL_ADMIN_PASSWORD 指定初始管理员密码（不设则随机生成并显示在 /setup 页面）
+  //   TRASH_RETENTION_DAYS   回收站保留天数，默认 30
+  //   TG_BOT_TOKEN / TG_CHAT_ID  Telegram 存储模式
+  //
+  // 注意：Pages Functions 不支持 scheduled 处理器。src/worker.js 会在请求路径上执行
+  // “每天最多一次”的兜底清理；以 Worker 方式部署时 scheduled 仍会正常工作。
+}

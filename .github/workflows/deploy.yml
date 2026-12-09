@@ -1,0 +1,60 @@
+name: Deploy (zero-config)
+
+# 一条命令把 Pages 项目部署好：创建 D1/KV、上传 public/、写入绑定与 nodejs_compat。
+# 需要仓库 secrets：CLOUDFLARE_API_TOKEN（Pages:Edit + Workers KV Storage:Edit + D1:Edit）
+#                  CLOUDFLARE_ACCOUNT_ID
+# 可选 secrets：SESSION_SECRET、SETUP_TOKEN、INITIAL_ADMIN_PASSWORD
+# 可选 vars：CLOUDFLARE_PAGES_PROJECT（默认取 wrangler.jsonc 里的 name）
+
+on:
+  workflow_dispatch:
+    inputs:
+      project_name:
+        description: 'Pages 项目名（留空使用 wrangler.jsonc 中的 name）'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Require Cloudflare credentials
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "::error::缺少 CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID。请在仓库 Settings → Secrets and variables → Actions 里添加，或直接本地运行 npm run deploy:pages。"
+            exit 1
+          fi
+
+      - name: Deploy to Cloudflare Pages
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          SESSION_SECRET: ${{ secrets.SESSION_SECRET }}
+          SETUP_TOKEN: ${{ secrets.SETUP_TOKEN }}
+          INITIAL_ADMIN_PASSWORD: ${{ secrets.INITIAL_ADMIN_PASSWORD }}
+        run: |
+          # 脚本内部会先 npm run build，再创建 KV/D1、部署、写回绑定
+          node scripts/deploy-pages.mjs \
+            --project "${{ github.event.inputs.project_name || vars.CLOUDFLARE_PAGES_PROJECT || '' }}"
+        # 项目名为空时脚本回落到 wrangler.jsonc 里的 name

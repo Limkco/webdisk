@@ -1,0 +1,235 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import bcrypt from 'bcryptjs';
+
+import worker from '../src/worker.js';
+import { createTestApp } from './helpers/test-app.mjs';
+import { createSqliteD1 } from './helpers/sqlite-d1.mjs';
+
+// “零配置启动”回归：
+//   1. 不配置 SESSION_SECRET 时自动在 CONFIG_KV 生成并复用密钥（不再直接 500）
+//   2. 全新部署直接访问 /（或 /login）会被引导到 /setup，而不是卡在登录页
+//   3. /setup 一次 POST 就能建好管理员（自动建表，无需迁移、无需环境变量）
+//   4. 已初始化后再访问 /setup 是幂等的，还提供“重置初始密码”兜底
+
+const BASE = 'http://localhost';
+
+function memoryKV(initial = new Map()) {
+    const store = new Map(initial);
+    return {
+        store,
+        async get(key) { return store.has(key) ? store.get(key) : null; },
+        async put(key, value) { store.set(key, String(value)); },
+        async delete(key) { store.delete(key); }
+    };
+}
+
+async function buildWorkerEnv({ withSecret = true } = {}) {
+    const d1 = await createSqliteD1();
+    const kv = memoryKV();
+    const env = {
+        DB: d1,
+        CONFIG_KV: kv,
+        ASSETS: { fetch: async () => new Response('<html>page</html>', { headers: { 'Content-Type': 'text/html' } }) }
+    };
+    if (withSecret) env.SESSION_SECRET = 'test-secret-0123456789';
+    return { d1, kv, env };
+}
+
+function ctx() {
+    const pending = [];
+    return { pending, waitUntil(p) { pending.push(Promise.resolve(p)); }, passThroughOnException() {} };
+}
+
+let ipSeq = 0;
+// 限速器是进程内全局状态，测试里给每个请求一个独立的客户端 IP，避免互相干扰
+function call(env, path, init = {}, c = ctx()) {
+    const headers = new Headers(init.headers || {});
+    if (!headers.has('accept')) headers.set('accept', 'text/html');
+    if (!headers.has('cf-connecting-ip')) headers.set('cf-connecting-ip', `10.1.0.${++ipSeq}`);
+    return worker.fetch(new Request(`${BASE}${path}`, { ...init, headers }), env, c);
+}
+
+const originalLog = console.log;
+const originalWarn = console.warn;
+const originalError = console.error;
+const silence = () => { console.log = () => {}; console.warn = () => {}; console.error = () => {}; };
+const restore = () => { console.log = originalLog; console.warn = originalWarn; console.error = originalError; };
+
+test('未配置 SESSION_SECRET 时自动生成密钥并写入 KV，且跨请求复用', async (t) => {
+    const { d1, kv, env } = await buildWorkerEnv({ withSecret: false });
+    t.after(() => d1.close());
+    silence();
+    t.after(restore);
+
+    const res = await call(env, '/setup', { redirect: 'manual' });
+    assert.equal(res.status, 200, '缺少 SESSION_SECRET 不应再返回 500');
+
+    const stored = kv.store.get('auto_session_secret');
+    assert.match(stored, /^[0-9a-f]{48}$/, '密钥应为 24 字节随机 hex');
+
+    // 第二次请求复用同一个密钥（不会每次重新生成，否则会话会全部失效）
+    await call(env, '/setup');
+    assert.equal(kv.store.get('auto_session_secret'), stored);
+});
+
+test('未配置 SESSION_SECRET 时生成的新密码可以真正登录', async (t) => {
+    const { d1, env } = await buildWorkerEnv({ withSecret: false });
+    t.after(() => d1.close());
+    silence();
+    t.after(restore);
+
+    const setup = await call(env, '/setup', { method: 'POST', body: new URLSearchParams({ password: 'my-password-123' }) });
+    assert.equal(setup.status, 200);
+    const html = await setup.text();
+    assert.match(html, /my-password-123/, '页面应回显本次设置的初始密码');
+
+    // 登录走表单 POST，成功时 302 到 /
+    const login = await call(env, '/login', {
+        method: 'POST',
+        redirect: 'manual',
+        body: new URLSearchParams({ username: 'admin', password: 'my-password-123' })
+    });
+    assert.equal(login.status, 302);
+    assert.match(login.headers.get('set-cookie') || '', /remember_me=/);
+});
+
+test('全新部署：直接打开 /login 会被引导到 /setup', async (t) => {
+    const { d1, env } = await buildWorkerEnv();
+    t.after(() => d1.close());
+    silence();
+    t.after(restore);
+
+    const res = await call(env, '/login', { redirect: 'manual' });
+    assert.equal(res.status, 302);
+    assert.equal(res.headers.get('location'), '/setup');
+});
+
+test('/ 在未初始化时重定向到 /setup，初始化后重定向到 /login', async (t) => {
+    const { d1, env } = await buildWorkerEnv();
+    t.after(() => d1.close());
+    silence();
+    t.after(restore);
+
+    const before = await call(env, '/', { redirect: 'manual' });
+    assert.equal(before.status, 302);
+    assert.equal(before.headers.get('location'), '/setup');
+
+    const setup = await call(env, '/setup');
+    assert.equal(setup.status, 200);
+
+    const after = await call(env, '/', { redirect: 'manual' });
+    assert.equal(after.status, 302);
+    assert.equal(after.headers.get('location'), '/login');
+
+    const login = await call(env, '/login', { redirect: 'manual' });
+    assert.equal(login.status, 200, '初始化后登录页正常渲染');
+});
+
+test('/setup 自动建表并创建 admin（无需迁移、无需环境变量）', async (t) => {
+    const { d1, env } = await buildWorkerEnv({ withSecret: false });
+    t.after(() => d1.close());
+    silence();
+    t.after(restore);
+
+    const res = await call(env, '/setup');
+    assert.equal(res.status, 200);
+    const html = await res.text();
+    assert.match(html, /admin/);
+    // 随机生成的 16 位密码会在页面里以 <code> 形式出现
+    const password = /<code id="pw">([0-9a-f]{16})<\/code>/.exec(html)?.[1];
+    assert.ok(password, '页面应展示随机初始密码');
+
+    const user = d1.query('SELECT username, password, is_admin FROM users WHERE username = ?', ['admin'])[0];
+    assert.equal(user.is_admin, 1);
+    assert.ok(bcrypt.compareSync(password, user.password));
+
+    const root = d1.query('SELECT id FROM folders WHERE user_id = ? AND parent_id IS NULL', [
+        d1.query('SELECT id FROM users WHERE username = ?', ['admin'])[0].id
+    ]);
+    assert.equal(root.length, 1, '同时创建根目录');
+});
+
+test('/setup 已初始化后 GET 幂等；未配置 SETUP_TOKEN 时不允许 POST 重置密码', async (t) => {
+    const { d1, env } = await buildWorkerEnv();
+    t.after(() => d1.close());
+    silence();
+    t.after(restore);
+
+    await call(env, '/setup');
+    const again = await call(env, '/setup');
+    assert.equal(again.status, 200, '重复访问不应再返回 403');
+    assert.match(await again.text(), /系统已初始化/);
+
+    // 没有 SETUP_TOKEN 时，POST 不能接管已有实例
+    const denied = await call(env, '/setup', { method: 'POST' });
+    assert.equal(denied.status, 403);
+});
+
+test('配置 SETUP_TOKEN 后可用 POST /setup 重置初始密码', async (t) => {
+    const { d1, env } = await buildWorkerEnv();
+    env.SETUP_TOKEN = 'reset-me';
+    t.after(() => d1.close());
+    silence();
+    t.after(restore);
+
+    await call(env, '/setup?token=reset-me');
+    const reset = await call(env, '/setup?token=reset-me', { method: 'POST' });
+    assert.equal(reset.status, 200);
+    const password = /<code id="pw">([0-9a-f]{16})<\/code>/.exec(await reset.text())?.[1];
+    assert.ok(password, '应展示新的随机密码');
+
+    const login = await call(env, '/login', {
+        method: 'POST',
+        redirect: 'manual',
+        body: new URLSearchParams({ username: 'admin', password })
+    });
+    assert.equal(login.status, 302);
+});
+
+test('配置了 SESSION_SECRET 时优先使用它，不写入 KV', async (t) => {
+    const webdavFree = await buildWorkerEnv();
+    t.after(() => webdavFree.d1.close());
+    silence();
+    t.after(restore);
+
+    await call(webdavFree.env, '/setup');
+    assert.equal(webdavFree.kv.store.get('auto_session_secret'), undefined);
+});
+
+test('SETUP_TOKEN 生效时，/setup 需要带 token', async (t) => {
+    const { d1, env } = await buildWorkerEnv();
+    env.SETUP_TOKEN = 'let-me-in';
+    t.after(() => d1.close());
+    silence();
+    t.after(restore);
+
+    const denied = await call(env, '/setup');
+    assert.equal(denied.status, 403);
+
+    const allowed = await call(env, '/setup?token=let-me-in');
+    assert.equal(allowed.status, 200);
+    assert.equal(d1.query('SELECT id FROM users WHERE is_admin = 1').length, 1);
+});
+
+test('INITIAL_ADMIN_PASSWORD 优先于表单输入', async (t) => {
+    const { d1, env } = await buildWorkerEnv();
+    env.INITIAL_ADMIN_PASSWORD = 'from-env-123';
+    t.after(() => d1.close());
+    silence();
+    t.after(restore);
+
+    const res = await call(env, '/setup', {
+        method: 'POST',
+        body: new URLSearchParams({ password: 'from-form-123' })
+    });
+    assert.match(await res.text(), /from-env-123/);
+});
+
+test('初始化流程不影响普通鉴权接口（无 Cookie 仍 401）', async (t) => {
+    const app = await createTestApp({ config: {} });
+    t.after(() => app.d1.close());
+
+    const res = await app.anonymous('/api/items/recent');
+    assert.equal(res.status, 401);
+});
