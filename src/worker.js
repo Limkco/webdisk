@@ -43,11 +43,51 @@ const toMutableResponse = (res) => new Response(res.body, {
 const servePage = async (c, filename) => {
     if (c.env.ASSETS) {
         const url = new URL(c.req.url);
+        // 保留原 query（资源版本号 ?v=xxx 就靠它，也避免把原路径里的参数丢掉）
         url.pathname = '/' + filename.replace(/\.html$/, '');
-        return toMutableResponse(await c.env.ASSETS.fetch(new Request(url, c.req.raw)));
+        const html = await normalizeHtmlCache(c, url);
+        return html || await c.env.ASSETS.fetch(new Request(url, c.req.raw));
     }
     return c.text("Environment Error: ASSETS binding not found", 500);
 };
+
+// =================================================================================
+// 静态资源版本号
+// ---------------------------------------------------------------------------------
+// HTML 里引用的是 /manager.js、/manager.css 这种稳定路径，一旦被 CDN/浏览器长期缓存，
+// 发布新版本后用户会「怎么刷都是旧代码」。这里用构建期注入的内容指纹做版本号：
+//   /manager.js  →  /manager.js?v=<hash>
+// 指纹由 scripts/asset-version.mjs 在 build 时写进 _worker.js，
+// 因此每个版本 URL 都不同，可以放心给静态资源设一年 immutable 缓存。
+// =================================================================================
+const ASSET_VERSION = typeof __ASSET_VERSION__ === 'string' ? __ASSET_VERSION__ : 'dev';
+
+function versionedAsset(pathname) {
+    if (!ASSET_VERSION || ASSET_VERSION === 'dev') return pathname;
+    return `${pathname}${pathname.includes('?') ? '&' : '?'}v=${ASSET_VERSION}`;
+}
+
+// HTML 里的 <script src>/<link href> 带上版本号；写回 Cache-Control 让 HTML 不被长期缓存
+const versionAssetRefs = (html) => html
+    .replace(/(<(?:script|link)\b[^>]*?\b(?:src|href)=")(\/[^"?#]+\.(?:js|css))(")/g,
+        (match, pre, pathname, post) => `${pre}${versionedAsset(pathname)}${post}`);
+
+async function normalizeHtmlCache(c, url) {
+    if (!c.env.ASSETS) return null;
+    const res = await c.env.ASSETS.fetch(new Request(url, c.req.raw));
+    if (!res.ok) return null;
+    const type = res.headers.get('content-type') || '';
+    if (!type.includes('text/html')) return null;
+
+    const html = await res.text();
+    const out = new Response(versionAssetRefs(html), {
+        status: res.status,
+        statusText: res.statusText,
+        headers: new Headers(res.headers)
+    });
+    out.headers.set('Cache-Control', 'no-cache');
+    return out;
+}
 
 // =================================================================================
 // [空文件] 0 字节文件的统一处理
@@ -614,7 +654,21 @@ const initMiddleware = async (c, next) => {
         await next();
     } catch (e) { throw e; }
 };
+// 静态资源缓存头：带 ?v=<内容指纹> 的可长缓存（见 versionAssetRefs）
+app.use('*', async (c, next) => {
+    await next();
+    const path = new URL(c.req.url).pathname;
+    if (!isStaticAssetPath(path) || !c.res || c.res.status !== 200) return;
+    try {
+        const res = new Response(c.res.body, { status: c.res.status, headers: new Headers(c.res.headers) });
+        if (c.req.query('v')) res.headers.set('Cache-Control', 'public, max-age=31536000, immutable');
+        else if (!res.headers.has('Cache-Control')) res.headers.set('Cache-Control', 'public, max-age=3600');
+        c.res = res;
+    } catch (e) { /* 头不可写时忽略 */ }
+});
+
 app.use('*', initMiddleware);
+
 
 // =================================================================================
 // 4. 分享页面

@@ -105,18 +105,42 @@ CF_PAGES_URL=https://你的项目.pages.dev npm run bind
 配好之前访问站点不会只给一句 500，而是一张**自助修复页**（503 页面），
 直接告诉你缺哪个绑定、三种补法各怎么做。
 
-#### 用 Git 集成就能彻底免手动
+#### 用 Git 集成就能彻底免手动（推荐长期使用）
 
-把仓库连到 Pages（**Create application → Pages → Connect to Git**），构建设置：
+把仓库连到 Pages：**Create application → Pages → Connect to Git**，构建设置填：
 
-* Build command：`npm run build`
-* Build output directory：`public`
+| 项 | 值 |
+| --- | --- |
+| Framework preset | None |
+| Build command | `npm run build` |
+| Build output directory | `public` |
+| 环境变量 | 可选，一般不需要 |
 
-之后每次 push，Cloudflare 自己构建并读取 `wrangler.jsonc` 应用绑定 —— 连绑定都不用配。
-（首次仍需在项目里建好 KV/D1 一次，或用上面 ① 让它们先被创建出来。）
+之后每次 push，Cloudflare 自己构建并读取仓库里的 `wrangler.jsonc` 应用绑定——
+**绑定、兼容性标志、密钥都不用再点**。首次仍需让 KV/D1 存在一次：
+
+* 用 `npm run deploy:pages` 跑一次（顺带把 ID 回写进 `wrangler.jsonc` 并提交），或
+* 在控制台建好两个资源后，把 ID 填进 `wrangler.jsonc` 的 `id` / `database_id` 再 push。
 
 > `wrangler.jsonc` 里带着 `pages_build_output_dir`，一旦被 Pages 采用，dashboard 对应字段会变成只读——
 > 配置只有一个来源（仓库），不会再出现「控制台和代码打架」。
+
+### 静态资源缓存与版本号
+
+前端在 HTML 里引用的是 `/manager.js`、`/manager.css` 这种稳定路径。如果让 CDN/浏览器长期缓存它们，
+发版后用户会「怎么刷都是旧代码」。所以构建时会做两件事：
+
+1. **内容指纹**：`scripts/asset-version.mjs` 对 `public/` 下所有 js/css/字体/图片算哈希（12 位），
+   注入 `_worker.js`，渲染 HTML 时自动把引用改写成 `/manager.js?v=<指纹>`。
+2. **缓存策略**（生成的 `public/_headers`，Pages 自动识别）：
+
+| 路径 | Cache-Control | 理由 |
+| --- | --- | --- |
+| `/`、`*.html` | `no-cache` | 页面必须回源，才能拿到新的版本号 |
+| `/vendor/*`、`*.js`、`*.css` | `public, max-age=31536000, immutable` | URL 带指纹，内容变了 URL 就变 |
+| `/api/*`、`/share/*` | `no-store` | 由 worker 自行控制 |
+
+副作用是好的：发版后用户只要刷新一次 HTML，就会自动拿到全新的 JS/CSS，不会出现新旧混用。
 
 ### 开始使用
 初始化完成后访问首页 `/` 登录即可。
