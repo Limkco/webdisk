@@ -10,13 +10,20 @@ export CLOUDFLARE_ACCOUNT_ID=...
 npm run deploy:pages                # = node scripts/deploy-pages.mjs
 ```
 
-脚本会依次：`npm run build` → 创建（或复用）KV `CONFIG_KV` 与 D1 `netfile-db` →
-`wrangler pages deploy public` → 通过 Pages API 把 `CONFIG_KV` / `DB` 写进
-production 与 preview 两套配置 → 把资源 ID 回写进 `wrangler.jsonc`（下次可复现）。
-**不需要兼容性标志**：代码已不依赖任何 `node:` 内建模块（见下节）。
+脚本会依次：
 
-> 想指定项目名：`npm run deploy:pages -- --project 我的网盘`。
-> 从自己的账号从零开始时，把 `wrangler.jsonc` 里 `id` / `database_id` 删掉也行，脚本会创建新资源并回写。
+1. `npm run build`（生成 `public/_worker.js`）
+2. 确保 Pages 项目存在（不存在就创建）
+3. **自动创建（或复用）KV `CONFIG_KV` 与 D1 `netfile-db`，并把 ID 回写进 `wrangler.jsonc`**
+4. `wrangler pages deploy public` —— Cloudflare 读取 `wrangler.jsonc` 应用绑定
+5. 再用 Pages API 显式写一次绑定作为兜底（兼容“配置晚于部署生效”的情况）
+
+> **仓库里不写任何账号 ID**：`wrangler.jsonc` 的 `kv_namespaces` / `d1_databases` 只有 `binding` 和
+> `database_name`。任何人 clone 下来配好 token 直接 `npm run deploy:pages` 就能部署到自己的账号，
+> 不会连到别人的数据库。脚本跑完会就地回写 ID（`.gitignore` 之外，可提交也可丢弃）。
+
+可选环境变量：`CF_PROJECT_NAME`（项目名，默认取配置里的 `name`）、`CF_KV_NAME`、`CF_D1_NAME`、
+`CF_BRANCH`（默认 `main`）、`SESSION_SECRET`（不设也行）。
 
 部署完成后直接打开 `https://<项目名>.pages.dev/`：没初始化时会自动跳到 `/setup`，
 点一下按钮就创建好管理员（表结构由 `/setup` 自动建，**不需要迁移命令、不需要环境变量**），
@@ -28,7 +35,7 @@ production 与 preview 两套配置 → 把资源 ID 回写进 `wrangler.jsonc`�
 | --- | --- |
 | `SESSION_SECRET` | 首次请求自动生成 24 字节随机密钥并存入 `CONFIG_KV`（跨 isolate 复用，重启不失效）。想自己掌控密钥时再用 `wrangler pages secret put SESSION_SECRET` 覆盖。 |
 | `INITIAL_ADMIN_PASSWORD` | `/setup` 随机生成 16 位密码并显示在页面上，“重置初始密码”可再生成一个。 |
-| `SETUP_TOKEN` | 不设置时 `/setup` 只对“尚未初始化”的实例有效；**已初始化后想重置密码必须设置它**（见下文）。 |
+| `SETUP_TOKEN` | 不设置时 `/setup` 只对“尚未初始化”的实例有效；已初始化后重置密码需要它或当前 admin 密码（见下文）。 |
 
 ### 为什么不再需要 `nodejs_compat`
 
@@ -66,9 +73,19 @@ production 与 preview 两套配置 → 把资源 ID 回写进 `wrangler.jsonc`�
 如果坚持用网页拖拽：先创建 KV 和 D1，上传后再到 **Settings → Functions** 手动加两个绑定
 并重新部署一次（旧流程见下节）。
 
-### 备选：纯手动 / GitHub 集成
+### GitHub Actions 一键部署
 
-1. 在 **Workers & Pages → KV** 创建命名空间（如 `netdrv-kv`）、在 **D1** 创建数据库（如 `netfile-db`）。
+仓库的 **Build & Deploy** 工作流支持 `workflow_dispatch` 选择 `deploy_target`：
+
+* `build-only`（默认）：只构建并产出 `webdisk-pages.zip`（`compression-level: 0`，单层，可直接拖进 Pages）。
+* `pages`：自动创建/复用 D1 + KV、回写 `wrangler.jsonc` 并部署 Pages。
+
+需要仓库 secrets：`CLOUDFLARE_API_TOKEN`（Pages:Edit + Workers KV Storage:Edit + D1:Edit）、
+`CLOUDFLARE_ACCOUNT_ID`；可选 vars：`CLOUDFLARE_PAGES_PROJECT`。
+
+### 备选：纯手动
+
+1. 在 **Workers & Pages → KV** 创建命名空间（如 `CONFIG_KV`）、在 **D1** 创建数据库（如 `netfile-db`）。
 2. **Create application → Pages → Upload assets**，把构建产物（`public/`，含 `_worker.js`）拖进去部署。
 3. **Settings → Functions**：加 KV 绑定 `CONFIG_KV`、D1 绑定 `DB`（变量名必须完全一致）。
    *不需要再加 `nodejs_compat`。*

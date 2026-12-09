@@ -14,14 +14,14 @@
   "compatibility_date": "2023-12-01",
   "compatibility_flags": [],
 
-  // 下面两个 ID 属于当前部署账号，不是密钥。
-  // 想在自己的账号里从零开始：删掉 id / database_id 两行后执行 `npm run deploy:pages`，
-  // 脚本会创建资源并把新 ID 回写到这里；也可以手动改成本账号的 ID。
+  // 这里刻意不写 id / database_id：
+  // `npm run deploy:pages` 会自动创建（或复用）KV 与 D1，并把新 ID 回写到这个文件，
+  // 然后部署时 Cloudflare 会读取本文件应用绑定。仓库里因此不需要任何账号相关的 ID。
   "kv_namespaces": [
-    { "binding": "CONFIG_KV", "id": "baff4384e03342e599638f826b563940" }
+    { "binding": "CONFIG_KV" }
   ],
   "d1_databases": [
-    { "binding": "DB", "database_name": "netfile-db", "database_id": "1f21da5d-46b1-4232-bf44-4689b7417467" }
+    { "binding": "DB", "database_name": "netfile-db" }
   ]
 
   // 环境变量全部可选，不配置也能零配置启动：
