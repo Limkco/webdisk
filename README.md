@@ -171,8 +171,12 @@ CF_PAGES_URL=https://你的项目.pages.dev npm run bind
 * **密码**: 初始化时设置/生成的密码
 * *请登录后立即修改密码。*
 
-> 匿名注册默认关闭。需要开放时设置 `ALLOW_REGISTRATION=true`，或由管理员在后台添加用户。
-> 也可以保持关闭、在后台「邀请码」里生成邀请码（形如 `XXXX-XXXX-XXXX`，可限制使用次数与有效期），把邀请码发给对方在注册页填写即可。
+> **匿名注册默认关闭。** 想放开时不用改配置、也不用重新部署：登录后台，在「注册与邀请码」里勾选**开放自由注册**即可，立即生效；取消勾选立即恢复关闭。
+>
+> 保持关闭时，有三种方式给人开号：
+> 1. 管理员在后台「用户管理」里直接添加；
+> 2. 后台「注册与邀请码」里生成邀请码（形如 `XXXX-XXXX-XXXX`，可限制使用次数与有效期），把邀请码发给对方在注册页填写；
+> 3. 老部署若设了环境变量 `ALLOW_REGISTRATION=true` 仍然有效 —— 但只要在面板上保存过一次开关，就以面板设置为准（`POST /api/admin/registration` 传 `{"allowRegistration":true|false}` 可脚本化操作）。
 
 ### 定时清理
 Pages Functions 不支持 `scheduled` 事件，因此应用会在请求路径上执行“每天最多一次”的兜底清理（过期会话、回收站超过保留期的内容）；管理员也可以调用 `POST /api/admin/maintenance` 手动触发。若以 Worker + Cron Trigger 方式部署，`scheduled` 处理器同样会工作。

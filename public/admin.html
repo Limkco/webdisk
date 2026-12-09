@@ -238,8 +238,18 @@
     </div>
 
     <div class="section">
-        <h3><i class="fas fa-ticket-alt"></i> 邀请码</h3>
-        <p style="font-size:0.85rem; color:#666; margin-top:0;">未开启自由注册（环境变量 ALLOW_REGISTRATION=true）时，新用户必须凭邀请码注册。</p>
+        <h3><i class="fas fa-user-plus"></i> 注册与邀请码</h3>
+
+        <div class="form-group" style="margin-bottom:14px;">
+            <label class="checkbox-label" style="display:flex; align-items:center; gap:8px; cursor:pointer;">
+                <input type="checkbox" id="allowRegistration" data-action="toggleRegistration" data-event="change">
+                <span>开放自由注册<span style="color:#999; font-weight:normal;">（关闭时新用户必须凭邀请码注册）</span></span>
+            </label>
+            <p id="registrationHint" style="font-size:0.82rem; color:#888; margin:6px 0 0 24px;">当前：关闭（默认）</p>
+        </div>
+
+        <hr style="border:0; border-top:1px solid #eee; margin:16px 0;">
+        <p style="font-size:0.85rem; color:#666; margin-top:0;">邀请码：即使关闭自由注册，也可以用它放行特定用户。</p>
         <div class="form-row" style="align-items:flex-end;">
             <div class="form-group">
                 <label>可使用次数:</label>

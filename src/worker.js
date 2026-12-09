@@ -1409,9 +1409,12 @@ app.post('/login/2fa', async (c) => {
 
 app.post('/register', async (c) => {
     // 默认关闭匿名注册（与 /register 页面的提示一致）。
-    // - 设置环境变量 ALLOW_REGISTRATION=true 可开放自由注册
-    // - 否则必须提供管理员生成的邀请码
-    const openRegistration = String(c.env.ALLOW_REGISTRATION).toLowerCase() === 'true';
+    // 优先级：管理面板开关（KV config.allowRegistration）> 环境变量 ALLOW_REGISTRATION。
+    // 面板开关可以在线切换、立即生效；默认值是 false，即关闭。
+    const config = c.get('config') || {};
+    const openRegistration = config.allowRegistration === true
+        || (config.allowRegistration === undefined
+            && String(c.env.ALLOW_REGISTRATION).toLowerCase() === 'true');
 
     const db = c.get('db');
 
@@ -2832,6 +2835,32 @@ app.get('/api/admin/storage-mode', adminMiddleware, async (c) => c.json({
     r2Bound: !!c.env.R2,
     presignSupported: c.get('config').storageMode === 's3'
 }));
+
+// 开放注册开关：默认关闭。改完立即生效（配置有 15s 进程内缓存，save 会主动失效）。
+app.get('/api/admin/registration', adminMiddleware, async (c) => {
+    const config = c.get('config') || {};
+    const envDefault = String(c.env.ALLOW_REGISTRATION).toLowerCase() === 'true';
+    const explicit = typeof config.allowRegistration === 'boolean';
+    return c.json({
+        // 面板上显示"实际生效"的值：面板设置优先，未设置过才回落到环境变量
+        allowRegistration: explicit ? config.allowRegistration : envDefault,
+        envDefault,
+        explicit
+    });
+});
+
+app.post('/api/admin/registration', adminMiddleware, async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    if (typeof body.allowRegistration !== 'boolean') {
+        return c.json({ success: false, message: 'allowRegistration 必须是布尔值' }, 400);
+    }
+    await c.get('configManager').save({ allowRegistration: body.allowRegistration });
+    audit(c, 'registration_toggle', {
+        userId: c.get('user').id,
+        target: body.allowRegistration ? 'open' : 'closed'
+    });
+    return c.json({ success: true, allowRegistration: body.allowRegistration });
+});
 
 app.post('/api/admin/storage-mode', adminMiddleware, async (c) => {
     const body = await c.req.json().catch(() => ({}));
