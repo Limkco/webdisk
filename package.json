@@ -16,7 +16,8 @@
     "start": "npm run dev",
     "test": "node --test tests/*.test.mjs tests/frontend/*.test.mjs",
     "test:frontend": "node --test tests/frontend/*.test.mjs",
-    "deploy:pages": "node scripts/deploy-pages.mjs"
+    "deploy:pages": "node scripts/deploy-pages.mjs",
+    "bind": "node scripts/bind-pages.mjs"
   },
   "dependencies": {
     "aws4fetch": "^1.0.20",

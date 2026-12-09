@@ -557,8 +557,21 @@ const initMiddleware = async (c, next) => {
     }
 
     try {
-        if (!c.env.DB) throw new Error("缺少 D1 数据库绑定 (DB)");
-        if (!c.env.CONFIG_KV) throw new Error("缺少 KV 绑定 (CONFIG_KV)");
+        // 绑定缺失时给出可操作的自助修复页（网页拖拽部署后最常遇到）
+        const missing = [];
+        if (!c.env.DB) missing.push({ binding: 'DB', what: 'D1 数据库' });
+        if (!c.env.CONFIG_KV) missing.push({ binding: 'CONFIG_KV', what: 'KV 命名空间' });
+        if (missing.length) {
+            const message = `缺少绑定：${missing.map(m => `${m.binding} (${m.what})`).join('、')}`;
+            if (path.startsWith('/api')) return c.json({ success: false, message, missing: missing.map(m => m.binding) }, 500);
+            const wantsHtml = (c.req.header('accept') || '').includes('text/html');
+            const res = wantsHtml
+                ? c.html(missingBindingsPage(missing), 503)
+                : c.text(`${message}\n\n请在 Pages 项目 Settings → Bindings 里添加后 Redeploy，` +
+                    `或在仓库里执行 \`npm run deploy:pages\` 自动完成。`, 503);
+            res.headers.set('Cache-Control', 'no-store');
+            return res;
+        }
 
         // 会话密钥：优先用 SESSION_SECRET；未配置时自动在 CONFIG_KV 里生成并复用，
         // 这样拖拽部署后无需任何手动配置即可启动（不共用内置默认密钥）。
@@ -1131,6 +1144,35 @@ ${extraCss}
 </style></head><body><div class="card">
 ${body}
 </div></body></html>`;
+}
+
+
+// 手动上传（网页拖拽）部署后最常见的状态：文件传上去了，但项目里没有 D1/KV 绑定。
+// Cloudflare 的拖拽上传没有绑定入口，所以这里给一张自助修复页，而不是一句 500 报错。
+function missingBindingsPage(missing) {
+    const items = missing.map(m => `<li><code>${escapeHtml(m.binding)}</code> — ${escapeHtml(m.what)}</li>`).join('');
+    return renderPage(`还差 ${missing.length} 个绑定 · 网盘`, `
+<h1>还差一步：绑定 ${missing.length} 个资源</h1>
+<p class="hint">文件已经上传成功了。Cloudflare 的「拖拽上传」没有绑定入口，
+下面 ${missing.length} 个绑定需要补上才能启动；补完点一下 Redeploy 即可。</p>
+<ul class="hint" style="padding-left:20px;line-height:2">${items}</ul>
+
+<h2 style="font-size:15px;margin:22px 0 8px">方式 A：控制台手动（约 1 分钟）</h2>
+<ol class="hint" style="padding-left:20px;line-height:1.9">
+  <li>本页面对应的项目 → <b>Settings</b> → <b>Bindings</b></li>
+  <li><b>Add</b> → D1 database：Variable name <code>DB</code>，选择（或新建）一个数据库</li>
+  <li><b>Add</b> → KV namespace：Variable name <code>CONFIG_KV</code>，选择（或新建）一个命名空间</li>
+  <li>回到 <b>Deployments</b>，对最新一次部署点 <b>Redeploy</b></li>
+</ol>
+
+<h2 style="font-size:15px;margin:22px 0 8px">方式 B：一条命令全自动</h2>
+<p class="hint">在仓库里执行下面这行：它会自动创建/复用 KV 与 D1、回写配置并重新部署。</p>
+<pre style="background:#0f172a;color:#e2e8f0;padding:12px;border-radius:8px;overflow:auto;font-size:13px">export CLOUDFLARE_API_TOKEN=...
+export CLOUDFLARE_ACCOUNT_ID=...
+npm run deploy:pages</pre>
+<p class="hint">不需要兼容性标志，也不需要 SESSION_SECRET。</p>
+<button class="btn" onclick="location.reload()">我配好了，重新检查</button>
+`);
 }
 
 async function establishSession(c, user, rememberMe) {

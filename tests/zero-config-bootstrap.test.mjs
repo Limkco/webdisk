@@ -255,3 +255,38 @@ test('初始化流程不影响普通鉴权接口（无 Cookie 仍 401）', async
     const res = await app.anonymous('/api/items/recent');
     assert.equal(res.status, 401);
 });
+
+test('缺少 D1/KV 绑定时返回自助修复页（503），不再是裸 500 报错', async (t) => {
+    silence();
+    t.after(restore);
+
+    // 什么都不绑：模拟「网页拖拽上传完成，但项目里没有 D1/KV」
+    const emptyEnv = { ASSETS: { fetch: async () => new Response('page', { headers: { 'Content-Type': 'text/html' } }) } };
+    const page = await call(emptyEnv, '/', { headers: { accept: 'text/html' } });
+    assert.equal(page.status, 503);
+    const html = await page.text();
+    assert.match(html, /Bindings/, '应该提示去 Settings → Bindings');
+    assert.match(html, /DB/, '应该点名缺失的 DB');
+    assert.match(html, /CONFIG_KV/, '应该点名缺失的 CONFIG_KV');
+    assert.match(html, /npm run deploy:pages/, '应该给出自动化命令');
+
+    // API 请求返回结构化 JSON，方便前端提示
+    const api = await call(emptyEnv, '/api/items/recent', { headers: { accept: 'application/json' } });
+    assert.equal(api.status, 500);
+    const payload = await api.json();
+    assert.deepEqual(payload.missing.sort(), ['CONFIG_KV', 'DB']);
+});
+
+test('只缺一个绑定时，页面只提示缺的那个', async (t) => {
+    silence();
+    t.after(restore);
+    const { d1, env } = await buildWorkerEnv();
+    t.after(() => d1.close());
+    delete env.CONFIG_KV;
+
+    const res = await call(env, '/', { headers: { accept: 'text/html' } });
+    assert.equal(res.status, 503);
+    const html = await res.text();
+    assert.match(html, /CONFIG_KV/);
+    assert.match(html, /还差 1 个绑定/);
+});
