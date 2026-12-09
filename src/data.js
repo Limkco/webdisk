@@ -1,4 +1,3 @@
-import path from 'node:path';
 import { encrypt, decrypt } from './crypto.js';
 
 // [修复] 增加 tg_message_id 字段
@@ -1374,7 +1373,7 @@ export async function scanStorageAndImport(db, storage, userId, storageType, log
         for (const remote of remoteFiles) {
             const existing = await db.get("SELECT 1 FROM files WHERE file_id = ? AND user_id = ?", [remote.fileId, userId]);
             if (existing) { skipCount++; continue; }
-            const fileName = path.basename(remote.fileId);
+            const fileName = String(remote.fileId || '').split('/').pop();
             if (!fileName || fileName.startsWith('.')) continue;
             const uniqueName = await getUniqueName(db, rootFolder.id, fileName, userId, 'file');
             const messageId = crypto.randomUUID();

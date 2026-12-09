@@ -8,10 +8,11 @@
   // 构建产物目录。存在这个键时，Cloudflare 会把本文件当作 Pages 项目的配置来源。
   "pages_build_output_dir": "./public",
 
-  // nodejs_compat 是必需的：src/crypto.js、src/data.js 用到 node:crypto / node:buffer / node:path。
-  // 用 `npm run deploy:pages` 部署时脚本会自动把它写进项目配置，无需手动勾选。
+  // 不再需要 nodejs_compat：src/crypto.js 用 Web Crypto + 纯 JS 原语实现，
+  // bcryptjs 的随机源改为 crypto.getRandomValues，源码里没有任何 node: 内建模块。
+  // 如果从旧版本升级，npm run deploy:pages 会把项目上残留的 nodejs_compat 一并清掉。
   "compatibility_date": "2023-12-01",
-  "compatibility_flags": ["nodejs_compat"],
+  "compatibility_flags": [],
 
   // 下面两个 ID 属于当前部署账号，不是密钥。
   // 想在自己的账号里从零开始：删掉 id / database_id 两行后执行 `npm run deploy:pages`，

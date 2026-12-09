@@ -9,7 +9,7 @@
 // - DELETE 走回收站（软删除），与网页端行为一致，可在回收站还原
 // - PUT 覆盖已有文件时直接替换并回收旧对象，不产生版本历史（避免同步盘把历史撑爆）
 
-import bcrypt from 'bcryptjs';
+import bcrypt from './bcrypt-random.js';
 import * as data from './data.js';
 import { resolveStorageForFile } from './storage/index.js';
 import { buildObjectKey } from './storage/keys.js';

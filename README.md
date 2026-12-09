@@ -1,8 +1,8 @@
 ## ☁️ 部署：一条命令零配置（推荐）
 
-Cloudflare 控制台的「拖拽上传」**只能上传文件**，没法顺带设置 D1/KV 绑定和 `nodejs_compat` 兼容性标志，
+Cloudflare 控制台的「拖拽上传」**只能上传文件**，没法顺带创建并绑定 D1/KV，
 所以纯网页拖拽必然停在“缺少 D1 数据库绑定”这一步。想真正“零配置启动”，用仓库自带的脚本，
-它把创建资源、上传、写绑定、开兼容标志全部自动化：
+它把创建资源、上传、写绑定全部自动化（兼容性标志也不需要了，见下节）：
 
 ```bash
 export CLOUDFLARE_API_TOKEN=...     # 权限：Pages:Edit、Workers KV Storage:Edit、D1:Edit
@@ -11,8 +11,9 @@ npm run deploy:pages                # = node scripts/deploy-pages.mjs
 ```
 
 脚本会依次：`npm run build` → 创建（或复用）KV `CONFIG_KV` 与 D1 `netfile-db` →
-`wrangler pages deploy public` → 通过 Pages API 把 `CONFIG_KV` / `DB` / `nodejs_compat` 写进
+`wrangler pages deploy public` → 通过 Pages API 把 `CONFIG_KV` / `DB` 写进
 production 与 preview 两套配置 → 把资源 ID 回写进 `wrangler.jsonc`（下次可复现）。
+**不需要兼容性标志**：代码已不依赖任何 `node:` 内建模块（见下节）。
 
 > 想指定项目名：`npm run deploy:pages -- --project 我的网盘`。
 > 从自己的账号从零开始时，把 `wrangler.jsonc` 里 `id` / `database_id` 删掉也行，脚本会创建新资源并回写。
@@ -29,38 +30,54 @@ production 与 preview 两套配置 → 把资源 ID 回写进 `wrangler.jsonc`�
 | `INITIAL_ADMIN_PASSWORD` | `/setup` 随机生成 16 位密码并显示在页面上，“重置初始密码”可再生成一个。 |
 | `SETUP_TOKEN` | 不设置时 `/setup` 只对“尚未初始化”的实例有效；**已初始化后想重置密码必须设置它**（见下文）。 |
 
+### 为什么不再需要 `nodejs_compat`
+
+旧实现依赖三个 Node 内建模块，所以必须打开 `nodejs_compat`：
+
+| 旧依赖 | 现在 |
+| --- | --- |
+| `node:crypto` 的 `createCipheriv` / `createHmac` / `randomBytes` | `src/crypto.js` 改为 Web Crypto（`crypto.getRandomValues`）+ 纯 JS 的 AES-256-CBC / HMAC-SHA256 / SHA-256 实现（已用 FIPS-197 与 RFC 向量对照验证） |
+| `node:buffer` 的 `Buffer` | 改为 `Uint8Array` / `TextEncoder` / `TextDecoder` |
+| `node:path` 的 `path.basename` | 改为字符串切片（只在导入外部存储文件时用到） |
+| `bcryptjs` 内部的 `require("crypto").randomBytes` | 通过 `bcrypt.setRandomFallback` 指向 `crypto.getRandomValues`（`src/bcrypt-random.js`） |
+
+结果是打包产物里 `node:` 引用为 0，部署时**不需要任何兼容性标志**。
+`tests/crypto-webcrypto.test.mjs` 会用 `node:crypto` 作为对照实现，保证
+“旧密文能解、新密文 Node 能解、签名互通”，升级不会让已发出的链接失效。
+
 ### 忘记密码 / 重置
 
 * 已登录：个人设置或管理后台改密码。
-* 忘了密码且没有 `SETUP_TOKEN`：在 D1 控制台执行 `DELETE FROM auth_tokens` 清会话，
-  或重新部署时加上 `SETUP_TOKEN` 后访问 `/setup?token=…` 重置；也可以直接改
+* 忘记密码：访问 `/setup` 页面里的「忘了 admin 密码？点这里重置」，输入**当前密码**
+  或部署时设置的 `SETUP_TOKEN`，即可重置（不需要登录）。
+* 两者都没有时：在 D1 控制台执行 `DELETE FROM auth_tokens` 清会话，或直接改
   `users.password`（bcrypt 哈希）。
-* 没有 `SETUP_TOKEN` 时 `POST /setup` 不能重置密码——否则任何人都能接管实例。
+* 没有任何凭据时 `POST /setup` 不会重置密码——否则任何人都能接管实例。
 
 ### 为什么不能“拖个 zip 就完事”
 
 | 需要的东西 | 网页拖拽能做到吗 | 自动化方式 |
 | --- | --- | --- |
 | 上传 `public/`（含 `_worker.js`） | ✅ 可以 | `wrangler pages deploy public` |
-| `nodejs_compat`（`node:crypto`/`node:buffer`/`node:path` 必需） | ❌ 设置里没有入口 | `npm run deploy:pages` 通过 API 写入 |
-| D1 `DB` / KV `CONFIG_KV` 绑定 | ❌ 没有入口 | 同上（脚本会创建资源） |
-| `SESSION_SECRET` | ❌ | 不需要，worker 自动生成 |
+| D1 `DB` / KV `CONFIG_KV` 绑定 | ❌ 没有入口 | `npm run deploy:pages` 通过 API 写入（资源也会自动创建） |
+| `SESSION_SECRET` | ❌ | 不需要，worker 自动生成并持久化到 KV |
+| `nodejs_compat` 兼容性标志 | — | **已不再需要**，代码是纯 Web Crypto 实现 |
 
-如果坚持用网页拖拽：先创建 KV 和 D1，上传后再到 **Settings → Functions** 手动加
-`nodejs_compat` 与两个绑定并重新部署一次（旧流程见下节）。
+如果坚持用网页拖拽：先创建 KV 和 D1，上传后再到 **Settings → Functions** 手动加两个绑定
+并重新部署一次（旧流程见下节）。
 
 ### 备选：纯手动 / GitHub 集成
 
 1. 在 **Workers & Pages → KV** 创建命名空间（如 `netdrv-kv`）、在 **D1** 创建数据库（如 `netfile-db`）。
 2. **Create application → Pages → Upload assets**，把构建产物（`public/`，含 `_worker.js`）拖进去部署。
-3. **Settings → Functions**：加兼容性标志 `nodejs_compat`；
-   加 KV 绑定 `CONFIG_KV`、D1 绑定 `DB`（变量名必须完全一致）。
+3. **Settings → Functions**：加 KV 绑定 `CONFIG_KV`、D1 绑定 `DB`（变量名必须完全一致）。
+   *不需要再加 `nodejs_compat`。*
 4. 重新部署一次让配置生效，然后访问 `https://<项目>.pages.dev/setup`。
 5. 可选变量：`SETUP_TOKEN`、`INITIAL_ADMIN_PASSWORD`、`ALLOW_REGISTRATION`、`TRASH_RETENTION_DAYS`、
    `TG_BOT_TOKEN` / `TG_CHAT_ID`。
 
 > `wrangler.jsonc` 里带着 `pages_build_output_dir`，Cloudflare 会把它当作 Pages 项目的配置来源；
-> 用 GitHub 集成 / wrangler 部署时，绑定与兼容标志会直接来自这个文件，dashboard 里对应字段变为只读。
+> 用 GitHub 集成 / wrangler 部署时，绑定会直接来自这个文件，dashboard 里对应字段变为只读。
 
 ### 开始使用
 初始化完成后访问首页 `/` 登录即可。
@@ -128,11 +145,12 @@ UPDATE folders SET password = NULL WHERE id = 文件夹ID
 
 ```bash
 npm run build
-npx wrangler pages dev public --kv CONFIG_KV --d1 DB --compatibility-flags nodejs_compat
+npx wrangler pages dev public            # 绑定来自 wrangler.jsonc，无需兼容性标志
 # 不设 SESSION_SECRET：访问 http://localhost:8788/ 会自动跳到 /setup
 ```
 
 `wrangler pages dev` 使用本地模拟的 D1/KV，数据和线上无关，可以放心反复清库重试。
 
-> 自动化回归：`tests/zero-config-bootstrap.test.mjs` 覆盖“缺少 SESSION_SECRET 自动生成密钥、
-> 未初始化自动跳转 /setup、一次 POST 建好管理员、SETUP_TOKEN 限制重置”等场景。
+> 自动化回归：
+> * `tests/zero-config-bootstrap.test.mjs`：自动生成会话密钥、未初始化自动跳转 `/setup`、一次 POST 建好管理员、重置需要凭据。
+> * `tests/crypto-webcrypto.test.mjs`：AES-256 / SHA-256 标准向量，以及和 `node:crypto` 的密文、签名互通（保证升级不破坏旧链接）。

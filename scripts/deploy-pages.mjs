@@ -8,8 +8,11 @@
  *
  *   1. 创建（或复用）KV 命名空间与 D1 数据库
  *   2. 首次部署 Pages 项目（上传 public/，其中含 _worker.js）
- *   3. 通过 Pages API 把绑定、兼容性标志写进项目部署配置
+ *   3. 通过 Pages API 把绑定写进项目部署配置（不需要兼容性标志）
  *   4. 可选：写入 SESSION_SECRET（不写也能跑，worker 会自动生成并存在 KV 里）
+ *
+ * 注：代码已不依赖 node: 内建模块，因此不再写 nodejs_compat；
+ * 从旧版本升级时会顺带把项目上残留的该标志清掉。
  *
  * 用法：
  *   export CLOUDFLARE_API_TOKEN=...      # 需要 Pages:Edit、Workers KV:Edit、D1:Edit
@@ -143,7 +146,8 @@ const BINDINGS = {};
 function deploymentConfig() {
     const config = {
         compatibility_date: readCompatibilityDate(),
-        compatibility_flags: ['nodejs_compat'],
+        // 纯 Web Crypto 实现后不再需要 nodejs_compat；显式置空可清理老项目上的残留标志
+        compatibility_flags: [],
         kv_namespaces: { CONFIG_KV: { namespace_id: BINDINGS.kv } },
         d1_databases: { DB: { id: BINDINGS.d1 } }
     };
@@ -181,7 +185,8 @@ async function writeBindings() {
         };
     }
     await api('PATCH', `/accounts/${ACCOUNT}/pages/projects/${PROJECT}`, { deployment_configs: patch });
-    console.log('✓ 已写入绑定: CONFIG_KV、DB、nodejs_compat' + (config.env_vars ? '、SESSION_SECRET' : ''));
+    console.log('✓ 已写入绑定: CONFIG_KV、DB' + (config.env_vars ? '、SESSION_SECRET' : '')
+        + '（已移除 nodejs_compat，代码不再需要它）');
 }
 
 // 把实际 ID 写回仓库配置，后续手工 wrangler pages deploy 也能带上

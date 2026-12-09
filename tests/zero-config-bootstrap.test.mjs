@@ -150,20 +150,42 @@ test('/setup 自动建表并创建 admin（无需迁移、无需环境变量）'
     assert.equal(root.length, 1, '同时创建根目录');
 });
 
-test('/setup 已初始化后 GET 幂等；未配置 SETUP_TOKEN 时不允许 POST 重置密码', async (t) => {
+test('/setup 已初始化后 GET 幂等；没有凭据时不允许 POST 重置密码', async (t) => {
     const { d1, env } = await buildWorkerEnv();
     t.after(() => d1.close());
     silence();
     t.after(restore);
 
-    await call(env, '/setup');
+    const first = await call(env, '/setup');
+    const password = /<code id="pw">([0-9a-f]{16})<\/code>/.exec(await first.text())?.[1];
+
     const again = await call(env, '/setup');
     assert.equal(again.status, 200, '重复访问不应再返回 403');
     assert.match(await again.text(), /系统已初始化/);
 
-    // 没有 SETUP_TOKEN 时，POST 不能接管已有实例
+    // 无 SETUP_TOKEN 且不带原密码：不能接管已有实例
     const denied = await call(env, '/setup', { method: 'POST' });
     assert.equal(denied.status, 403);
+
+    // 密码错误同样拒绝
+    const wrong = await call(env, '/setup', {
+        method: 'POST',
+        body: new URLSearchParams({ currentPassword: 'not-the-password' })
+    });
+    assert.equal(wrong.status, 403);
+
+    // 带上正确的当前密码：允许重置
+    const ok = await call(env, '/setup', {
+        method: 'POST',
+        body: new URLSearchParams({ currentPassword: password, password: 'brand-new-pass' })
+    });
+    assert.equal(ok.status, 200);
+    const login = await call(env, '/login', {
+        method: 'POST',
+        redirect: 'manual',
+        body: new URLSearchParams({ username: 'admin', password: 'brand-new-pass' })
+    });
+    assert.equal(login.status, 302);
 });
 
 test('配置 SETUP_TOKEN 后可用 POST /setup 重置初始密码', async (t) => {

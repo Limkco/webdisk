@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { TrieRouter } from 'hono/router/trie-router';
-import bcrypt from 'bcryptjs';
+import bcrypt from './bcrypt-random.js';
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
 
 import Database from './database.js';
@@ -992,9 +992,19 @@ function bootstrapPage({ mode = 'done', password = '', error = '', setupTokenReq
     const lostHint = !password && mode === 'done' && !resetAvailable
         ? '<p class="hint">忘记密码：登录后在管理后台重置；或部署时配置 SETUP_TOKEN 后访问 /setup?token=… 重置初始密码。</p>'
         : '';
+    const resetForm = resetAvailable
+        ? `<details style="margin-top:18px">
+             <summary class="hint" style="cursor:pointer">忘了 admin 密码？点这里重置</summary>
+             <form method="POST" action="/setup">
+               <label>当前的 admin 密码<input name="currentPassword" type="password" autocomplete="current-password" placeholder="已丢密码时留空并在下方填 SETUP_TOKEN"></label>
+               <label>SETUP_TOKEN（若部署时设置过）<input name="token" type="text" autocomplete="off"></label>
+               <label>新的密码（留空自动生成）<input name="password" type="password" autocomplete="new-password"></label>
+               <button class="btn secondary" type="submit">重置密码</button>
+             </form>
+           </details>`
+        : '';
     const actions = mode === 'done'
-        ? `<a class="btn" href="/login">去登录</a>
-           ${resetAvailable ? '<form method="POST" action="/setup" style="display:inline"><input type="hidden" name="token"><button class="btn secondary" type="submit">重置初始密码</button></form>' : ''}`
+        ? `<a class="btn" href="/login">去登录</a>${resetForm}`
         : `<form method="POST" action="/setup">
              ${tokenField}
              <label>初始管理员密码（可留空）<input name="password" type="password" autocomplete="new-password" placeholder="留空自动生成"></label>
@@ -1031,19 +1041,34 @@ app.all('/setup', async (c) => {
 
         const existingAdmin = await findAdmin(db);
         if (existingAdmin) {
-            // 已初始化：GET 幂等返回“已完成”；只有 SETUP_TOKEN 持有者可以重置初始密码，
-            // 避免任何人 POST /setup 就拿到管理员密码。
+            // 已初始化：GET 幂等返回“已完成”；重置密码需要额外凭据（SETUP_TOKEN 或
+            // 原管理员密码），避免任何人 POST /setup 就接管实例。
             if (!isPost) {
-                if (wantsHtml) return c.html(bootstrapPage({ mode: 'done', resetAvailable: !!setupToken }), 200, BOOTSTRAP_FORM_HEADERS);
+                if (wantsHtml) return c.html(bootstrapPage({ mode: 'done', resetAvailable: true }), 200, BOOTSTRAP_FORM_HEADERS);
                 return c.text('系统已初始化。若需重置管理员密码，请登录后在管理后台操作，或删除 D1 中的 auth_tokens 记录。', 200);
             }
-            if (!setupToken) {
+            const adminRow = await db.get('SELECT id, password FROM users WHERE id = ?', [existingAdmin.id]);
+            const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : '';
+            const passwordProven = currentPassword && adminRow && bcrypt.compareSync(currentPassword, adminRow.password);
+            if (!setupToken && !passwordProven) {
+                if (!rateLimit(`setup-reset-denied:${clientIp(c)}`, 10, 60 * 60 * 1000)) {
+                    return c.text('尝试次数过多，请稍后再试', 429);
+                }
+                if (wantsHtml) {
+                    return c.html(bootstrapPage({
+                        mode: 'done',
+                        resetAvailable: true,
+                        error: '重置密码需要 SETUP_TOKEN，或输入当前管理员密码。'
+                    }), 403, BOOTSTRAP_FORM_HEADERS);
+                }
                 return c.text('系统已初始化，无法通过 /setup 重置密码。请登录后在管理后台操作，或在 D1 中执行 DELETE FROM auth_tokens 后重新登录。', 403);
             }
             if (!rateLimit(`setup-reset:${clientIp(c)}`, 5, 60 * 60 * 1000)) {
                 return c.text('尝试次数过多，请稍后再试', 429);
             }
-            const resetPassword = c.env.INITIAL_ADMIN_PASSWORD || (crypto.randomUUID().replace(/-/g, '').slice(0, 16));
+            const requestedNew = typeof body.password === 'string' ? body.password : '';
+            const resetPassword = c.env.INITIAL_ADMIN_PASSWORD
+                || (requestedNew.length >= 6 ? requestedNew : crypto.randomUUID().replace(/-/g, '').slice(0, 16));
             await db.run('UPDATE users SET password = ? WHERE id = ?', [bcrypt.hashSync(resetPassword, 10), existingAdmin.id]);
             await db.run('DELETE FROM auth_tokens WHERE user_id = ?', [existingAdmin.id]);
             if (wantsHtml) return c.html(bootstrapPage({ mode: 'done', password: resetPassword }), 200, BOOTSTRAP_FORM_HEADERS);
