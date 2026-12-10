@@ -103,11 +103,25 @@
                     <label>名称:</label>
                     <input type="text" id="newStorageName" class="form-control" placeholder="例如：家里 NAS">
                 </div>
+            </div>
+            <div class="form-row">
                 <div class="form-group">
                     <label>容量上限（选填）:</label>
                     <input type="text" id="newStorageQuota" class="form-control" placeholder="留空 = 不限，例如 500GB">
                 </div>
+                <div class="form-group">
+                    <label>挂载目录名称:</label>
+                    <input type="text" id="newStorageMountName" class="form-control" placeholder="例如：家里 NAS（留空则不建目录）">
+                </div>
+                <div class="form-group">
+                    <label>远端路径（选填）:</label>
+                    <input type="text" id="newStorageMountPath" class="form-control" value="/" placeholder="/">
+                </div>
             </div>
+            <p style="font-size:0.8rem; color:#888; margin:0 0 10px;">
+                填了「挂载目录名称」就会在你的根目录下建一个同名文件夹并挂到这个源上，
+                之后直接往那个文件夹里上传即可。留空则这个源只做「默认源」，不建目录。
+            </p>
             <div class="form-row" id="newStorageWebdavFields">
                 <div class="form-group">
                     <label>Endpoint:</label>
@@ -166,9 +180,13 @@
 
         <hr style="border:0; border-top:1px solid #eee; margin:18px 0;">
 
-        <h3 style="font-size:1rem;"><i class="fas fa-plug"></i> 目录挂载</h3>
-        <p style="font-size:0.85rem; color:#666; margin-top:0;">
-            把某个<b>空文件夹</b>映射成另一个存储源上的目录。挂载后，该文件夹里的上传会写到那个源。
+        <details>
+        <summary style="cursor:pointer; font-size:0.9rem; color:#0066cc;">
+            <i class="fas fa-plug"></i> 挂到已有目录（高级）
+        </summary>
+        <p style="font-size:0.85rem; color:#666; margin:10px 0 0;">
+            把某个<b>已存在的空文件夹</b>映射成某个存储源上的目录。一般用不着——
+            在上面添加存储源时填「挂载目录名称」就会自动建好目录。这里用于把已有的空目录改挂到别的源。
         </p>
         <div class="form-row">
             <div class="form-group">
@@ -190,6 +208,7 @@
             <button class="btn" data-action="unmountFolder"><i class="fas fa-unlink"></i> 解除挂载</button>
         </div>
         <div id="mountBrowseResult" style="font-size:0.85rem; margin-top:10px;"></div>
+        </details>
     </div>
 
     <div class="section">

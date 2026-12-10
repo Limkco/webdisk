@@ -4,7 +4,7 @@
 // - 目录创建结果缓存，避免批量上传时重复 PROPFIND/MKCOL
 // - 对象名使用随机 ID，避免重命名后同名上传覆盖旧内容
 
-import { buildObjectKey } from './keys.js';
+import { buildObjectKey, toSafeStorageKey } from './keys.js';
 
 function encodePath(path) {
     return String(path).split('/').map(encodeURIComponent).join('/');
@@ -51,13 +51,16 @@ export class WebDAVStorage {
     }
 
     urlFor(key) {
-        return `${this.endpoint}/${encodePath(key)}`;
+        // 兜底：历史上 mount_path 允许过 `..`，这类脏数据拼进 URL 后会被服务端
+        // 归一化成源目录之外的路径（越权）。统一在拼 URL 这一步消掉。
+        const safe = toSafeStorageKey(key);
+        return safe ? `${this.endpoint}/${encodePath(safe)}` : `${this.endpoint}/`;
     }
 
     // 目录 URL 需要以 "/" 结尾，否则不少 WebDAV 服务端会 301/404
     dirUrl(dirPath) {
-        const normalized = String(dirPath || '').replace(/^\/+/, '').replace(/\/+$/, '');
-        return normalized ? `${this.endpoint}/${encodePath(normalized)}/` : `${this.endpoint}/`;
+        const safe = toSafeStorageKey(dirPath);
+        return safe ? `${this.endpoint}/${encodePath(safe)}/` : `${this.endpoint}/`;
     }
 
     hrefToKey(href) {

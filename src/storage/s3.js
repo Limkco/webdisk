@@ -1,5 +1,5 @@
 import { AwsClient } from 'aws4fetch';
-import { buildObjectKey } from './keys.js';
+import { buildObjectKey, toSafeStorageKey } from './keys.js';
 
 // S3 Key 编码：仅对每个路径段编码，保留 "/" 作为分隔符。
 // 之前对整条 key 使用 encodeURIComponent 会把 "/" 变成 "%2F"，
@@ -46,7 +46,7 @@ export class S3Storage {
     }
 
     objectUrl(key) {
-        return `${this.endpoint}/${encodeURIComponent(this.bucketName)}/${encodeKey(key)}`;
+        return `${this.endpoint}/${encodeURIComponent(this.bucketName)}/${encodeKey(toSafeStorageKey(key))}`;
     }
 
     async upload(file, fileName, contentType, userId, folderId) {
@@ -206,7 +206,8 @@ export class S3Storage {
         do {
             const params = new URLSearchParams({
                 'list-type': '2',
-                'prefix': prefix
+                // 兜底：历史 mount_path 可能含 `..`，不要原样当成前缀用
+                'prefix': toSafeStorageKey(prefix)
             });
             if (continuationToken) params.set('continuation-token', continuationToken);
 

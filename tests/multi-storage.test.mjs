@@ -505,3 +505,283 @@ test('存储源连接测试：按类型测试尚未保存的配置，也支持�
     const bad = await app.json('/api/admin/storage-test', { type: 'webdav', config: { endpoint: 'http://127.0.0.1:1/' } });
     assert.equal(bad.status, 400);
 });
+
+// ---------------------------------------------------------------------------
+// 添加存储源时直接填「挂载目录名称」：自动建目录并挂到该源，替代手动填目录 ID。
+// ---------------------------------------------------------------------------
+
+test('添加存储源时填挂载目录名称：自动建目录并挂上', async (t) => {
+    const dav = await startFakeWebDAV();
+    t.after(() => dav.server.close());
+    const app = await createTestApp({ config: {} });
+    t.after(() => app.d1.close());
+
+    const created = await app.json('/api/admin/storages', {
+        type: 'webdav',
+        name: '家里 NAS',
+        config: { endpoint: dav.endpoint },
+        mountFolder: '家里 NAS',
+        mountPath: '/photos'
+    });
+    assert.equal(created.status, 200);
+    const body = await created.json();
+    assert.equal(body.success, true);
+    assert.ok(body.mountFolder, '应返回自动创建的目录');
+    assert.equal(body.mountFolder.name, '家里 NAS');
+    assert.equal(body.mountFolder.path, '/photos');
+
+    // 目录确实建在管理员根目录下，并且是个挂载点
+    const rootId = app.accounts.tester.rootId;
+    const row = app.d1.query(
+        `SELECT id, name, parent_id, mount_source_id, mount_path, mount_auto_created FROM folders WHERE id = ?`,
+        [body.mountFolder.id]
+    )[0];
+    assert.equal(row.parent_id, rootId);
+    assert.equal(row.mount_source_id, body.id);
+    assert.equal(row.mount_path, '/photos');
+    assert.equal(row.mount_auto_created, 1);
+
+    // 往这个目录上传 → 写到这个源，记录也认这个源
+    const res = await app.request(
+        `/upload?folderId=${encodeURIComponent(app.encryptId(row.id))}&conflictMode=rename`,
+        { method: 'POST', body: (() => { const f = new FormData(); f.append('files', new File(['hello'], 'a.txt'), 'a.txt'); return f; })() }
+    );
+    assert.equal(res.status, 200);
+    const fileRow = app.d1.query(`SELECT storage_id, storage_type FROM files WHERE fileName = 'a.txt'`)[0];
+    assert.equal(fileRow.storage_id, body.id);
+    assert.equal(dav.objects.size, 1);
+
+    // 源列表里能看到它挂在哪个目录下
+    const list = await (await app.request('/api/admin/storages')).json();
+    const source = list.storages.find(s => s.id === body.id);
+    assert.equal(source.mounts.length, 1);
+    assert.equal(source.mounts[0].name, '家里 NAS');
+    assert.equal(source.mounts[0].autoCreated, true);
+});
+
+test('挂载目录重名时自动加后缀，不影响添加', async (t) => {
+    const dav = await startFakeWebDAV();
+    t.after(() => dav.server.close());
+    const app = await createTestApp({ config: {} });
+    t.after(() => app.d1.close());
+
+    const first = await (await app.json('/api/admin/storages', {
+        type: 'webdav', name: 'A', config: { endpoint: dav.endpoint }, mountFolder: '网盘'
+    })).json();
+    const second = await (await app.json('/api/admin/storages', {
+        type: 'webdav', name: 'B', config: { endpoint: dav.endpoint }, mountFolder: '网盘'
+    })).json();
+
+    assert.equal(first.mountFolder.name, '网盘');
+    assert.notEqual(second.mountFolder.name, '网盘', '重名时应加后缀');
+    assert.match(second.mountFolder.name, /^网盘-/);
+
+    // 两个目录都能正常存在
+    const rows = app.d1.query(`SELECT name FROM folders WHERE mount_source_id IS NOT NULL ORDER BY id`);
+    assert.equal(rows.length, 2);
+});
+
+test('不填挂载目录时不会建目录，只作为默认源', async (t) => {
+    const dav = await startFakeWebDAV();
+    t.after(() => dav.server.close());
+    const app = await createTestApp({ config: {} });
+    t.after(() => app.d1.close());
+
+    const res = await app.json('/api/admin/storages', {
+        type: 'webdav', name: '只做默认', config: { endpoint: dav.endpoint }
+    });
+    const body = await res.json();
+    assert.equal(body.success, true);
+    assert.equal(body.mountFolder, undefined);
+    assert.equal(app.d1.query(`SELECT COUNT(*) AS n FROM folders WHERE mount_source_id IS NOT NULL`)[0].n, 0);
+
+    // 根目录上传走默认源
+    const up = await app.request(
+        `/upload?folderId=${encodeURIComponent(app.encryptedRootId)}&conflictMode=rename`,
+        { method: 'POST', body: (() => { const f = new FormData(); f.append('files', new File(['x'], 'root.txt'), 'root.txt'); return f; })() }
+    );
+    assert.equal(up.status, 200);
+    assert.equal(app.d1.query(`SELECT storage_id FROM files WHERE fileName = 'root.txt'`)[0].storage_id, body.id);
+});
+
+test('删除存储源时连带清掉它自动建的挂载目录', async (t) => {
+    const dav = await startFakeWebDAV();
+    t.after(() => dav.server.close());
+    const app = await createTestApp({ config: {} });
+    t.after(() => app.d1.close());
+
+    const created = await (await app.json('/api/admin/storages', {
+        type: 'webdav', name: '临时源', config: { endpoint: dav.endpoint }, mountFolder: '临时目录'
+    })).json();
+
+    // 有内容时不能删
+    const folderId = created.mountFolder.id;
+    await app.request(
+        `/upload?folderId=${encodeURIComponent(app.encryptId(folderId))}&conflictMode=rename`,
+        { method: 'POST', body: (() => { const f = new FormData(); f.append('files', new File(['y'], 'b.txt'), 'b.txt'); return f; })() }
+    );
+    const blocked = await app.request(`/api/admin/storages/${created.id}`, { method: 'DELETE' });
+    assert.equal(blocked.status, 409, '有文件时应拒绝删除');
+    assert.match((await blocked.json()).message, /还有 1 个文件/, '提示里要说明还有文件');
+
+    // 清空内容后可以删，并且自动目录一起消失
+    const mid = app.d1.query(`SELECT CAST(message_id AS TEXT) AS id FROM files WHERE fileName = 'b.txt'`)[0].id;
+    await app.json('/api/delete', { files: [mid], folders: [], permanent: true });
+    const del = await app.request(`/api/admin/storages/${created.id}`, { method: 'DELETE' });
+    assert.equal(del.status, 200);
+    assert.deepEqual((await del.json()).removedMounts, ['临时目录']);
+    assert.equal(app.d1.query(`SELECT COUNT(*) AS n FROM folders WHERE id = ?`, [folderId])[0].n, 0);
+});
+
+test('源上还有正常文件时不能删除（保护仍然有效）', async (t) => {
+    const dav = await startFakeWebDAV();
+    t.after(() => dav.server.close());
+    const app = await createTestApp({ config: {} });
+    t.after(() => app.d1.close());
+
+    const created = await (await app.json('/api/admin/storages', {
+        type: 'webdav', name: '有数据的源', config: { endpoint: dav.endpoint }, mountFolder: '有数据'
+    })).json();
+    await app.request(
+        `/upload?folderId=${encodeURIComponent(app.encryptId(created.mountFolder.id))}&conflictMode=rename`,
+        { method: 'POST', body: (() => { const f = new FormData(); f.append('files', new File(['z'], 'keep.txt'), 'keep.txt'); return f; })() }
+    );
+
+    const res = await app.request(`/api/admin/storages/${created.id}`, { method: 'DELETE' });
+    assert.equal(res.status, 409);
+    const body = await res.json();
+    assert.match(body.message, /请先清空/);
+    // 目录和源都还在
+    assert.equal(app.d1.query(`SELECT COUNT(*) AS n FROM folders WHERE id = ?`, [created.mountFolder.id])[0].n, 1);
+});
+
+// ---------------------------------------------------------------------------
+// 挂载路径不能逃出这个源的目录范围。
+// `mount_path` 会被拼进 WebDAV / S3 的请求地址，而服务端会先归一化 `..`：
+// `/../../etc` 实际请求的是 `/etc`，等于拿到了源授权范围之外的目录。
+// ---------------------------------------------------------------------------
+
+test('挂载路径含 .. 时拒绝，且不会留下半成品目录', async (t) => {
+    const dav = await startFakeWebDAV();
+    t.after(() => dav.server.close());
+    const app = await createTestApp({ config: {} });
+    t.after(() => app.d1.close());
+
+    const rootId = app.accounts.tester.rootId;
+    const before = app.d1.query(
+        'SELECT COUNT(*) AS n FROM folders WHERE parent_id = ? AND is_deleted = 0',
+        [rootId]
+    )[0].n;
+
+    for (const evil of ['/../../etc', '/photos/../../etc', '..', '/%2e%2e/etc']) {
+        const res = await app.json('/api/admin/storages', {
+            type: 'webdav',
+            name: '穿越源',
+            config: { endpoint: dav.endpoint },
+            mountFolder: '穿越目录',
+            mountPath: evil
+        });
+        assert.equal(res.status, 400, `应拒绝 ${evil}`);
+        const body = await res.json();
+        assert.match(body.message, /挂载路径不合法/);
+    }
+
+    // 没有留下任何可见目录（建目录失败时会回滚）
+    const after = app.d1.query(
+        'SELECT COUNT(*) AS n FROM folders WHERE parent_id = ? AND is_deleted = 0',
+        [rootId]
+    )[0].n;
+    assert.equal(after, before, '失败时不应留下半成品目录');
+
+    // 源也没有被保存
+    const list = await (await app.request('/api/admin/storages')).json();
+    assert.equal(list.storages.length, 0, '校验失败时不应保存这个源');
+});
+
+test('高级挂载同样拒绝含 .. 的路径', async (t) => {
+    const dav = await startFakeWebDAV();
+    t.after(() => dav.server.close());
+    const app = await createTestApp({ config: {} });
+    t.after(() => app.d1.close());
+
+    const created = await (await app.json('/api/admin/storages', {
+        type: 'webdav', name: '源', config: { endpoint: dav.endpoint }
+    })).json();
+
+    // 建一个空目录用于挂载
+    const folder = await (await app.json('/api/folder/create', {
+        name: '高级挂载点', parentId: app.encryptId(app.accounts.tester.rootId)
+    })).json();
+    const folderId = folder.folder?.id || folder.id;
+
+    const bad = await app.json('/api/admin/mount', {
+        folderId, sourceId: created.id, path: '/../../../etc'
+    });
+    assert.equal(bad.status, 400);
+    assert.match((await bad.json()).message, /挂载路径不合法/);
+
+    // 正常路径仍然可以挂
+    const ok = await app.json('/api/admin/mount', {
+        folderId, sourceId: created.id, path: '/photos/'
+    });
+    assert.equal(ok.status, 200);
+    assert.equal((await ok.json()).path, '/photos');
+});
+
+// 存储层兜底：历史数据里可能已经存了带 `..` 的 mount_path，
+// 拼 URL 时必须消掉，否则 WebDAV 服务端会归一化成源目录之外的路径。
+test('存储层兜底：含 .. 的历史路径不会拼进请求地址', async () => {
+    const { normalizeMountPath, toSafeStorageKey } = await import('../src/storage/keys.js');
+
+    assert.equal(normalizeMountPath('/photos'), '/photos');
+    assert.equal(normalizeMountPath('photos/'), '/photos');
+    assert.equal(normalizeMountPath('//a///b//'), '/a/b');
+    assert.equal(normalizeMountPath('/'), '/');
+    assert.equal(normalizeMountPath(''), '/');
+    assert.equal(normalizeMountPath('/a/./b'), '/a/b');
+    for (const bad of ['/../etc', '/a/../../b', '..', '/%2e%2e/etc', '/a\\..\\b']) {
+        assert.equal(normalizeMountPath(bad), null, `应拒绝 ${bad}`);
+    }
+
+    // 脏数据回落到源根，而不是把 `..` 传下去
+    assert.equal(toSafeStorageKey('/photos/a'), 'photos/a');
+    assert.equal(toSafeStorageKey('/../../../etc'), '');
+    assert.equal(toSafeStorageKey(null), '');
+    assert.equal(toSafeStorageKey('/'), '');
+});
+
+test('删除源时：手动挂载的目录保留下来，只解除挂载（不会卡住删不掉）', async (t) => {
+    const dav = await startFakeWebDAV();
+    t.after(() => dav.server.close());
+    const app = await createTestApp({ config: {} });
+    t.after(() => app.d1.close());
+
+    const created = await (await app.json('/api/admin/storages', {
+        type: 'webdav', name: '待删源', config: { endpoint: dav.endpoint }
+    })).json();
+
+    // 用户自己建的目录 + 手动挂载
+    const folder = await (await app.json('/api/folder/create', {
+        name: '我的目录', parentId: app.encryptId(app.accounts.tester.rootId)
+    })).json();
+    const folderId = folder.folder?.id || folder.id;
+    const mounted = await app.json('/api/admin/mount', {
+        folderId, sourceId: created.id, path: '/backup'
+    });
+    assert.equal(mounted.status, 200);
+
+    // 源上没有文件：应该能删掉，而不是 409 卡住
+    const res = await app.request(`/api/admin/storages/${created.id}`, { method: 'DELETE' });
+    assert.equal(res.status, 200, '只剩手动挂载点时也必须能删源');
+    const body = await res.json();
+    assert.deepEqual(body.unmountedMounts, ['我的目录']);
+
+    // 目录还在，只是不再是挂载点了
+    const row = app.d1.query(
+        'SELECT name, mount_source_id, mount_path FROM folders WHERE id = ?',
+        [folderId]
+    )[0];
+    assert.equal(row.name, '我的目录');
+    assert.equal(row.mount_source_id, null);
+    assert.equal(row.mount_path, null);
+});

@@ -286,6 +286,9 @@ test('admin.html：添加存储源时能选不同类型，两种类型可以共�
     document.getElementById('newStorageName').value = '家里 NAS';
     document.getElementById('newStorageWebdavEndpoint').value = 'http://127.0.0.1:9101';
     document.getElementById('newStorageQuota').value = '500GB';
+    // 添加时直接填挂载目录名，不用再去「目录挂载」填目录 ID
+    document.getElementById('newStorageMountName').value = '家里 NAS';
+    document.getElementById('newStorageMountPath').value = '/photos';
     submit();
     await tick(30);
 
@@ -293,6 +296,8 @@ test('admin.html：添加存储源时能选不同类型，两种类型可以共�
     assert.equal(call[2].type, 'webdav');
     assert.equal(call[2].name, '家里 NAS');
     assert.equal(call[2].quotaBytes, '500GB');
+    assert.equal(call[2].mountFolder, '家里 NAS', '应把挂载目录名一起提交');
+    assert.equal(call[2].mountPath, '/photos');
     assert.equal(call[2].config.endpoint, 'http://127.0.0.1:9101');
     assert.equal(call[2].id, undefined, '新增时不应带 id');
 
@@ -311,6 +316,8 @@ test('admin.html：添加存储源时能选不同类型，两种类型可以共�
     assert.equal(call[2].config.bucketName, 'bucket');
     assert.equal(call[2].config.endpoint, 'http://127.0.0.1:9301');
     assert.equal(document.getElementById('newStorageQuota').value, '', '添加后表单应复位，避免把上限带错');
+    assert.equal(document.getElementById('newStorageMountName').value, '', '挂载目录名也要复位，否则第二个源会沿用');
+    assert.equal(document.getElementById('newStorageMountPath').value, '/');
 
     // 4) 「测试这个配置」按 type + config 提交，不走全局 mode
     document.getElementById('newStorageType').value = 'webdav';
@@ -321,6 +328,49 @@ test('admin.html：添加存储源时能选不同类型，两种类型可以共�
     assert.equal(testCall[2].type, 'webdav');
     assert.equal(testCall[2].config.endpoint, 'http://dav.example');
 
+    assert.deepEqual(errors, []);
+});
+
+test('admin.html：添加存储源失败时显示后端原因，且不清空已填内容', async () => {
+    const { window, document, inline, errors } = boot('admin.html');
+    const calls = [];
+    stubAxios(window, {
+        'GET /api/admin/storage-mode': { data: { mode: 'webdav', available: ['s3', 'webdav', 'telegram', 'r2'], r2Bound: false } },
+        'GET /api/admin/storages': { data: { defaultStorageId: null, storages: [], orphanUsage: [] } },
+        // 后端 400：桩没有 status 概念，直接抛一个 axios 形状的错误
+        'POST /api/admin/storages': () => {
+            const err = new Error('Request failed with status code 400');
+            err.response = { status: 400, data: { success: false, message: '挂载路径不合法：/../etc。请填写存储源内的绝对路径（以 / 开头，不能包含 ..）' } };
+            throw err;
+        },
+        'GET /api/admin/users-with-quota': { data: { users: [] } },
+        'GET /api/admin/invites': { data: { invites: [] } },
+        'GET /api/admin/metrics': { data: { series: [], users: [] } },
+        'GET /api/admin/audit': { data: { logs: [] } }
+    }, calls);
+
+    await tick(100);
+    inline.forEach(code => window.eval(code));
+    document.dispatchEvent(new window.Event('DOMContentLoaded'));
+    await tick(60);
+
+    document.getElementById('newStorageType').value = 'webdav';
+    document.getElementById('newStorageType').dispatchEvent(new window.Event('change', { bubbles: true }));
+    document.getElementById('newStorageName').value = '坏路径源';
+    document.getElementById('newStorageWebdavEndpoint').value = 'http://127.0.0.1:9101';
+    document.getElementById('newStorageMountName').value = '坏路径目录';
+    document.getElementById('newStorageMountPath').value = '/../etc';
+    document.getElementById('submitStorageSourceBtn').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+    await tick(60);
+
+    // 后端的原话要显示出来，否则用户不知道哪里填错了
+    const msg = document.getElementById('statusMsg');
+    assert.match(msg.textContent, /挂载路径不合法/, '应显示后端返回的原因');
+    assert.match(msg.className, /msg-error/);
+
+    // 失败时保留用户已填的内容，方便改了再提交
+    assert.equal(document.getElementById('newStorageName').value, '坏路径源');
+    assert.equal(document.getElementById('newStorageMountPath').value, '/../etc');
     assert.deepEqual(errors, []);
 });
 
