@@ -183,12 +183,14 @@
                         : '<span style="color:#999;">停用</span>'}
                         ${s.hasSecret ? '' : '<br><span style="font-size:0.75rem;color:#dc3545;">缺少密钥</span>'}</td>
                     <td style="font-size:0.85rem; min-width:180px;">${renderSourceUsage(s)}</td>
-                    <td style="font-size:0.85rem; white-space:nowrap;">
-                        ${s.id === defaultId ? '' : `<button class="btn btn-sm" data-storage-default="${esc(s.id)}">设为默认</button> `}
-                        <button class="btn btn-sm" data-storage-edit="${esc(s.id)}">编辑</button>
-                        <button class="btn btn-sm" data-storage-test="${esc(s.id)}">测试</button>
-                        <button class="btn btn-sm" data-storage-toggle="${esc(s.id)}" data-enabled="${s.enabled ? '0' : '1'}">${s.enabled ? '停用' : '启用'}</button>
-                        <button class="btn btn-sm danger-btn" data-storage-delete="${esc(s.id)}">删除</button>
+                    <td class="storage-action-cell">
+                        <div class="storage-actions">
+                            ${s.id === defaultId ? '' : `<button class="btn btn-sm" data-storage-default="${esc(s.id)}">设为默认</button>`}
+                            <button class="btn btn-sm" data-storage-edit="${esc(s.id)}">编辑</button>
+                            <button class="btn btn-sm" data-storage-test="${esc(s.id)}">测试</button>
+                            <button class="btn btn-sm" data-storage-toggle="${esc(s.id)}" data-enabled="${s.enabled ? '0' : '1'}">${s.enabled ? '停用' : '启用'}</button>
+                            <button class="btn btn-sm danger-btn" data-storage-delete="${esc(s.id)}">删除</button>
+                        </div>
                     </td>
                 </tr>`).join('');
         } catch (e) {
@@ -260,7 +262,15 @@
     // ---------------------------------------------------------------------
     // 添加 / 编辑共用一个表单。editingStorageId 为空 = 新增，否则是编辑该源。
     // ---------------------------------------------------------------------
+    const STORAGE_QUOTA_GB_BYTES = 1024 ** 3;
     let editingStorageId = '';
+
+    function formatQuotaInputGb(quotaBytes) {
+        const bytes = Number(quotaBytes);
+        if (!Number.isFinite(bytes) || bytes <= 0) return '';
+        // 保留到 0.1 B 级别，编辑旧的非整 GB 配额时不会发生明显精度损失。
+        return (bytes / STORAGE_QUOTA_GB_BYTES).toFixed(10).replace(/\.?0+$/, '');
+    }
 
     function setStorageField(id, value) {
         const el = document.getElementById(id);
@@ -271,7 +281,7 @@
         // 类型 + 参数
         setStorageField('newStorageType', source ? source.type : 'webdav');
         setStorageField('newStorageName', source ? source.name : '');
-        setStorageField('newStorageQuota', source && source.quotaBytes ? String(source.quotaBytes) : '');
+        setStorageField('newStorageQuota', source ? formatQuotaInputGb(source.quotaBytes) : '');
         // 挂载目录只在新增时可填
         setStorageField('newStorageMountName', '');
         setStorageField('newStorageMountPath', '/');
@@ -335,9 +345,15 @@
         const type = document.getElementById('newStorageType')?.value;
         const name = document.getElementById('newStorageName')?.value?.trim();
         const quotaRaw = document.getElementById('newStorageQuota')?.value?.trim() || '';
+        const quotaGb = quotaRaw ? Number(quotaRaw) : 0;
+        const quotaBytes = Math.round(quotaGb * STORAGE_QUOTA_GB_BYTES);
+        if (!Number.isFinite(quotaGb) || quotaGb < 0 || !Number.isSafeInteger(quotaBytes) || (quotaGb > 0 && quotaBytes < 1)) {
+            showMsg('容量上限请填写有效的 GB 数字（例如 300 表示 300GB；留空或 0 表示不限）', 'error');
+            return;
+        }
         const mountName = document.getElementById('newStorageMountName')?.value?.trim() || '';
         const mountPath = document.getElementById('newStorageMountPath')?.value?.trim() || '/';
-        const payload = { type, name, config: collectNewStorageConfig(type), quotaBytes: quotaRaw };
+        const payload = { type, name, config: collectNewStorageConfig(type), quotaBytes };
         if (editingStorageId) payload.id = editingStorageId;
         // 新增时才建挂载目录；编辑时不动已有目录
         if (!editingStorageId && mountName) {

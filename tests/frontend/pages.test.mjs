@@ -148,6 +148,7 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
         ] } },
         'GET /api/admin/invites': { data: { invites: [{ code: 'ABCD-EFGH-JKLM', maxUses: 3, usedCount: 1, expiresAt: 1800000000000, createdAt: 1, createdBy: 'admin', expired: false, exhausted: false }] } },
         'POST /api/admin/storages': { data: { success: true, id: 'src-b' } },
+        'POST /api/admin/storages/update': { data: { success: true } },
         'POST /api/admin/storage-test': { data: { success: true, message: 'S3 连接成功（存储桶: b）', latencyMs: 9 } },
         'GET /api/admin/storages': { data: {
             defaultStorageId: 'src-a',
@@ -180,6 +181,12 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
     assert.equal(document.getElementById('telegramSection'), null, '不应再有独立的 Telegram 配置区块');
     assert.ok(document.getElementById('multiStorageSection'), '应有存储源区块');
     assert.ok(document.getElementById('newStorageType'), '添加存储源时应能选类型');
+    assert.equal(document.getElementById('newStorageQuota').type, 'number', '容量上限应以数字输入 GB');
+    assert.match(document.querySelector('label[for="newStorageQuota"]').textContent, /GB/, '容量单位应明确显示为 GB');
+    const mountRow = document.querySelector('.mount-source-row');
+    assert.ok(mountRow, '高级挂载字段应有独立行样式');
+    assert.equal(mountRow.querySelectorAll('.form-group label').length, 3);
+    assert.equal(window.getComputedStyle(mountRow.querySelector('.form-group label')).minHeight, '2.6em', '三列标签统一高度，保证输入框水平对齐');
     assert.equal(document.querySelectorAll('#userList .user-list-item').length, 2);
     assert.equal(document.getElementById('reconcileUserSelect').options.length, 2);
     assert.equal(document.getElementById('metricsUserSelect').options.length, 3);
@@ -205,7 +212,27 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
     // 每个源都要能单独「编辑」「测试」——这是多类型共存的关键入口
     assert.equal(document.querySelectorAll('[data-storage-edit]').length, 2);
     assert.equal(document.querySelectorAll('[data-storage-test]').length, 2);
+    assert.equal(document.querySelectorAll('[data-storage-toggle]').length, 2);
     assert.equal(document.querySelectorAll('[data-storage-quota]').length, 0, '上限已并入编辑表单，不再单列按钮');
+    const editStyle = window.getComputedStyle(rowA.querySelector('[data-storage-edit]'));
+    assert.equal(editStyle.color, 'rgb(55, 65, 81)', '编辑按钮不能白字白底');
+    assert.equal(editStyle.backgroundColor, 'rgb(255, 255, 255)', '编辑按钮应有可见的浅色背景');
+    const disableButton = rowA.querySelector('[data-storage-toggle]');
+    assert.equal(disableButton.textContent, '停用');
+    assert.equal(window.getComputedStyle(disableButton).color, 'rgb(138, 90, 0)', '停用按钮应使用可读的深色文字');
+
+    // 操作按钮能用：停用源时提交对应源 id 和 enabled=false。
+    disableButton.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+    await tick(20);
+    const toggleCall = calls.find(c => c[0] === 'POST' && c[1] === '/api/admin/storages/update' && c[2].id === 'src-a');
+    assert.equal(toggleCall[2].enabled, false);
+
+    // 编辑时把数据库中的字节配额转换成 GB 显示，而不是误把原始字节数当成 GB。
+    document.querySelector('[data-storage-edit="src-a"]').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+    await tick(20);
+    assert.equal(document.getElementById('newStorageQuota').value, '0.0000009313');
+    document.getElementById('cancelStorageEditBtn').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+    await tick(20);
 
     // 点「测试」→ 按源 id 测试（不再走全局 mode）
     document.querySelector('[data-storage-test="src-b"]').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
@@ -230,12 +257,12 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
     assert.match(document.getElementById('submitStorageSourceBtn').textContent, /保存修改/);
     assert.notEqual(document.getElementById('cancelStorageEditBtn').style.display, 'none', '编辑时应出现取消按钮');
 
-    document.getElementById('newStorageQuota').value = '2GB';
+    document.getElementById('newStorageQuota').value = '2';
     document.getElementById('submitStorageSourceBtn').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
     await tick(20);
     const saveCall = calls.find(c => c[0] === 'POST' && c[1] === '/api/admin/storages' && c[2].id === 'src-b');
     assert.ok(saveCall, '编辑保存应提交到 /api/admin/storages 并带上 id');
-    assert.equal(saveCall[2].quotaBytes, '2GB');
+    assert.equal(saveCall[2].quotaBytes, 2 * 1024 ** 3, '输入 2 表示 2GB，提交时换算为字节');
     assert.equal(saveCall[2].type, 's3');
 
     // 保存后表单复位，避免下次新增沿用上一次的编辑目标
@@ -285,7 +312,7 @@ test('admin.html：添加存储源时能选不同类型，两种类型可以共�
     assert.equal(document.getElementById('newStorageS3Fields').style.display, 'none', '选 WebDAV 时不应显示 S3 字段');
     document.getElementById('newStorageName').value = '家里 NAS';
     document.getElementById('newStorageWebdavEndpoint').value = 'http://127.0.0.1:9101';
-    document.getElementById('newStorageQuota').value = '500GB';
+    document.getElementById('newStorageQuota').value = '300';
     // 添加时直接填挂载目录名，不用再去「目录挂载」填目录 ID
     document.getElementById('newStorageMountName').value = '家里 NAS';
     document.getElementById('newStorageMountPath').value = '/photos';
@@ -295,7 +322,7 @@ test('admin.html：添加存储源时能选不同类型，两种类型可以共�
     let call = calls.filter(c => c[0] === 'POST' && c[1] === '/api/admin/storages').pop();
     assert.equal(call[2].type, 'webdav');
     assert.equal(call[2].name, '家里 NAS');
-    assert.equal(call[2].quotaBytes, '500GB');
+    assert.equal(call[2].quotaBytes, 300 * 1024 ** 3, '输入 300 应作为 300GB，而不是 300B');
     assert.equal(call[2].mountFolder, '家里 NAS', '应把挂载目录名一起提交');
     assert.equal(call[2].mountPath, '/photos');
     assert.equal(call[2].config.endpoint, 'http://127.0.0.1:9101');
