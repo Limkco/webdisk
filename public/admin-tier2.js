@@ -766,6 +766,131 @@
         }
     }
 
+    let adminMountBrowserMounts = [];
+
+    async function loadAdminMounts() {
+        const select = document.getElementById('adminMountBrowserSelect');
+        const status = document.getElementById('adminMountBrowserStatus');
+        const contents = document.getElementById('adminMountBrowserContents');
+        if (!select || !status || !contents) return;
+        status.textContent = '正在加载全站挂载目录...';
+        try {
+            const res = await axios.get('/api/admin/mount-browser');
+            adminMountBrowserMounts = res.data.mounts || [];
+            select.innerHTML = '';
+            if (adminMountBrowserMounts.length === 0) {
+                select.add(new Option('-- 没有挂载目录 --', ''));
+                status.textContent = '当前没有可浏览的挂载目录。';
+                contents.textContent = '没有挂载目录。';
+                return;
+            }
+            select.add(new Option('-- 选择挂载目录 --', ''));
+            for (const mount of adminMountBrowserMounts) {
+                const value = `${mount.userId}:${mount.folderId}`;
+                const alias = mount.isSharedAlias ? ' · 共享别名' : '';
+                const label = `${mount.ownerName} / ${mount.name} → ${mount.remotePath}（${mount.sourceName} · ${mount.sourceType}${alias}）`;
+                select.add(new Option(label, value));
+            }
+            status.textContent = `已加载 ${adminMountBrowserMounts.length} 个挂载目录。`;
+            contents.textContent = '选择目录后点击“打开”查看文件与子目录。';
+        } catch (e) {
+            select.innerHTML = '';
+            select.add(new Option('-- 加载失败 --', ''));
+            status.textContent = '加载挂载目录失败: ' + (e.response?.data?.message || e.message);
+            contents.textContent = '无法加载挂载目录。';
+        }
+    }
+
+    function openSelectedAdminMount() {
+        const value = document.getElementById('adminMountBrowserSelect')?.value;
+        if (!value) {
+            showMsg('请先选择挂载目录', 'error');
+            return;
+        }
+        openAdminMountFolder(value);
+    }
+
+    async function openAdminMountFolder(value) {
+        const [userId, folderId] = String(value || '').split(':').map(part => Number.parseInt(part, 10));
+        const status = document.getElementById('adminMountBrowserStatus');
+        const breadcrumb = document.getElementById('adminMountBrowserPath');
+        const contentsBox = document.getElementById('adminMountBrowserContents');
+        if (!Number.isInteger(userId) || userId <= 0 || !Number.isInteger(folderId) || folderId <= 0) return;
+        status.textContent = '正在读取挂载目录...';
+        breadcrumb.textContent = '';
+        contentsBox.textContent = '加载中...';
+        try {
+            const res = await axios.get(`/api/admin/mount-browser/${userId}/${folderId}`);
+            const body = res.data;
+            const path = body.path || [];
+            const rootId = String(body.mount?.rootFolderId ?? '');
+            let insideMount = false;
+            path.forEach(item => {
+                if (String(item.id) === rootId) insideMount = true;
+                if (!insideMount) return;
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.className = 'btn';
+                button.style.cssText = 'padding:2px 7px;margin-right:4px;color:#2563eb;background:#f1f5f9;';
+                button.textContent = item.name;
+                button.dataset.action = 'openAdminMountFolder';
+                button.dataset.arg = `${userId}:${item.id}`;
+                breadcrumb.appendChild(button);
+                const separator = document.createElement('span');
+                separator.textContent = ' / ';
+                breadcrumb.appendChild(separator);
+            });
+            if (breadcrumb.lastChild?.textContent === ' / ') breadcrumb.lastChild.remove();
+
+            const ownerLabel = document.createElement('span');
+            ownerLabel.style.cssText = 'display:block;color:#666;font-size:0.8rem;margin-top:5px;';
+            ownerLabel.textContent = `${body.owner?.username || ''} · ${body.mount?.sourceName || ''} (${body.mount?.sourceType || ''}) · ${body.mount?.remotePath || '/'}`;
+            breadcrumb.appendChild(ownerLabel);
+
+            const folders = body.contents?.folders || [];
+            const files = body.contents?.files || [];
+            if (folders.length === 0 && files.length === 0) {
+                contentsBox.textContent = '此目录为空。';
+            } else {
+                const table = document.createElement('table');
+                table.className = 'data-table';
+                table.innerHTML = '<thead><tr><th>名称</th><th>类型</th><th>大小</th><th>修改时间</th></tr></thead>';
+                const tbody = document.createElement('tbody');
+                for (const folder of folders) {
+                    const row = document.createElement('tr');
+                    const name = document.createElement('td');
+                    const button = document.createElement('button');
+                    button.type = 'button';
+                    button.className = 'btn';
+                    button.style.cssText = 'padding:2px 7px;color:#2563eb;background:#f1f5f9;';
+                    button.textContent = `📁 ${folder.name}`;
+                    button.dataset.action = 'openAdminMountFolder';
+                    button.dataset.arg = `${userId}:${folder.id}`;
+                    name.appendChild(button);
+                    row.appendChild(name);
+                    const type = document.createElement('td'); type.textContent = '文件夹'; row.appendChild(type);
+                    const size = document.createElement('td'); size.textContent = '—'; row.appendChild(size);
+                    const date = document.createElement('td'); date.textContent = '—'; row.appendChild(date);
+                    tbody.appendChild(row);
+                }
+                for (const file of files) {
+                    const row = document.createElement('tr');
+                    const name = document.createElement('td'); name.textContent = `📄 ${file.name}`; row.appendChild(name);
+                    const type = document.createElement('td'); type.textContent = file.mimetype || '文件'; row.appendChild(type);
+                    const size = document.createElement('td'); size.textContent = formatSize(Number(file.size) || 0); row.appendChild(size);
+                    const date = document.createElement('td'); date.textContent = file.date ? new Date(file.date).toLocaleString() : '—'; row.appendChild(date);
+                    tbody.appendChild(row);
+                }
+                table.appendChild(tbody);
+                contentsBox.replaceChildren(table);
+            }
+            status.textContent = `已加载 ${folders.length} 个子目录、${files.length} 个文件。`;
+        } catch (e) {
+            status.textContent = '读取挂载目录失败: ' + (e.response?.data?.message || e.message);
+            contentsBox.textContent = '无法读取此目录。';
+        }
+    }
+
     async function revokeSessions(userId, username) {
         if (!confirm(`确定让用户 "${username}" 的全部设备强制下线？`)) return;
         try {

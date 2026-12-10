@@ -78,6 +78,12 @@
                 badge.className = u.is_admin ? 'badge badge-admin' : 'badge';
                 badge.textContent = u.is_admin ? '管理员' : '用户';
                 info.appendChild(badge);
+                if (u.username === 'admin') {
+                    const defaultBadge = document.createElement('span');
+                    defaultBadge.className = 'badge';
+                    defaultBadge.textContent = '默认管理员（不可删除）';
+                    info.appendChild(defaultBadge);
+                }
 
                 const usage = document.createElement('span');
                 usage.style.fontSize = '0.8rem';
@@ -103,6 +109,15 @@
                 actions.appendChild(kickBtn);
 
                 if (!u.is_admin) {
+                    const promoteBtn = document.createElement('button');
+                    promoteBtn.className = 'btn primary-btn';
+                    promoteBtn.style.cssText = 'padding:2px 8px;font-size:0.8rem;margin-right:5px;';
+                    promoteBtn.innerHTML = '<i class="fas fa-user-shield"></i> 设为管理员';
+                    promoteBtn.addEventListener('click', () => promoteUser(u.id, u.username));
+                    actions.appendChild(promoteBtn);
+                }
+
+                if (!u.is_admin && u.username !== 'admin') {
                     const delBtn = document.createElement('button');
                     delBtn.className = 'btn danger-btn';
                     delBtn.style.cssText = 'padding:2px 8px;font-size:0.8rem;';
@@ -136,6 +151,17 @@
             document.getElementById('newUsername').value = '';
             document.getElementById('newPassword').value = '';
         } catch (e) { showMsg('添加失败: ' + (e.response?.data?.message || e.message), 'error'); }
+    }
+
+    async function promoteUser(id, username) {
+        if (!confirm(`确定将用户“${username}”提升为管理员？管理员可以访问系统管理与全站挂载目录。`)) return;
+        try {
+            await axios.post('/api/admin/promote-user', { userId: id });
+            showMsg(`用户 ${username} 已设为管理员`);
+            await loadUsers();
+        } catch (e) {
+            showMsg('设置失败: ' + (e.response?.data?.message || e.message), 'error');
+        }
     }
 
     async function changePassword(id, username) {

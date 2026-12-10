@@ -259,6 +259,26 @@
     </div>
 
     <div class="section">
+        <h3><i class="fas fa-folder-open"></i> 全站挂载目录浏览</h3>
+        <p style="font-size:0.85rem;color:#666;margin-top:0;">管理员可只读查看所有账号下的挂载目录与文件。WebDAV 挂载内容会在打开目录时同步远端最新状态。</p>
+        <div class="form-row" style="align-items:flex-end;">
+            <div class="form-group">
+                <label for="adminMountBrowserSelect">挂载目录:</label>
+                <select id="adminMountBrowserSelect" class="form-control">
+                    <option value="">点击“刷新挂载目录”加载</option>
+                </select>
+            </div>
+            <div class="form-group" style="flex:0 0 auto;">
+                <button class="btn" data-action="loadAdminMounts"><i class="fas fa-sync"></i> 刷新挂载目录</button>
+                <button class="btn primary-btn" data-action="openSelectedAdminMount"><i class="fas fa-folder-open"></i> 打开</button>
+            </div>
+        </div>
+        <div id="adminMountBrowserStatus" role="status" style="font-size:0.85rem;color:#666;margin:8px 0;"></div>
+        <div id="adminMountBrowserPath" style="font-size:0.85rem;margin:8px 0;"></div>
+        <div id="adminMountBrowserContents" style="max-height:360px;overflow:auto;border:1px solid #eee;border-radius:4px;padding:8px;color:#777;">尚未打开目录。</div>
+    </div>
+
+    <div class="section">
         <h3><i class="fas fa-tools"></i> 维护工具</h3>
         
         <div class="form-group">

@@ -230,31 +230,67 @@ export async function deleteAuthTokensForUser(db, userId, exceptToken = null) {
     return { success: true };
 }
 
+// 收集用户目录树中的文件夹 ID（用于识别共享挂载点的本地镜像记录）。
+export async function collectFolderSubtreeIds(db, userId, rootFolderIds = []) {
+    const rows = await db.all('SELECT id, parent_id FROM folders WHERE user_id = ?', [userId]);
+    const children = new Map();
+    for (const row of rows) {
+        const parentKey = row.parent_id == null ? '' : String(row.parent_id);
+        if (!children.has(parentKey)) children.set(parentKey, []);
+        children.get(parentKey).push(String(row.id));
+    }
+
+    const collected = new Set();
+    const queue = rootFolderIds.map(String);
+    while (queue.length > 0) {
+        const current = queue.pop();
+        if (!current || collected.has(current)) continue;
+        collected.add(current);
+        for (const child of children.get(current) || []) queue.push(child);
+    }
+    return collected;
+}
+
 // 删除用户及其全部数据（先清理存储对象，再删除数据库行）
 export async function deleteUserWithData(db, storage, userId, resolveStorage = null) {
     const user = await findUserById(db, userId);
     if (!user) throw new Error('用户不存在');
+    if (String(user.username).toLowerCase() === 'admin') throw new Error('不能删除默认管理员账号');
     if (user.is_admin) throw new Error('不能删除管理员账号');
 
     const files = await db.all(
-        `SELECT ${SAFE_SELECT_MESSAGE_ID}, file_id, tg_message_id, thumb_file_id, storage_type, storage_id FROM files WHERE user_id = ?`,
+        `SELECT ${SAFE_SELECT_MESSAGE_ID}, file_id, tg_message_id, thumb_file_id, storage_type, storage_id, folder_id FROM files WHERE user_id = ?`,
         [userId]
     );
     const folders = await db.all(`SELECT id FROM folders WHERE user_id = ?`, [userId]);
+    const receivedShares = await db.all('SELECT * FROM mount_shares WHERE shared_user_id = ?', [userId]);
+    const ownedShares = await db.all('SELECT * FROM mount_shares WHERE owner_user_id = ?', [userId]);
+    const sharedFolderIds = await collectFolderSubtreeIds(db, userId, receivedShares.map(row => row.shared_folder_id));
+    // 每位接收者的挂载目录只是同一远端内容的镜像记录，删账号时不能把共享源上的文件删掉。
+    const ownedFiles = files.filter(file => !sharedFolderIds.has(String(file.folder_id)));
+    const ownedFolders = folders.filter(folder => !sharedFolderIds.has(String(folder.id)));
     const { getVersionsForFiles, deleteVersionsForUser } = await import('./versions.js');
-    const versions = files.length > 0
-        ? await getVersionsForFiles(db, files.map(f => f.message_id), userId)
+    // 历史版本可能存放在 WebDAV 挂载源本身；接收者账号清理时不能删除共享内容的远端版本对象。
+    const versions = ownedFiles.length > 0
+        ? await getVersionsForFiles(db, ownedFiles.map(f => f.message_id), userId)
         : [];
 
+    // 删除账号时同步撤销其收到或发出的挂载共享，并清除其他接收者的镜像行；
+    // 该步骤只删数据库元数据，不会触碰接收者共享源上的版本对象。
+    for (const share of [...receivedShares, ...ownedShares]) {
+        await removeMountShareAlias(db, share);
+    }
+
     try {
-        await removeObjects(storage, files, folders, userId, resolveStorage);
-        await removeObjects(storage, versions, [], userId, resolveStorage);
+        await removeStoredObjects(storage, ownedFiles, ownedFolders, userId, resolveStorage);
+        await removeStoredObjects(storage, versions, [], userId, resolveStorage);
     } catch (e) {
         // 存储清理失败不阻断数据库清理，但记录日志
         console.error('删除用户时清理存储失败:', e);
     }
 
     await deleteVersionsForUser(db, userId);
+    await db.run(`DELETE FROM mount_shares WHERE shared_user_id = ? OR owner_user_id = ?`, [userId, userId]);
     await db.run(`DELETE FROM shares WHERE user_id = ?`, [userId]);
     await db.run(`DELETE FROM audit_logs WHERE user_id = ?`, [userId]);
     await db.run(`DELETE FROM metrics_daily WHERE user_id = ?`, [userId]);
@@ -273,7 +309,18 @@ export async function deleteUserWithData(db, storage, userId, resolveStorage = n
 
 export async function getUserQuota(db, userId) {
     const user = await db.get("SELECT max_storage_bytes FROM users WHERE id = ?", [userId]);
-    const usage = await db.get("SELECT SUM(size) as total_size FROM files WHERE user_id = ? AND deleted_at IS NULL", [userId]);
+    // 被共享的挂载内容计入源级配额，不重复占用每个接收者的个人配额。
+    const usage = await db.get(`
+        WITH RECURSIVE shared_folders(id) AS (
+            SELECT shared_folder_id FROM mount_shares WHERE shared_user_id = ?
+            UNION
+            SELECT f.id FROM folders f JOIN shared_folders sf ON f.parent_id = sf.id WHERE f.user_id = ?
+        )
+        SELECT SUM(fi.size) AS total_size
+        FROM files fi
+        WHERE fi.user_id = ? AND fi.deleted_at IS NULL
+          AND NOT EXISTS (SELECT 1 FROM shared_folders sf WHERE sf.id = fi.folder_id)
+    `, [userId, userId, userId]);
     
     let maxStorage = 1073741824; 
     if (user && user.max_storage_bytes !== null && user.max_storage_bytes !== undefined) {
@@ -331,15 +378,21 @@ const FOLDER_SOURCE_CTE = `
 export async function getSourceUsage(db, fallbackStorageId = null) {
     const rows = await db.all(
         `${FOLDER_SOURCE_CTE}
-         SELECT COALESCE(fi.storage_id, r.source_id, ?) AS source_id,
-                COUNT(*) AS files,
-                COALESCE(SUM(fi.size), 0) AS bytes
-         FROM files fi
-         JOIN resolved r ON fi.folder_id = r.id
-         WHERE fi.is_deleted = 0 AND fi.deleted_at IS NULL
-         GROUP BY COALESCE(fi.storage_id, r.source_id, ?)`,
-        // 占位符顺序：CTE 1 个 + SELECT 1 个 + GROUP BY 1 个
-        [fallbackStorageId, fallbackStorageId, fallbackStorageId]
+         SELECT source_id, COUNT(*) AS files, COALESCE(SUM(size), 0) AS bytes
+         FROM (
+             SELECT COALESCE(fi.storage_id, r.source_id, ?) AS source_id,
+                    CASE WHEN fi.file_id IS NULL OR fi.file_id = ''
+                         THEN 'message:' || CAST(fi.message_id AS TEXT)
+                         ELSE 'object:' || fi.file_id END AS object_key,
+                    MAX(COALESCE(fi.size, 0)) AS size
+             FROM files fi
+             JOIN resolved r ON fi.folder_id = r.id
+             WHERE fi.is_deleted = 0 AND fi.deleted_at IS NULL
+             GROUP BY source_id, object_key
+         ) physical_files
+         GROUP BY source_id`,
+        // 占位符顺序：递归 CTE 1 个 + 文件源回退 1 个。
+        [fallbackStorageId, fallbackStorageId]
     );
     const usage = new Map();
     for (const row of rows) {
@@ -350,15 +403,22 @@ export async function getSourceUsage(db, fallbackStorageId = null) {
 
 /** 单个源的实际占用 */
 export async function getSingleSourceUsage(db, sourceId, fallbackStorageId = sourceId) {
-    // 占位符顺序：CTE 里 1 个（根目录回落默认源）+ WHERE 里 3 个
-    // 归属优先级：文件自己记录的 storage_id > 所在目录解析出的源 > 默认源
+    // 按物理对象去重：同一 WebDAV 路径被多个用户共享时，只计一次源占用。
     const row = await db.get(
         `${FOLDER_SOURCE_CTE}
-         SELECT COUNT(*) AS files, COALESCE(SUM(fi.size), 0) AS bytes
-         FROM files fi
-         JOIN resolved r ON fi.folder_id = r.id
-         WHERE fi.is_deleted = 0 AND fi.deleted_at IS NULL
-           AND COALESCE(fi.storage_id, r.source_id, ?) = ?`,
+         SELECT COUNT(*) AS files, COALESCE(SUM(size), 0) AS bytes
+         FROM (
+             SELECT COALESCE(fi.storage_id, r.source_id, ?) AS resolved_source_id,
+                    CASE WHEN fi.file_id IS NULL OR fi.file_id = ''
+                         THEN 'message:' || CAST(fi.message_id AS TEXT)
+                         ELSE 'object:' || fi.file_id END AS object_key,
+                    MAX(COALESCE(fi.size, 0)) AS size
+             FROM files fi
+             JOIN resolved r ON fi.folder_id = r.id
+             WHERE fi.is_deleted = 0 AND fi.deleted_at IS NULL
+             GROUP BY resolved_source_id, object_key
+         ) physical_files
+         WHERE resolved_source_id = ?`,
         [fallbackStorageId, fallbackStorageId, sourceId]
     );
     return { bytes: Number(row?.bytes) || 0, files: Number(row?.files) || 0 };
@@ -385,7 +445,20 @@ export async function listAllUsersWithQuota(db) {
     // 用户很多时同样要分块，避免超过 D1 的绑定参数上限
     for (const chunk of chunkArray(userIds)) {
         const placeholders = chunk.map(() => '?').join(',');
-        const usageSql = `SELECT user_id, SUM(size) as total_size FROM files WHERE user_id IN (${placeholders}) AND deleted_at IS NULL GROUP BY user_id`;
+        const usageSql = `
+            WITH RECURSIVE shared_folders(user_id, id) AS (
+                SELECT shared_user_id, shared_folder_id FROM mount_shares
+                UNION
+                SELECT f.user_id, f.id FROM folders f
+                JOIN shared_folders sf ON f.parent_id = sf.id AND f.user_id = sf.user_id
+            )
+            SELECT fi.user_id, SUM(fi.size) AS total_size
+            FROM files fi
+            WHERE fi.user_id IN (${placeholders}) AND fi.deleted_at IS NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM shared_folders sf WHERE sf.user_id = fi.user_id AND sf.id = fi.folder_id
+              )
+            GROUP BY fi.user_id`;
         const usageData = await db.all(usageSql, chunk);
         for (const row of usageData) usageMap.set(row.user_id, row.total_size);
     }
@@ -545,11 +618,12 @@ export async function getFolder(db, folderId, userId) {
 }
 
 export async function getFolderContents(db, folderId, userId) {
-    // mount_source_id 非空表示这是一个挂载点（内容是另一个存储源上的目录映射）
-    const sqlFolders = `SELECT id, name, parent_id, storage_id, starred, 'folder' as type, (password IS NOT NULL AND password != '') as is_locked, mount_source_id, mount_path FROM folders WHERE parent_id = ? AND user_id = ? AND is_deleted = 0 AND deleted_at IS NULL ORDER BY name ASC`;
+    // mount_source_id 非空表示这是一个挂载点（内容是另一个存储源上的目录映射）。
+    // 被分享给当前用户的挂载别名由「共享给我」虚拟视图单独展示，避免重复出现在个人目录树。
+    const sqlFolders = `SELECT id, name, parent_id, storage_id, starred, 'folder' as type, (password IS NOT NULL AND password != '') as is_locked, mount_source_id, mount_path FROM folders WHERE parent_id = ? AND user_id = ? AND is_deleted = 0 AND deleted_at IS NULL AND id NOT IN (SELECT shared_folder_id FROM mount_shares WHERE shared_user_id = ?) ORDER BY name ASC`;
     const sqlFiles = `SELECT ${SAFE_SELECT_MESSAGE_ID}, ${ALL_FILE_COLUMNS}, ${SAFE_SELECT_ID_AS_TEXT}, fileName as name, 'file' as type FROM files WHERE folder_id = ? AND user_id = ? AND is_deleted = 0 AND deleted_at IS NULL ORDER BY fileName ASC`;
     
-    const folders = await db.all(sqlFolders, [folderId, userId]);
+    const folders = await db.all(sqlFolders, [folderId, userId, userId]);
     const files = await db.all(sqlFiles, [folderId, userId]);
 
     return {
@@ -701,7 +775,7 @@ export async function searchItems(db, query, userId) {
 
 // 按对象实际所在的存储后端分组后删除。
 // resolveStorage(row) 可选：切换过存储后端时，旧文件/旧版本要交给原来的后端回收。
-async function removeObjects(storage, rows, folders, userId, resolveStorage = null) {
+export async function removeStoredObjects(storage, rows, folders, userId, resolveStorage = null) {
     const files = rows || [];
     const dirs = folders || [];
     if (!storage || !storage.remove || (files.length === 0 && dirs.length === 0)) return;
@@ -801,7 +875,7 @@ export async function unifiedDelete(db, storage, itemId, itemType, userId, expli
             filesForStorage.push(...await getFilesByIds(db, [itemId], userId));
         }
     }
-    await removeObjects(storage, filesForStorage, foldersForStorage, userId, resolveStorage);
+    await removeStoredObjects(storage, filesForStorage, foldersForStorage, userId, resolveStorage);
 
     const fileIdsToDelete = filesForStorage.map(f => f.message_id);
 
@@ -809,7 +883,7 @@ export async function unifiedDelete(db, storage, itemId, itemType, userId, expli
     const { getVersionsForFiles, deleteVersionsForFiles } = await import('./versions.js');
     if (fileIdsToDelete.length > 0) {
         const versionRows = await getVersionsForFiles(db, fileIdsToDelete, userId);
-        await removeObjects(storage, versionRows, [], userId, resolveStorage);
+        await removeStoredObjects(storage, versionRows, [], userId, resolveStorage);
         await deleteVersionsForFiles(db, fileIdsToDelete, userId);
     }
 
@@ -867,6 +941,36 @@ export async function executeDeletion(db, fileIds, folderIds, userId) {
         const place = chunk.map(() => '?').join(',');
         await db.run(`DELETE FROM folders WHERE id IN (${place}) AND user_id = ?`, [...chunk, userId]);
     }
+    return { success: true };
+}
+
+// 删除指定用户侧的共享挂载别名及镜像元数据，不删除任何 WebDAV 对象。
+// 授权撤销、主动退出和账号删除都走这条路径，避免留下一条失去授权记录的可访问挂载。
+export async function removeMountShareAlias(db, share) {
+    const alias = await db.get(
+        'SELECT id FROM folders WHERE id = ? AND user_id = ?',
+        [share.shared_folder_id, share.shared_user_id]
+    );
+    if (!alias) {
+        await db.run('DELETE FROM mount_shares WHERE id = ?', [share.id]);
+        return { success: true };
+    }
+
+    const deletion = await getFolderDeletionData(db, alias.id, share.shared_user_id);
+    const fileIds = deletion.files.map(file => String(file.message_id));
+    const folderIds = [...new Set(deletion.folders.map(folder => Number(folder.id)))];
+    if (fileIds.length) {
+        const { deleteVersionsForFiles } = await import('./versions.js');
+        const { deleteSharesForItems } = await import('./shares.js');
+        await deleteVersionsForFiles(db, fileIds, share.shared_user_id);
+        await deleteSharesForItems(db, 'file', fileIds, share.shared_user_id);
+    }
+    if (folderIds.length) {
+        const { deleteSharesForItems } = await import('./shares.js');
+        await deleteSharesForItems(db, 'folder', folderIds, share.shared_user_id);
+    }
+    await executeDeletion(db, fileIds, folderIds, share.shared_user_id);
+    await db.run('DELETE FROM mount_shares WHERE id = ?', [share.id]);
     return { success: true };
 }
 

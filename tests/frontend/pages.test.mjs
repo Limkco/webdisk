@@ -138,15 +138,32 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
     const { window, document, inline, errors } = boot('admin.html');
     const calls = [];
     let mountFolderLoads = 0;
+    let bobIsAdmin = false;
     stubAxios(window, {
         'GET /api/admin/storage-mode': { data: { mode: 'webdav', available: ['s3', 'webdav', 'telegram', 'r2'], r2Bound: false, presignSupported: false } },
         'GET /api/admin/s3': { data: { s3: { endpoint: 'https://s3.example.com', region: 'auto', bucketName: 'b', accessKeyId: 'AK', hasSecretAccessKey: true } } },
         'GET /api/admin/webdav': { data: [{ endpoint: 'https://dav.example.com', username: 'u', hasPassword: true }] },
         'GET /api/admin/telegram': { data: { chatId: '-100', hasBotToken: true } },
-        'GET /api/admin/users-with-quota': { data: { users: [
+        'GET /api/admin/users-with-quota': () => ({ data: { users: [
             { id: 1, username: 'admin', is_admin: 1, used_storage_bytes: 100, max_storage_bytes: 1000 },
-            { id: 2, username: 'bob', is_admin: 0, used_storage_bytes: 50, max_storage_bytes: 0 }
+            { id: 2, username: 'bob', is_admin: bobIsAdmin ? 1 : 0, used_storage_bytes: 50, max_storage_bytes: 0 }
+        ] } }),
+        'POST /api/admin/promote-user': () => { bobIsAdmin = true; return { data: { success: true, isAdmin: true } }; },
+        'GET /api/admin/mount-browser': { data: { mounts: [
+            { userId: 1, folderId: 20, ownerName: 'admin', name: 'Team', remotePath: '/', sourceName: 'Team DAV', sourceType: 'webdav', isSharedAlias: false }
         ] } },
+        'GET /api/admin/mount-browser/1/20': { data: {
+            owner: { id: 1, username: 'admin' },
+            mount: { rootFolderId: 20, sourceName: 'Team DAV', sourceType: 'webdav', remotePath: '/' },
+            path: [{ id: 1, name: '/' }, { id: 20, name: 'Team' }],
+            contents: { folders: [{ id: 21, name: 'docs', type: 'folder' }], files: [{ name: 'root.txt', size: 4, date: 1700000000000, mimetype: 'text/plain' }] }
+        } },
+        'GET /api/admin/mount-browser/1/21': { data: {
+            owner: { id: 1, username: 'admin' },
+            mount: { rootFolderId: 20, sourceName: 'Team DAV', sourceType: 'webdav', remotePath: '/docs' },
+            path: [{ id: 1, name: '/' }, { id: 20, name: 'Team' }, { id: 21, name: 'docs' }],
+            contents: { folders: [], files: [{ name: 'nested.txt', size: 9, date: 1700000001000, mimetype: 'text/plain' }] }
+        } },
         'GET /api/admin/invites': { data: { invites: [{ code: 'ABCD-EFGH-JKLM', maxUses: 3, usedCount: 1, expiresAt: 1800000000000, createdAt: 1, createdBy: 'admin', expired: false, exhausted: false }] } },
         'POST /api/admin/storages': { data: { success: true, id: 'src-b' } },
         'POST /api/admin/storages/update': { data: { success: true } },
@@ -190,6 +207,35 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
     inline.forEach(code => window.eval(code));
     document.dispatchEvent(new window.Event('DOMContentLoaded'));
     await tick(50);
+
+    const defaultAdminItem = document.querySelector('#userList .user-list-item');
+    assert.match(defaultAdminItem.textContent, /默认管理员（不可删除）/);
+    assert.equal(defaultAdminItem.querySelector('.danger-btn'), null, '默认管理员不能显示删除按钮');
+    let bobItem = [...document.querySelectorAll('#userList .user-list-item')].find(item => item.textContent.includes('bob'));
+    assert.ok(bobItem.querySelector('.primary-btn'), '普通用户应有“设为管理员”操作');
+    bobItem.querySelector('.primary-btn').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+    await tick(30);
+    assert.ok(calls.some(call => call[0] === 'POST' && call[1] === '/api/admin/promote-user' && call[2].userId === 2));
+    bobItem = [...document.querySelectorAll('#userList .user-list-item')].find(item => item.textContent.includes('bob'));
+    assert.match(bobItem.textContent, /管理员/);
+    assert.equal(bobItem.querySelector('.primary-btn'), null, '提升后不应继续显示重复提升按钮');
+    assert.equal(bobItem.querySelector('.danger-btn'), null, '管理员账号之间不能互相删除');
+
+    document.querySelector('[data-action="loadAdminMounts"]').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+    await tick(30);
+    const adminMountSelect = document.getElementById('adminMountBrowserSelect');
+    assert.equal(adminMountSelect.options.length, 2);
+    assert.match(adminMountSelect.options[1].textContent, /admin \/ Team/);
+    adminMountSelect.value = '1:20';
+    document.querySelector('[data-action="openSelectedAdminMount"]').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+    await tick(30);
+    assert.match(document.getElementById('adminMountBrowserContents').textContent, /root\.txt/);
+    const openDocs = document.querySelector('#adminMountBrowserContents [data-action="openAdminMountFolder"][data-arg="1:21"]');
+    assert.ok(openDocs);
+    openDocs.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+    await tick(30);
+    assert.match(document.getElementById('adminMountBrowserContents').textContent, /nested\.txt/);
+    assert.deepEqual(errors, []);
 
     // 存储配置收敛到「存储源」这一处：不再有全局存储模式切换与三个旧配置区块
     assert.equal(document.getElementById('storageModeSelect'), null, '不应再有「存储模式设置」下拉');

@@ -17,8 +17,9 @@ test('KV 里的旧 schema 标记不会阻止新列迁移', async (t) => {
     const app = await createTestApp({ config: {} });
     t.after(() => app.d1.close());
 
-    // 模拟「升级前跑过迁移」：标记存在，且数据库里确实没有新列
-    await app.env.CONFIG_KV.put('schema_ready_v1', String(Date.now()));
+    // 模拟「升级前跑过 v3 迁移」：标记存在，但数据库里没有 v4 新表/旧列
+    await app.env.CONFIG_KV.put('schema_ready_v1', `v3:${Date.now()}`);
+    app.d1.query('DROP TABLE mount_shares');
     app.d1.query('ALTER TABLE folders DROP COLUMN mount_auto_created');
     const before = app.d1.query(`PRAGMA table_info(folders)`).map(c => c.name);
     assert.ok(!before.includes('mount_auto_created'), '前置条件：列已被删掉');
@@ -28,11 +29,13 @@ test('KV 里的旧 schema 标记不会阻止新列迁移', async (t) => {
     assert.equal(res.status, 200, '不应因为缺列而 500');
 
     const after = app.d1.query(`PRAGMA table_info(folders)`).map(c => c.name);
-    assert.ok(after.includes('mount_auto_created'), '新列应被补上');
+    assert.ok(after.includes('mount_auto_created'), '旧列应被补上');
+    assert.ok(app.d1.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'mount_shares'").length > 0,
+        'v4 的挂载共享表应被创建');
 
-    // 标记也升级成带版本号的形式，避免每次请求都重跑迁移
+    // 标记也升级成最新版本，避免每次请求都重跑迁移
     const marker = await app.env.CONFIG_KV.get('schema_ready_v1');
-    assert.match(String(marker), /^v\d+:/, `标记应带版本号，实际是 ${marker}`);
+    assert.match(String(marker), /^v4:/, `标记应升级到 v4，实际是 ${marker}`);
 });
 
 test('并发首次请求共享 schema 迁移，不污染全局 console', async (t) => {
