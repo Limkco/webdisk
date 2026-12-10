@@ -135,6 +135,203 @@
     }
 
     // ---------------------------------------------------------------------
+    // 多存储源：源列表 CRUD + 目录挂载
+    // ---------------------------------------------------------------------
+    let storageSources = [];
+
+    function storageTypeLabel(type) {
+        return ({ s3: 'S3', webdav: 'WebDAV', telegram: 'Telegram', r2: 'R2' })[type] || type;
+    }
+
+    async function loadStorageSources() {
+        const tbody = document.getElementById('storageSourceList');
+        try {
+            const res = await axios.get('/api/admin/storages');
+            storageSources = res.data.storages || [];
+            const defaultId = res.data.defaultStorageId;
+            const select = document.getElementById('mountSourceId');
+            if (select) {
+                select.innerHTML = '<option value="">-- 选择源 --</option>' + storageSources
+                    .map(s => `<option value="${esc(s.id)}">${esc(s.name)}（${storageTypeLabel(s.type)}）</option>`)
+                    .join('');
+            }
+            if (!tbody) return;
+            if (storageSources.length === 0) {
+                tbody.innerHTML = '<tr><td colspan="4" style="color:#999;">还没有配置多存储源。当前使用上面的「存储模式设置」单后端模式。</td></tr>';
+                return;
+            }
+            tbody.innerHTML = storageSources.map(s => `
+                <tr>
+                    <td><b>${esc(s.name)}</b>${s.id === defaultId ? ' <span class="badge badge-current">默认</span>' : ''}
+                        ${s.legacy ? '<br><span style="font-size:0.75rem;color:#999;">由旧配置自动识别</span>' : ''}</td>
+                    <td>${esc(storageTypeLabel(s.type))}</td>
+                    <td style="font-size:0.85rem;">${s.enabled
+                        ? '<span style="color:#28a745;">启用</span>'
+                        : '<span style="color:#999;">停用</span>'}
+                        ${s.hasSecret ? '' : '<br><span style="font-size:0.75rem;color:#dc3545;">缺少密钥</span>'}</td>
+                    <td style="font-size:0.85rem; white-space:nowrap;">
+                        ${s.id === defaultId ? '' : `<button class="btn btn-sm" data-storage-default="${esc(s.id)}">设为默认</button> `}
+                        <button class="btn btn-sm" data-storage-toggle="${esc(s.id)}" data-enabled="${s.enabled ? '0' : '1'}">${s.enabled ? '停用' : '启用'}</button>
+                        <button class="btn btn-sm danger-btn" data-storage-delete="${esc(s.id)}">删除</button>
+                    </td>
+                </tr>`).join('');
+        } catch (e) {
+            if (tbody) tbody.innerHTML = `<tr><td colspan="4" style="color:#dc3545;">加载失败：${esc(e.response?.data?.message || e.message)}</td></tr>`;
+        }
+    }
+
+    function onNewStorageTypeChange() {
+        const type = document.getElementById('newStorageType')?.value;
+        const show = (id, on) => { const el = document.getElementById(id); if (el) el.style.display = on ? '' : 'none'; };
+        show('newStorageWebdavFields', type === 'webdav');
+        show('newStorageS3Fields', type === 's3');
+        show('newStorageTelegramFields', type === 'telegram');
+        show('newStorageR2Hint', type === 'r2');
+    }
+
+    function collectNewStorageConfig(type) {
+        const val = (id) => document.getElementById(id)?.value?.trim() || '';
+        if (type === 'webdav') {
+            return { endpoint: val('newStorageWebdavEndpoint'), username: val('newStorageWebdavUser'), password: document.getElementById('newStorageWebdavPass')?.value || '' };
+        }
+        if (type === 's3') {
+            return {
+                endpoint: val('newStorageS3Endpoint'),
+                bucketName: val('newStorageS3Bucket'),
+                region: val('newStorageS3Region'),
+                accessKeyId: val('newStorageS3Key'),
+                secretAccessKey: document.getElementById('newStorageS3Secret')?.value || ''
+            };
+        }
+        if (type === 'telegram') {
+            return { botToken: document.getElementById('newStorageTgToken')?.value || '', chatId: val('newStorageTgChat') };
+        }
+        return {};
+    }
+
+    async function addStorageSource() {
+        const type = document.getElementById('newStorageType')?.value;
+        const name = document.getElementById('newStorageName')?.value?.trim();
+        try {
+            const res = await axios.post('/api/admin/storages', { type, name, config: collectNewStorageConfig(type) });
+            showMsg(`已添加存储源${name ? '「' + name + '」' : ''}`);
+            await loadStorageSources();
+            await loadStorageModeSummary();
+            return res.data;
+        } catch (e) {
+            showMsg('添加失败: ' + (e.response?.data?.message || e.message), 'error');
+        }
+    }
+
+    async function toggleStorageSource(id, enabled) {
+        try {
+            await axios.post('/api/admin/storages/update', { id, enabled });
+            showMsg(enabled ? '已启用该存储源' : '已停用该存储源');
+            await loadStorageSources();
+        } catch (e) {
+            showMsg(e.response?.data?.message || e.message, 'error');
+        }
+    }
+
+    async function setDefaultStorageSource(id) {
+        try {
+            await axios.post('/api/admin/storages/update', { setDefault: id });
+            showMsg('已设为默认存储源');
+            await loadStorageSources();
+            await loadStorageModeSummary();
+        } catch (e) {
+            showMsg(e.response?.data?.message || e.message, 'error');
+        }
+    }
+
+    async function deleteStorageSource(id) {
+        if (!confirm('删除这个存储源？该源上不能还有文件或目录。')) return;
+        try {
+            await axios.delete(`/api/admin/storages/${encodeURIComponent(id)}`);
+            showMsg('已删除');
+            await loadStorageSources();
+        } catch (e) {
+            showMsg(e.response?.data?.message || e.message, 'error');
+        }
+    }
+
+    // 让上面的「存储模式设置」显示多源时的实际默认源
+    async function loadStorageModeSummary() {
+        try {
+            const res = await axios.get('/api/admin/storage-mode');
+            const label = document.getElementById('currentModeLabel');
+            if (label && res.data.activeStorageName) {
+                label.textContent = `(当前默认源: ${res.data.activeStorageName})`;
+            }
+        } catch (e) { /* 忽略 */ }
+    }
+
+    // 点击源列表里的操作按钮（表格是动态渲染的，用委托）
+    document.addEventListener('click', (e) => {
+        const target = e.target instanceof Element ? e.target.closest('[data-storage-default],[data-storage-toggle],[data-storage-delete]') : null;
+        if (!target) return;
+        if (target.dataset.storageDefault) return setDefaultStorageSource(target.dataset.storageDefault);
+        if (target.dataset.storageToggle) return toggleStorageSource(target.dataset.storageToggle, target.dataset.enabled === '1');
+        if (target.dataset.storageDelete) return deleteStorageSource(target.dataset.storageDelete);
+    });
+
+    async function browseStoragePath() {
+        const out = document.getElementById('mountBrowseResult');
+        const sourceId = document.getElementById('mountSourceId')?.value;
+        const path = document.getElementById('mountPath')?.value?.trim() || '/';
+        if (!sourceId) return showMsg('请先选择一个存储源', 'error');
+        if (out) out.innerHTML = '读取中…';
+        try {
+            const res = await axios.get(`/api/admin/storages/${encodeURIComponent(sourceId)}/browse?path=${encodeURIComponent(path)}`);
+            const folders = res.data.folders || [];
+            const files = res.data.files || [];
+            if (out) {
+                out.innerHTML = `<div>路径 <code>${esc(res.data.path)}</code>：${folders.length} 个子目录，${files.length} 个文件</div>` +
+                    (folders.length ? `<div style="margin-top:6px;">${folders.map(f => `<a href="#" data-mount-goto="${esc(f.name)}" style="margin-right:10px;">${esc(f.name)}/</a>`).join('')}</div>` : '');
+            }
+        } catch (e) {
+            if (out) out.innerHTML = `<span style="color:#dc3545;">${esc(e.response?.data?.message || e.message)}</span>`;
+        }
+    }
+
+    // 点浏览结果里的子目录，进入下一层
+    document.addEventListener('click', (e) => {
+        const link = e.target instanceof Element ? e.target.closest('[data-mount-goto]') : null;
+        if (!link) return;
+        e.preventDefault();
+        const input = document.getElementById('mountPath');
+        if (!input) return;
+        const base = input.value.trim() || '/';
+        input.value = (base.replace(/\/+$/, '') + '/' + link.dataset.mountGoto).replace(/^\/+/, '/');
+        browseStoragePath();
+    });
+
+    async function mountFolder() {
+        const folderId = document.getElementById('mountFolderId')?.value;
+        const sourceId = document.getElementById('mountSourceId')?.value;
+        const path = document.getElementById('mountPath')?.value?.trim() || '/';
+        if (!folderId) return showMsg('请填写文件夹 ID', 'error');
+        if (!sourceId) return showMsg('请选择存储源', 'error');
+        try {
+            const res = await axios.post('/api/admin/mount', { folderId: Number(folderId), sourceId, path });
+            showMsg(`已挂载到 ${res.data.path}`);
+        } catch (e) {
+            showMsg('挂载失败: ' + (e.response?.data?.message || e.message), 'error');
+        }
+    }
+
+    async function unmountFolder() {
+        const folderId = document.getElementById('mountFolderId')?.value;
+        if (!folderId) return showMsg('请填写文件夹 ID', 'error');
+        try {
+            await axios.post('/api/admin/mount', { folderId: Number(folderId), unmount: true });
+            showMsg('已解除挂载');
+        } catch (e) {
+            showMsg('解除失败: ' + (e.response?.data?.message || e.message), 'error');
+        }
+    }
+
+    // ---------------------------------------------------------------------
     // 记录类功能开关：审计日志 / 操作记录 / 用量统计，默认全部关闭。
     // 关闭时会清空对应的历史数据，因此每次切换都先二次确认。
     // ---------------------------------------------------------------------

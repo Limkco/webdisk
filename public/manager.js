@@ -1558,8 +1558,10 @@ document.addEventListener('DOMContentLoaded', () => {
                     setTimeout(() => TaskManager.hide(), 1500);
                 } else {
                     console.error(e);
-                    TaskManager.error(`移动中断: ${e.message}`);
-                    alert(`移动过程中出错: ${e.message}`);
+                    // 用服务端返回的 message（例如「不能跨存储源移动：…」），而不是 axios 的 “status code 400”
+                    const reason = errorMessage(e);
+                    TaskManager.error(`移动中断: ${reason}`);
+                    alert(`移动过程中出错: ${reason}`);
                 }
             } finally {
                 // 清理与刷新

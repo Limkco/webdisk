@@ -10,6 +10,9 @@ const SECRET_FIELDS = new Set(['password', 'secretAccessKey', 'botToken']);
 
 const DEFAULT_CONFIG = () => ({
     storageMode: '',
+    // 多存储源：[{ id, type, name, config: {...}, enabled }]
+    storages: [],
+    defaultStorageId: '',
     s3: {},
     webdav: {},
     telegram: {},

@@ -9,7 +9,7 @@ import * as data from './data.js';
 import * as shares from './shares.js';
 import * as versions from './versions.js';
 import * as invites from './invites.js';
-import { initStorage, getStorage, resolveStorageForFile, STORAGE_MODES } from './storage/index.js';
+import { initStorage, getStorage, getStorageById, resolveStorageForFile, resolveStorageIdForFolder, listStorages, defaultStorageId, findStorage, DEFAULT_STORAGE_NAMES, STORAGE_MODES } from './storage/index.js';
 import { buildObjectKey } from './storage/keys.js';
 import { initCrypto, encrypt, decrypt, createSignedToken, verifySignedToken } from './crypto.js';
 import { createZipStream } from './zip.js';
@@ -508,7 +508,7 @@ async function runMaintenance(c, { force = false } = {}) {
 
     try {
         const config = c.get('config') || {};
-        if (config.storageMode) {
+        if (config.storageMode || defaultStorageId(config)) {
             let storage = c.get('storage');
             if (!storage) storage = initStorage(config, c.env);
             const retentionDays = Number(c.env.TRASH_RETENTION_DAYS) > 0 ? Number(c.env.TRASH_RETENTION_DAYS) : 30;
@@ -659,16 +659,20 @@ const initMiddleware = async (c, next) => {
             })());
         }
         
+        // 默认存储：多源取 defaultStorageId，旧配置取 storageMode
         try {
-            if (config.storageMode) {
-                const storage = initStorage(config, c.env); 
-                c.set('storage', storage);
+            const id = defaultStorageId(config);
+            if (id) {
+                c.set('storage', getStorageById(id, config, c.env));
+                c.set('storageId', id);
             } else {
-                 c.set('storage', null);
+                c.set('storage', null);
+                c.set('storageId', null);
             }
         } catch (storageErr) {
             console.warn("⚠️ 存储初始化警告:", storageErr.message);
             c.set('storage', null);
+            c.set('storageId', null);
         }
         await next();
     } catch (e) { throw e; }
@@ -1739,7 +1743,8 @@ app.post('/api/file/save', async (c) => {
 });
 
 app.post('/upload', async (c) => {
-    const db = c.get('db'); const storage = c.get('storage');
+    const db = c.get('db');
+    let storage = c.get('storage');
     const user = c.get('user'); const config = c.get('config');
     try {
         if (!storage) return c.json({ success: false, message: '存储服务未配置' }, 500);
@@ -1755,6 +1760,26 @@ app.post('/upload', async (c) => {
         const access = await getFolderAccess(c, db, folderId, user.id);
         if (!access.allowed) {
             return c.json({ success: false, message: '目标目录已加密且未解锁，禁止上传' }, 403);
+        }
+
+        // 多存储源：目录可以挂在自己的源上（含挂载点），此时上传要写到那个源。
+        // 旧配置（没有 storages 列表）不写 storage_id，避免切换 storageMode 后旧记录指向不存在的源。
+        const multiSource = Array.isArray(config.storages) && config.storages.length > 0;
+        let targetStorageId = multiSource ? (c.get('storageId') || null) : null;
+        // 记录「实际写入的源类型」：多源配置下没有 storageMode，取实际源的 type，
+        // 这样 storage_type 始终有值（便于排查，也是源被删除时按类型回退的依据）
+        let targetStorageType = config.storageMode
+            || (targetStorageId ? findStorage(config, targetStorageId)?.type : null)
+            || findStorage(config, defaultStorageId(config))?.type
+            || null;
+        if (folder.storage_id || folder.mount_source_id) {
+            targetStorageId = folder.mount_source_id || folder.storage_id;
+            try {
+                storage = getStorageById(targetStorageId, config, c.env);
+                targetStorageType = findStorage(config, targetStorageId)?.type || targetStorageType;
+            } catch (e) {
+                return c.json({ success: false, message: `目标目录的存储源不可用: ${e.message}` }, 400);
+            }
         }
 
         let formData;
@@ -1842,7 +1867,8 @@ app.post('/upload', async (c) => {
                         mimetype: file.type,
                         thumb_file_id: thumbFileId,
                         tg_message_id: up.tgMessageId || null,
-                        storage_type: config.storageMode || existing.storage_type || null
+                        storage_type: targetStorageType || existing.storage_type || null,
+                        storage_id: targetStorageId || existing.storage_id || null
                     }, user.id);
 
                     // 旧对象归档为版本（超过上限的旧版本才回收），避免误删后无法找回
@@ -1860,7 +1886,7 @@ app.post('/upload', async (c) => {
                         thumb_file_id: thumbFileId,
                         tg_message_id: up.tgMessageId || null,
                         date: Date.now()
-                    }, folderId, user.id, config.storageMode);
+                    }, folderId, user.id, targetStorageType, targetStorageId);
                 }
                 recordUsage(c, user.id, 'upload', file.size);
                 results.push({ name: finalName, success: true });
@@ -2028,7 +2054,9 @@ app.post('/api/move', async (c) => {
             }
         }
 
-        await data.moveItems(db, storage, parsedFileIds, parsedFolderIds, tid, userId, conflictMode);
+        await data.moveItems(db, storage, parsedFileIds, parsedFolderIds, tid, userId, conflictMode, {
+            config: c.get('config') || {}
+        });
         return c.json({ success: true });
     } catch (e) {
         console.error('Move failed:', e);
@@ -2101,7 +2129,15 @@ app.post('/api/folder/create', async (c) => {
     }
 
     try {
-        const folder = await data.createFolder(db, name, parentId, user.id);
+        // 多存储源：新目录默认继承父目录的源（含挂载点），也可显式指定 sourceId
+        let storageId = null;
+        if (body?.sourceId && findStorage(c.get('config') || {}, body.sourceId)) {
+            storageId = body.sourceId;
+        } else if (parentId !== null) {
+            const parent = await data.getFolder(db, parentId, user.id);
+            storageId = parent ? (parent.mount_source_id || parent.storage_id || null) : null;
+        }
+        const folder = await data.createFolder(db, name, parentId, user.id, storageId);
         return c.json({ success: true, folder });
     } catch (e) {
         if (e.message && e.message.includes('已存在')) {
@@ -2855,12 +2891,235 @@ app.get('/api/admin/users-with-quota', adminMiddleware, async (c) => {
     catch(e) { return c.json({success:false, message:e.message}, 500); }
 });
 
-app.get('/api/admin/storage-mode', adminMiddleware, async (c) => c.json({
-    mode: c.get('config').storageMode,
-    available: STORAGE_MODES,
-    r2Bound: !!c.env.R2,
-    presignSupported: c.get('config').storageMode === 's3'
-}));
+// =============================================================================
+// 多存储源：CRUD + 默认源 + 目录挂载点
+// =============================================================================
+
+const SECRET_STORAGE_FIELDS = ['password', 'secretAccessKey', 'botToken'];
+
+function publicStorageSource(source) {
+    const secretField = source.type === 's3' ? 'secretAccessKey' : 'password';
+    const cfg = { ...(source.config || {}) };
+    const hasSecret = !!(cfg[secretField] || (source.type === 'telegram' && cfg.botToken));
+    delete cfg[secretField];
+    if (source.type === 'telegram') delete cfg.botToken;
+    return {
+        id: source.id,
+        type: source.type,
+        name: source.name,
+        enabled: source.enabled !== false,
+        legacy: !!source.legacy,
+        config: cfg,
+        hasSecret
+    };
+}
+
+app.get('/api/admin/storages', adminMiddleware, async (c) => {
+    const config = c.get('config') || {};
+    const list = listStorages(config);
+    return c.json({
+        storages: list.map(publicStorageSource),
+        defaultStorageId: defaultStorageId(config),
+        types: STORAGE_MODES,
+        typeNames: DEFAULT_STORAGE_NAMES,
+        r2Bound: !!c.env.R2
+    });
+});
+
+// 新增或修改一个源。id 不传即新建；传了就是修改（密文字段留空表示保持原值）。
+app.post('/api/admin/storages', adminMiddleware, async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    const config = c.get('config') || {};
+    const manager = c.get('configManager');
+    const list = listStorages(config).map(s => ({ ...s, config: { ...(s.config || {}) } }));
+
+    const type = body.type;
+    if (!STORAGE_MODES.includes(type)) {
+        return c.json({ success: false, message: `未知的存储类型：${type}` }, 400);
+    }
+
+    const name = data.sanitizeName(body.name) || DEFAULT_STORAGE_NAMES[type];
+    const incoming = (body.config && typeof body.config === 'object') ? body.config : {};
+
+    if (body.id) {
+        const index = list.findIndex(s => s.id === body.id);
+        if (index < 0) return c.json({ success: false, message: '存储源不存在' }, 404);
+        const current = list[index];
+        const merged = { ...current.config };
+        for (const [key, value] of Object.entries(incoming)) {
+            if (value === undefined) continue;
+            // 密钥留空 = 保持原值
+            if (SECRET_STORAGE_FIELDS.includes(key) && value === '') continue;
+            merged[key] = value;
+        }
+        list[index] = { ...current, type, name, config: merged, legacy: false };
+    } else {
+        const id = `${type}-${crypto.randomUUID().slice(0, 8)}`;
+        list.push({ id, type, name, config: incoming, enabled: true });
+    }
+
+    // 至少要能建出实例，否则保存一个坏配置只会在上传时才报错
+    const candidate = body.id ? list.find(s => s.id === body.id) : list[list.length - 1];
+    try {
+        getStorageById(candidate.id, { ...config, storages: list }, c.env);
+    } catch (e) {
+        return c.json({ success: false, message: `配置校验失败：${e.message}` }, 400);
+    }
+
+    await manager.patch({
+        storages: list,
+        defaultStorageId: config.defaultStorageId || candidate.id
+    });
+    audit(c, 'storage_source_save', { userId: c.get('user').id, target: candidate.id, detail: `${type}` });
+    return c.json({ success: true, id: candidate.id });
+});
+
+// 启用 / 停用 / 设为默认（停用前会检查是否还有目录或文件依赖它）
+app.post('/api/admin/storages/update', adminMiddleware, async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    const config = c.get('config') || {};
+    const manager = c.get('configManager');
+    const list = listStorages(config).map(s => ({ ...s }));
+
+    if (body.setDefault) {
+        if (!list.some(s => s.id === body.setDefault)) return c.json({ success: false, message: '存储源不存在' }, 404);
+        await manager.patch({ defaultStorageId: body.setDefault });
+        return c.json({ success: true, defaultStorageId: body.setDefault });
+    }
+
+    const index = list.findIndex(s => s.id === body.id);
+    if (index < 0) return c.json({ success: false, message: '存储源不存在' }, 404);
+    if (typeof body.enabled === 'boolean') {
+        if (!body.enabled) {
+            const db = c.get('db');
+            const files = (await db.get('SELECT COUNT(*) AS n FROM files WHERE storage_id = ?', [body.id]))?.n || 0;
+            const folders = (await db.get('SELECT COUNT(*) AS n FROM folders WHERE storage_id = ? OR mount_source_id = ?', [body.id, body.id]))?.n || 0;
+            if (files > 0 || folders > 0) {
+                return c.json({
+                    success: false,
+                    message: `该源上还有 ${files} 个文件、${folders} 个目录，停用后这些内容将无法访问。请先迁移或删除。`
+                }, 409);
+            }
+        }
+        list[index] = { ...list[index], enabled: body.enabled };
+    }
+    if (typeof body.name === 'string' && body.name.trim()) {
+        list[index] = { ...list[index], name: data.sanitizeName(body.name) };
+    }
+
+    await manager.patch({ storages: list });
+    audit(c, 'storage_source_update', { userId: c.get('user').id, target: body.id });
+    return c.json({ success: true, storages: list.map(publicStorageSource) });
+});
+
+app.delete('/api/admin/storages/:id', adminMiddleware, async (c) => {
+    const id = c.req.param('id');
+    const config = c.get('config') || {};
+    const manager = c.get('configManager');
+    const db = c.get('db');
+
+    const files = (await db.get('SELECT COUNT(*) AS n FROM files WHERE storage_id = ?', [id]))?.n || 0;
+    const folders = (await db.get('SELECT COUNT(*) AS n FROM folders WHERE storage_id = ? OR mount_source_id = ?', [id, id]))?.n || 0;
+    if (files > 0 || folders > 0) {
+        return c.json({
+            success: false,
+            message: `该源上还有 ${files} 个文件、${folders} 个目录。为避免数据变成孤儿，请先清空后再删除该源。`
+        }, 409);
+    }
+
+    const list = listStorages(config).filter(s => s.id !== id);
+    const nextDefault = config.defaultStorageId === id ? (list[0] ? list[0].id : '') : config.defaultStorageId;
+    await manager.patch({ storages: list, defaultStorageId: nextDefault });
+    audit(c, 'storage_source_delete', { userId: c.get('user').id, target: id });
+    return c.json({ success: true });
+});
+
+// 目录级挂载：把这个目录变成某个源上某个路径的映射
+app.post('/api/admin/mount', adminMiddleware, async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    const db = c.get('db');
+    const config = c.get('config') || {};
+    const user = c.get('user');
+
+    const folderId = parseInt(body.folderId, 10);
+    if (!Number.isInteger(folderId)) return c.json({ success: false, message: '缺少目录 ID' }, 400);
+
+    const folder = await db.get('SELECT * FROM folders WHERE id = ? AND is_deleted = 0', [folderId]);
+    if (!folder) return c.json({ success: false, message: '目录不存在' }, 404);
+
+    // 解除挂载
+    if (body.unmount) {
+        await db.run('UPDATE folders SET mount_source_id = NULL, mount_path = NULL, storage_id = NULL WHERE id = ?', [folderId]);
+        audit(c, 'storage_unmount', { userId: user.id, target: String(folderId) });
+        return c.json({ success: true, unmounted: true });
+    }
+
+    const sourceId = body.sourceId;
+    if (!findStorage(config, sourceId)) return c.json({ success: false, message: '存储源不存在' }, 400);
+
+    let mountPath = String(body.path || '/').trim();
+    if (!mountPath.startsWith('/')) mountPath = '/' + mountPath;
+
+    // 挂载点必须是空目录，否则原有内容会被“遮住”
+    const children = (await db.get(
+        'SELECT (SELECT COUNT(*) FROM files WHERE folder_id = ? AND is_deleted = 0) AS files, (SELECT COUNT(*) FROM folders WHERE parent_id = ? AND is_deleted = 0) AS folders',
+        [folderId, folderId]
+    ));
+    if ((children?.files || 0) > 0 || (children?.folders || 0) > 0) {
+        return c.json({ success: false, message: '只能挂载到空目录，否则已存在的文件会被遮住。请先新建一个空文件夹。' }, 409);
+    }
+
+    // 校验这个路径在这个源上确实存在
+    try {
+        const storage = getStorageById(sourceId, config, c.env);
+        const listing = await storage.list(mountPath);
+        if (!listing || listing.error) {
+            return c.json({ success: false, message: `无法读取远端路径 ${mountPath}：${listing?.error || '未知错误'}` }, 400);
+        }
+    } catch (e) {
+        return c.json({ success: false, message: `存储源不可用：${e.message}` }, 400);
+    }
+
+    await db.run('UPDATE folders SET mount_source_id = ?, mount_path = ? WHERE id = ?', [sourceId, mountPath, folderId]);
+    audit(c, 'storage_mount', { userId: user.id, target: String(folderId), detail: `${sourceId}:${mountPath}` });
+    return c.json({ success: true, folderId, sourceId, path: mountPath });
+});
+
+// 浏览某个源上的路径（用于挂载时挑目录）
+app.get('/api/admin/storages/:id/browse', adminMiddleware, async (c) => {
+    const config = c.get('config') || {};
+    const source = findStorage(config, c.req.param('id'));
+    if (!source) return c.json({ success: false, message: '存储源不存在' }, 404);
+    const path = c.req.query('path') || '/';
+    try {
+        const storage = getStorageById(source.id, config, c.env);
+        const listing = await storage.list(path);
+        return c.json({
+            success: true,
+            path,
+            folders: (listing?.folders || []).map(f => ({ name: f.name || f.fileName })),
+            files: (listing?.files || []).slice(0, 100).map(f => ({ name: f.name || f.fileName, size: f.size }))
+        });
+    } catch (e) {
+        return c.json({ success: false, message: e.message }, 400);
+    }
+});
+
+app.get('/api/admin/storage-mode', adminMiddleware, async (c) => {
+    const config = c.get('config') || {};
+    const activeId = defaultStorageId(config);
+    const active = activeId ? findStorage(config, activeId) : null;
+    return c.json({
+        mode: config.storageMode || (active ? active.type : ''),
+        activeStorageId: activeId,
+        activeStorageName: active ? active.name : null,
+        storages: listStorages(config).length,
+        available: STORAGE_MODES,
+        r2Bound: !!c.env.R2,
+        // 只有单源且是 S3 时才支持直链预签名（多源时按文件自己的源判断）
+        presignSupported: (active ? active.type : config.storageMode) === 's3'
+    });
+});
 
 // 记录类开关（审计日志 / 操作记录 / 用量统计）：默认全部关闭。
 // 关闭时会顺手清空该功能的历史数据（用户明确要求「关闭即清空」）。
@@ -3018,7 +3277,9 @@ app.post('/api/admin/storage-test', adminMiddleware, async (c) => {
 app.post('/api/admin/reconcile', adminMiddleware, async (c) => {
     const body = await c.req.json().catch(() => ({}));
     const config = c.get('config');
-    if (!config.storageMode) return c.json({ success: false, message: '尚未配置存储后端' }, 400);
+    if (!config.storageMode && !defaultStorageId(config)) {
+        return c.json({ success: false, message: '尚未配置存储后端' }, 400);
+    }
 
     const db = c.get('db');
     const rawUserId = body.userId;
@@ -3030,7 +3291,7 @@ app.post('/api/admin/reconcile', adminMiddleware, async (c) => {
 
     try {
         const storage = c.get('storage') || initStorage(config, c.env);
-        const report = await data.reconcileStorage(db, storage, targetUserId, config.storageMode, {
+        const report = await data.reconcileStorage(db, storage, targetUserId, config.storageMode || (findStorage(config, defaultStorageId(config))?.type), {
             limit: Number(body.limit) || 2000
         });
         let removedOrphans = 0;
@@ -3353,7 +3614,7 @@ export default {
         ctx.waitUntil((async () => {
             try {
                 let storage = null;
-                if (config.storageMode) {
+                if (defaultStorageId(config) || config.storageMode) {
                      storage = initStorage(config, env);
                 }
 

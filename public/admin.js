@@ -110,6 +110,7 @@
             await loadUsers();
 
             // 第二梯队功能
+            if (typeof loadStorageSources === 'function') { loadStorageSources(); loadStorageModeSummary(); }
             if (typeof loadRecordingSwitches === 'function') loadRecordingSwitches();
             if (typeof loadRegistrationSwitch === 'function') loadRegistrationSwitch();
             loadInvites();

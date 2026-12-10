@@ -160,7 +160,14 @@ export default class Database {
             ['users', 'totp_last_step', 'INTEGER'],
             ['auth_tokens', 'created_at', 'INTEGER'],
             ['auth_tokens', 'user_agent', 'TEXT'],
-            ['auth_tokens', 'ip', 'TEXT']
+            ['auth_tokens', 'ip', 'TEXT'],
+            // 多存储源：记录对象/目录实际所属的源（id 见 config.storages[].id）。
+            // 老数据为 NULL，读取时回落到 storage_type 或默认源。
+            ['files', 'storage_id', 'TEXT'],
+            ['folders', 'storage_id', 'TEXT'],
+            // 挂载点：这个目录本身不在存储后端里，内容是某个源上某个路径的映射
+            ['folders', 'mount_source_id', 'TEXT'],
+            ['folders', 'mount_path', 'TEXT']
         ];
 
         for (const [table, column, type] of migrations) {
