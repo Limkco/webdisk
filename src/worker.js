@@ -4049,15 +4049,26 @@ app.delete('/api/admin/storages/:id', adminMiddleware, async (c) => {
     const config = c.get('config') || {};
     const manager = c.get('configManager');
     const db = c.get('db');
+    const sources = listStorages(config);
+    const source = sources.find(item => item.id === id);
+    if (!source) return c.json({ success: false, message: '存储源不存在' }, 404);
 
     // 自动建出来的挂载目录不算「占用」：它本来就是随源一起生的，删除时一起走。
     // 手动挂的目录也不能拦住删除：挂载点只是个空壳，源没了它就是普通空目录，
     // 里面没有数据会丢。如果拿它当「占用」，用户会卡在「删不掉源、也没东西可清」的死角。
     // 真正要拦住的只有两类：源上还有文件，或者源上还挂着用户自己的子目录内容。
-    const files = (await db.get(
+    const explicitFiles = (await db.get(
         'SELECT COUNT(*) AS n FROM files WHERE storage_id = ? AND is_deleted = 0 AND deleted_at IS NULL',
         [id]
     ))?.n || 0;
+    // 旧版单源记录没有 storage_id，只靠 storage_type 定位后端；删除旧配置时也要保护它们。
+    const legacyFiles = source.legacy || config.storageMode === source.type
+        ? (await db.get(
+            'SELECT COUNT(*) AS n FROM files WHERE storage_id IS NULL AND storage_type = ? AND is_deleted = 0 AND deleted_at IS NULL',
+            [source.type]
+        ))?.n || 0
+        : 0;
+    const files = explicitFiles + legacyFiles;
     const folders = (await db.get(
         `SELECT COUNT(*) AS n FROM folders
          WHERE storage_id = ? AND is_deleted = 0 AND deleted_at IS NULL`,
@@ -4105,9 +4116,18 @@ app.delete('/api/admin/storages/:id', adminMiddleware, async (c) => {
         }
     }
 
-    const list = listStorages(config).filter(s => s.id !== id);
+    const list = sources.filter(s => s.id !== id);
     const nextDefault = config.defaultStorageId === id ? (list[0] ? list[0].id : '') : config.defaultStorageId;
-    await manager.patch({ storages: list, defaultStorageId: nextDefault });
+    const patch = { storages: list, defaultStorageId: nextDefault };
+    if (list.length === 0) {
+        // 旧版单源字段会在 storages 变空时被 listStorages 再次自动识别；清掉旧字段，
+        // 否则刚删除的 legacy 源会在下一次刷新时复活。
+        patch.storageMode = '';
+        patch.s3 = {};
+        patch.webdav = {};
+        patch.telegram = {};
+    }
+    await manager.patch(patch);
     audit(c, 'storage_source_delete', { userId: c.get('user').id, target: id });
     return c.json({ success: true, removedMounts, unmountedMounts: unmounted });
 });

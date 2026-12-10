@@ -289,6 +289,46 @@ test('存储源 CRUD：新增、校验、默认源、占用保护、删除', asy
     assert.equal((await (await app.request('/api/admin/storages')).json()).storages.length, 0);
 });
 
+test('删除自动识别的旧版存储源后不会重新出现', async (t) => {
+    const app = await createTestApp({
+        config: { storageMode: 'webdav', webdav: { endpoint: 'https://legacy.example' } }
+    });
+    t.after(() => app.d1.close());
+
+    const before = await (await app.request('/api/admin/storages')).json();
+    assert.equal(before.storages.length, 1);
+    assert.equal(before.storages[0].id, 'webdav');
+    assert.equal(before.storages[0].legacy, true);
+
+    const deleted = await app.request('/api/admin/storages/webdav', { method: 'DELETE' });
+    assert.equal(deleted.status, 200, JSON.stringify(await deleted.json()));
+
+    const after = await (await app.request('/api/admin/storages')).json();
+    assert.deepEqual(after.storages, [], '清空旧配置后列表不应再次自动合成 WebDAV 源');
+    const savedConfig = await app.kv.get('config', { type: 'json' });
+    assert.equal(savedConfig.storageMode, '');
+    assert.deepEqual(savedConfig.webdav, {});
+});
+
+test('删除旧版存储源时保护 storage_id 为空的历史文件', async (t) => {
+    const app = await createTestApp({
+        config: { storageMode: 'webdav', webdav: { endpoint: 'https://legacy.example' } }
+    });
+    t.after(() => app.d1.close());
+    const userId = app.accounts.tester.id;
+    const rootId = app.accounts.tester.rootId;
+    await app.db.run(
+        `INSERT INTO files (message_id, fileName, file_id, folder_id, user_id, storage_type, storage_id, is_deleted)
+         VALUES (?, ?, ?, ?, ?, 'webdav', NULL, 0)`,
+        ['legacy-msg', 'legacy.txt', 'legacy-object', rootId, userId]
+    );
+
+    const deleted = await app.request('/api/admin/storages/webdav', { method: 'DELETE' });
+    assert.equal(deleted.status, 409);
+    assert.match((await deleted.json()).message, /还有 1 个文件/);
+    assert.equal((await (await app.request('/api/admin/storages')).json()).storages.length, 1);
+});
+
 test('存储源接口仅管理员可用', async (t) => {
     const app = await createTestApp({
         users: [
