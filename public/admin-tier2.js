@@ -195,7 +195,7 @@
                     <td style="font-size:0.85rem; min-width:180px;">${renderSourceUsage(s)}</td>
                     <td class="storage-action-cell">
                         <div class="storage-actions">
-                            ${s.id === defaultId ? '' : `<button class="btn btn-sm" data-storage-default="${esc(s.id)}">设为默认</button>`}
+                            ${s.id === defaultId || !s.enabled ? '' : `<button class="btn btn-sm" data-storage-default="${esc(s.id)}">设为默认</button>`}
                             <button class="btn btn-sm" data-storage-edit="${esc(s.id)}">编辑</button>
                             <button class="btn btn-sm" data-storage-test="${esc(s.id)}">测试</button>
                             <button class="btn btn-sm" data-storage-toggle="${esc(s.id)}" data-enabled="${s.enabled ? '0' : '1'}">${s.enabled ? '停用' : '启用'}</button>

@@ -185,8 +185,58 @@ test('Telegram 存储模式：新建空文本文件不调用 Telegram API', asyn
     const body = await uploaded.json();
     assert.equal(body.success, false);
     assert.equal(body.results[0].success, false);
+    assert.equal(body.results[0].error, '无法连接 Telegram Bot API，请检查网络或 Bot 配置后重试。', '网络失败应返回安全且有用的原因');
     assert.ok(fetchCalls.some(url => url.includes('api.telegram.org')), '非空文件应请求 Telegram API');
 
+    await app.settle();
+});
+
+test('Telegram Bot API 拒绝上传时把 description 返回给用户', async (t) => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () => new Response(JSON.stringify({
+        ok: false,
+        error_code: 403,
+        description: 'Forbidden: token 123456:TEST for chat 789'
+    }), { status: 403, headers: { 'Content-Type': 'application/json' } });
+    t.after(() => { globalThis.fetch = originalFetch; });
+
+    const app = await createTestApp({ config: {
+        storageMode: 'telegram',
+        telegram: { botToken: '123456:TEST', chatId: '789' }
+    } });
+    t.after(() => app.d1.close());
+
+    const uploaded = await app.upload([{ name: 'blocked.txt', content: 'payload' }]);
+    assert.equal(uploaded.status, 200);
+    const body = await uploaded.json();
+    assert.equal(body.success, false);
+    assert.equal(body.results[0].success, false);
+    assert.equal(body.results[0].error, 'Telegram 上传失败（HTTP 403）：Forbidden: token [已隐藏] for chat [已隐藏]');
+    assert.ok(!body.results[0].error.includes('123456:TEST'));
+    assert.ok(!body.results[0].error.includes('789'));
+    await app.settle();
+});
+
+test('Telegram 非 JSON 错误响应不向用户泄露原始响应内容', async (t) => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () => new Response(
+        '<html>upstream private host https://internal.example/diagnostics</html>',
+        { status: 502, headers: { 'Content-Type': 'text/html' } }
+    );
+    t.after(() => { globalThis.fetch = originalFetch; });
+
+    const app = await createTestApp({ config: {
+        storageMode: 'telegram',
+        telegram: { botToken: '123456:TEST', chatId: '789' }
+    } });
+    t.after(() => app.d1.close());
+
+    const uploaded = await app.upload([{ name: 'upstream-error.txt', content: 'payload' }]);
+    const body = await uploaded.json();
+    const error = body.results[0].error;
+    assert.equal(error, 'Telegram 上传失败（HTTP 502）：Telegram API 未提供具体原因');
+    assert.ok(!error.includes('internal.example'));
+    assert.ok(!error.includes('diagnostics'));
     await app.settle();
 });
 

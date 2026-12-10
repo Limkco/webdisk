@@ -63,12 +63,13 @@ export const DEFAULT_STORAGE_NAMES = {
     r2: 'Cloudflare R2'
 };
 
-/** 默认源：config.defaultStorageId，否则取第一个启用的源 */
+/** 默认源：优先使用仍启用的 config.defaultStorageId，否则取第一个启用的源。 */
 export function defaultStorageId(config = {}) {
     const list = listStorages(config);
-    if (config.defaultStorageId && list.some(s => s.id === config.defaultStorageId)) return config.defaultStorageId;
+    const configuredDefault = list.find(s => s.id === config.defaultStorageId && s.enabled !== false);
+    if (configuredDefault) return configuredDefault.id;
     const enabled = list.find(s => s.enabled !== false);
-    return enabled ? enabled.id : (list[0] ? list[0].id : null);
+    return enabled ? enabled.id : null;
 }
 
 export function findStorage(config = {}, id) {

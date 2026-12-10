@@ -99,6 +99,103 @@ async function normalizeHtmlCache(c, url) {
 // =================================================================================
 const hasStorageObject = (file) => !!(file && file.file_id);
 
+function redactConfiguredSecrets(message, config = {}) {
+    const secrets = new Set();
+    const sensitiveKey = /(token|secret|password|credential|access.?key|chat.?id|authorization|endpoint|public.?url)/i;
+    const visit = (value, key = '') => {
+        if (value === null || value === undefined) return;
+        if (typeof value === 'string' || typeof value === 'number') {
+            const text = String(value);
+            if (text && (sensitiveKey.test(key) || /^https?:\/\//i.test(text))) secrets.add(text);
+            return;
+        }
+        if (Array.isArray(value)) {
+            for (const item of value) visit(item, key);
+        } else if (typeof value === 'object') {
+            for (const [childKey, child] of Object.entries(value)) visit(child, childKey);
+        }
+    };
+    visit(config);
+
+    let safe = String(message || '上传失败');
+    for (const secret of [...secrets].sort((a, b) => b.length - a.length)) {
+        safe = safe.split(secret).join('[已隐藏]');
+    }
+    return safe
+        .replace(/https?:\/\/[^\s"'<>]+/gi, '[服务地址]')
+        .replace(/\bBearer\s+[^\s,;]+/gi, 'Bearer [已隐藏]')
+        .replace(/\b(bot\d+:)[A-Za-z0-9_-]+/gi, '$1[已隐藏]')
+        .replace(/((?:access[_ -]?key(?:[_ -]?id)?|secret(?:[_ -]?access)?[_ -]?key|token|password|authorization)\s*[:=]\s*)[^\s,;]+/gi, '$1[已隐藏]')
+        .replace(/[\r\n\t]+/g, ' ')
+        .trim();
+}
+
+function safeStorageInitializationMessage(error, context = '默认存储源') {
+    const message = String(error?.message || '').trim();
+    const knownSafeMessages = [
+        'S3 存储模式已启用，但配置不完整（endpoint / bucketName 必填）。',
+        'S3 配置不完整：endpoint 与 bucketName 为必填项',
+        'WebDAV 存储模式已启用，但未填写 Endpoint。',
+        'WebDAV Endpoint 未填写，请进入后台设置',
+        'Telegram 存储模式已启用，但未找到 Bot Token 或 Chat ID（请检查环境变量 TG_BOT_TOKEN 和 TG_CHAT_ID）。',
+        'R2 存储模式已启用，但未绑定 R2 存储桶（绑定变量名必须为 R2）。',
+        'R2 存储桶未绑定'
+    ];
+    if (knownSafeMessages.includes(message)) return message;
+    if (/^存储源不存在或已被删除/.test(message)) {
+        return `${context}不存在或已删除，请在管理后台检查存储源配置。`;
+    }
+    if (/^存储源「.*」已停用。$/.test(message)) {
+        return `${context}已停用，请在管理后台启用该源。`;
+    }
+    return `${context}初始化失败，请检查存储源类型、必填配置和绑定。`;
+}
+
+function safeUploadFailureMessage(error, storageType, config = {}, env = {}) {
+    const raw = String(error?.message || '上传失败').trim();
+    const message = redactConfiguredSecrets(raw, {
+        config,
+        TG_BOT_TOKEN: env.TG_BOT_TOKEN,
+        TG_CHAT_ID: env.TG_CHAT_ID
+    });
+
+    if (storageType === 'telegram') {
+        if (/^Telegram 单文件上传上限为 50 MB/.test(message)) return message.slice(0, 500);
+        if (/^Telegram 上传失败(?:（HTTP \d+）)?：/.test(message)) return message.slice(0, 500);
+        if (/fetch failed|failed to fetch|network|不可达|连接失败/i.test(raw)) {
+            return '无法连接 Telegram Bot API，请检查网络或 Bot 配置后重试。';
+        }
+        return 'Telegram 上传失败，请检查 Bot 配置、会话权限和网络后重试。';
+    }
+
+    if (storageType === 'webdav') {
+        if (message === '远端已存在同名项目') return message;
+        const status = raw.match(/^WebDAV (?:Upload Failed|上传失败|创建目录失败|检查目录失败):\s*(\d{3})\b/i);
+        if (status) {
+            const action = /创建目录失败/i.test(raw) ? '创建目录失败' : /检查目录失败/i.test(raw) ? '目录检查失败' : '上传失败';
+            return `WebDAV ${action}（HTTP ${status[1]}）`;
+        }
+        if (/fetch failed|failed to fetch|network|连接失败/i.test(raw)) {
+            return '无法连接 WebDAV 服务，请检查 Endpoint、认证信息和网络后重试。';
+        }
+        return 'WebDAV 上传失败，请检查 Endpoint、认证信息和目录权限。';
+    }
+
+    if (storageType === 's3') {
+        const status = raw.match(/^S3 Upload Failed:\s*(\d{3})\b/i);
+        if (status) return `S3 上传失败（HTTP ${status[1]}），请检查存储桶权限和配置。`;
+        if (/fetch failed|failed to fetch|network|连接失败/i.test(raw)) {
+            return '无法连接 S3 兼容存储，请检查 Endpoint 和网络后重试。';
+        }
+        return 'S3 上传失败，请检查访问密钥、存储桶权限和配置。';
+    }
+
+    if (storageType === 'r2') {
+        return 'R2 上传失败，请检查 R2 存储桶绑定和访问权限。';
+    }
+    return '上传失败，请检查存储源配置、网络和访问权限后重试。';
+}
+
 // =================================================================================
 // [统一文件响应] Range/206、ETag、空文件、按文件所在后端读取
 // ---------------------------------------------------------------------------------
@@ -712,14 +809,19 @@ const initMiddleware = async (c, next) => {
             if (id) {
                 c.set('storage', getStorageById(id, config, c.env));
                 c.set('storageId', id);
+                c.set('storageError', null);
             } else {
                 c.set('storage', null);
                 c.set('storageId', null);
+                c.set('storageError', listStorages(config).length
+                    ? '没有已启用的默认存储源，请在管理后台启用一个存储源。'
+                    : '尚未配置存储源，请先在管理后台添加存储源。');
             }
         } catch (storageErr) {
             console.warn("⚠️ 存储初始化警告:", storageErr.message);
             c.set('storage', null);
             c.set('storageId', null);
+            c.set('storageError', safeStorageInitializationMessage(storageErr));
         }
         await next();
     } catch (e) { throw e; }
@@ -1841,8 +1943,6 @@ app.post('/upload', async (c) => {
     let storage = c.get('storage');
     const user = c.get('user'); const config = c.get('config');
     try {
-        if (!storage) return c.json({ success: false, message: '存储服务未配置' }, 500);
-
         const folderId = parseInt(decrypt(c.req.query('folderId')));
         const conflictMode = c.req.query('conflictMode') === 'overwrite' ? 'overwrite' : 'rename';
         if (isNaN(folderId)) return c.json({ success: false, message: '无效的目录 ID' }, 400);
@@ -1866,22 +1966,49 @@ app.post('/upload', async (c) => {
             || (targetStorageId ? findStorage(config, targetStorageId)?.type : null)
             || findStorage(config, defaultStorageId(config))?.type
             || null;
-        if (folder.storage_id || folder.mount_source_id) {
-            targetStorageId = folder.mount_source_id || folder.storage_id;
+        let folderStorageId = folder.mount_source_id || folder.storage_id || null;
+        if (!folderStorageId && multiSource) {
+            const inheritedStorageId = await lookupFolderStorageId(db, folderId, config);
+            // lookupFolderStorageId 在未找到明确归属时会回退默认源；只有非默认归属才需要覆盖中间件选择。
+            if (inheritedStorageId && inheritedStorageId !== defaultStorageId(config)) {
+                folderStorageId = inheritedStorageId;
+            }
+        }
+        if (folderStorageId) {
+            targetStorageId = folderStorageId;
             try {
                 storage = getStorageById(targetStorageId, config, c.env);
                 targetStorageType = findStorage(config, targetStorageId)?.type || targetStorageType;
             } catch (e) {
-                return c.json({ success: false, message: `目标目录的存储源不可用: ${e.message}` }, 400);
+                console.warn('无法初始化目标目录的存储源:', e.message);
+                return c.json({ success: false, message: safeStorageInitializationMessage(e, '目标目录的存储源') }, 400);
             }
         }
         const mountContext = await getWebDAVMountContext(db, folderId, user.id, config);
         if (mountContext) {
-            if (mountContext.sourceId !== targetStorageId || typeof storage.putObject !== 'function') {
+            if (mountContext.sourceId !== targetStorageId || !storage) {
+                targetStorageId = mountContext.sourceId;
+                try {
+                    storage = getStorageById(targetStorageId, config, c.env);
+                } catch (e) {
+                    console.warn('无法初始化挂载目录的存储源:', e.message);
+                    return c.json({
+                        success: false,
+                        message: safeStorageInitializationMessage(e, '挂载目录的存储源')
+                    }, 400);
+                }
+            }
+            if (typeof storage.putObject !== 'function') {
                 return c.json({ success: false, message: 'WebDAV 挂载目录必须使用对应的 WebDAV 存储源' }, 400);
             }
             targetStorageType = 'webdav';
             await syncMountedWebDAVFolder(c, folder);
+        }
+        if (!storage) {
+            return c.json({
+                success: false,
+                message: c.get('storageError') || '目标目录没有可用的存储源，请在管理后台启用一个存储源并设置默认源。'
+            }, 503);
         }
 
         let formData;
@@ -2019,7 +2146,8 @@ app.post('/upload', async (c) => {
                 results.push({ name: finalName, success: true });
             } catch (e) {
                 console.error(`Upload failed (${file.name}):`, e);
-                results.push({ name: file.name, success: false, error: '上传失败' });
+                const message = safeUploadFailureMessage(e, targetStorageType, config, c.env);
+                results.push({ name: file.name, success: false, error: message || '上传失败' });
             }
         }
 
@@ -2944,6 +3072,15 @@ async function syncMountedWebDAVFolder(c, folder) {
     const folderPaths = new Set();
     const fileKeys = new Set();
     const now = Date.now();
+    const mountedFolderCache = new Map();
+    const isAlreadyMountedInThisSource = async (folderId) => {
+        const key = String(folderId);
+        if (mountedFolderCache.has(key)) return mountedFolderCache.get(key);
+        const existingContext = await getWebDAVMountContext(db, folderId, userId, config);
+        const mounted = existingContext?.sourceId === context.sourceId;
+        mountedFolderCache.set(key, mounted);
+        return mounted;
+    };
 
     for (const remote of listing.folders || []) {
         const path = normalizeMountPath(remote.path || joinMountedPath(context.path, remote.name));
@@ -3001,6 +3138,11 @@ async function syncMountedWebDAVFolder(c, folder) {
             [userId, key, context.sourceId, context.sourceId]
         );
         if (local && (local.is_deleted || local.deleted_at)) continue;
+        if (local && !(await isAlreadyMountedInThisSource(local.folder_id))) {
+            // 这是应用在根目录/普通目录中已经管理的对象（例如默认 WebDAV 源的上传文件）。
+            // 挂载目录只是另一种访问路径，不能把原记录移动进挂载点或再生成一条重复记录。
+            continue;
+        }
         const size = Number.isFinite(Number(remote.size)) ? Math.max(0, Math.floor(Number(remote.size))) : 0;
         const date = Number.isFinite(Number(remote.updatedAt)) && Number(remote.updatedAt) > 0 ? Number(remote.updatedAt) : now;
         const mimetype = remote.contentType || 'application/octet-stream';
@@ -4011,7 +4153,11 @@ app.post('/api/admin/storages/update', adminMiddleware, async (c) => {
     const list = listStorages(config).map(s => ({ ...s }));
 
     if (body.setDefault) {
-        if (!list.some(s => s.id === body.setDefault)) return c.json({ success: false, message: '存储源不存在' }, 404);
+        const target = list.find(s => s.id === body.setDefault);
+        if (!target) return c.json({ success: false, message: '存储源不存在' }, 404);
+        if (target.enabled === false) {
+            return c.json({ success: false, message: '停用的存储源不能设为默认，请先启用该源' }, 409);
+        }
         await manager.patch({ defaultStorageId: body.setDefault });
         return c.json({ success: true, defaultStorageId: body.setDefault });
     }
@@ -4039,7 +4185,11 @@ app.post('/api/admin/storages/update', adminMiddleware, async (c) => {
         list[index] = { ...list[index], quotaBytes: normalizeQuotaBytes(body.quotaBytes) };
     }
 
-    await manager.patch({ storages: list });
+    const patch = { storages: list };
+    if (config.defaultStorageId === body.id && list[index].enabled === false) {
+        patch.defaultStorageId = list.find(source => source.enabled !== false)?.id || '';
+    }
+    await manager.patch(patch);
     audit(c, 'storage_source_update', { userId: c.get('user').id, target: body.id });
     return c.json({ success: true, storages: list.map(publicStorageSource) });
 });
