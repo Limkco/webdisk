@@ -1,3 +1,7 @@
+import { DEFAULT_USER_PERMISSIONS } from './permissions.js';
+
+const DEFAULT_USER_PERMISSIONS_SQL = `'${JSON.stringify(DEFAULT_USER_PERMISSIONS).replace(/'/g, "''")}'`;
+
 export default class Database {
     constructor(d1) {
         this.d1 = d1;
@@ -14,7 +18,9 @@ export default class Database {
                 username TEXT NOT NULL UNIQUE,
                 password TEXT NOT NULL,
                 is_admin INTEGER DEFAULT 0,
-                max_storage_bytes INTEGER DEFAULT 1073741824
+                max_storage_bytes INTEGER DEFAULT 1073741824,
+                permissions TEXT NOT NULL DEFAULT ${DEFAULT_USER_PERMISSIONS_SQL},
+                is_disabled INTEGER NOT NULL DEFAULT 0
             );
         `);
 
@@ -122,6 +128,17 @@ export default class Database {
                 PRIMARY KEY(mount_folder_id, user_id)
             );
         `);
+        // Reserve one canonical mount root per source. User aliases remain separate rows in folders
+        // and are intentionally not subject to this uniqueness constraint.
+        await this.run(`
+            CREATE TABLE IF NOT EXISTS storage_mount_roots (
+                source_id TEXT PRIMARY KEY,
+                mount_folder_id INTEGER NOT NULL UNIQUE,
+                created_at INTEGER NOT NULL,
+                lease_until INTEGER,
+                lease_token TEXT
+            );
+        `);
 
         await this.run(`
             CREATE TABLE IF NOT EXISTS audit_logs (
@@ -180,6 +197,8 @@ export default class Database {
             ['folders', 'created_at', 'INTEGER'],
             ['folders', 'starred', 'INTEGER DEFAULT 0'],
             ['users', 'max_storage_bytes', 'INTEGER DEFAULT 1073741824'],
+            ['users', 'permissions', `TEXT NOT NULL DEFAULT ${DEFAULT_USER_PERMISSIONS_SQL}`],
+            ['users', 'is_disabled', 'INTEGER NOT NULL DEFAULT 0'],
             ['users', 'totp_secret', 'TEXT'],
             ['users', 'totp_enabled', 'INTEGER DEFAULT 0'],
             ['users', 'totp_backup_codes', 'TEXT'],

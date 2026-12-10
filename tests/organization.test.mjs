@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createTestApp, startFakeWebDAV } from './helpers/test-app.mjs';
+import { DEFAULT_USER_PERMISSIONS } from '../src/permissions.js';
 
 // 第二梯队 ④：收藏 / 标签 / 最近访问 / 批量重命名
 
@@ -87,6 +88,9 @@ test('标签：规范化、去重、按标签筛选、标签统计', async (t) =
 
 test('加密目录中的项目不能被收藏或打标签，也不会出现在收藏/标签视图中', async (t) => {
     const { app, docsId, idOf } = await setup(t);
+    await app.db.run('UPDATE users SET is_admin = 0, permissions = ? WHERE id = ?', [
+        JSON.stringify({ ...DEFAULT_USER_PERMISSIONS, passwordBypass: false }), app.accounts.tester.id
+    ]);
 
     await app.upload([{ name: 'secret.txt', content: 's' }], 'rename', { folderId: docsId });
     const secretId = idOf('secret.txt');

@@ -137,8 +137,16 @@ test('shares.js：链接列表、二维码、按 token 撤销', async () => {
 test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / 强制下线', async () => {
     const { window, document, inline, errors } = boot('admin.html');
     const calls = [];
+    const confirmationMessages = [];
+    window.confirm = (message) => { confirmationMessages.push(String(message)); return true; };
+    window.prompt = () => '团队资料';
     let mountFolderLoads = 0;
     let bobIsAdmin = false;
+    let bobIsDisabled = false;
+    const bobPermissions = {
+        viewHidden: true, passwordBypass: true, write: true, rename: true, move: true,
+        copy: true, delete: true, webdavRead: true, webdavManage: true, share: true
+    };
     stubAxios(window, {
         'GET /api/admin/storage-mode': { data: { mode: 'webdav', available: ['s3', 'webdav', 'telegram', 'r2'], r2Bound: false, presignSupported: false } },
         'GET /api/admin/s3': { data: { s3: { endpoint: 'https://s3.example.com', region: 'auto', bucketName: 'b', accessKeyId: 'AK', hasSecretAccessKey: true } } },
@@ -146,8 +154,14 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
         'GET /api/admin/telegram': { data: { chatId: '-100', hasBotToken: true } },
         'GET /api/admin/users-with-quota': () => ({ data: { users: [
             { id: 1, username: 'admin', is_admin: 1, used_storage_bytes: 100, max_storage_bytes: 1000 },
-            { id: 2, username: 'bob', is_admin: bobIsAdmin ? 1 : 0, used_storage_bytes: 50, max_storage_bytes: 0 }
+            { id: 2, username: 'bob', is_admin: bobIsAdmin ? 1 : 0, is_disabled: bobIsDisabled, permissions: { ...bobPermissions }, used_storage_bytes: 50, max_storage_bytes: 0 }
         ] } }),
+        'POST /api/admin/user-permissions': (_url) => {
+            const body = calls.at(-1)[2];
+            Object.assign(bobPermissions, body.permissions);
+            bobIsDisabled = body.isDisabled;
+            return { data: { success: true } };
+        },
         'POST /api/admin/promote-user': () => { bobIsAdmin = true; return { data: { success: true, isAdmin: true } }; },
         'GET /api/admin/mount-browser': { data: { mounts: [
             { userId: 1, folderId: 20, ownerName: 'admin', name: 'Team', remotePath: '/', sourceName: 'Team DAV', sourceType: 'webdav', isSharedAlias: false }
@@ -167,6 +181,8 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
         'GET /api/admin/invites': { data: { invites: [{ code: 'ABCD-EFGH-JKLM', maxUses: 3, usedCount: 1, expiresAt: 1800000000000, createdAt: 1, createdBy: 'admin', expired: false, exhausted: false }] } },
         'POST /api/admin/storages': { data: { success: true, id: 'src-b' } },
         'POST /api/admin/storages/update': { data: { success: true } },
+        'DELETE /api/admin/storages/src-a': { data: { success: true, removedMounts: [], unmountedMounts: [], purged: { files: 3, versions: 2 } } },
+        'POST /api/admin/mount/rename': { data: { success: true, folderId: 20, name: '团队资料', aliasesRenamed: 3 } },
         'POST /api/admin/storage-test': { data: { success: true, message: 'S3 连接成功（存储桶: b）', latencyMs: 9 } },
         'GET /api/admin/mount-folders': () => {
             const folderLists = [
@@ -186,9 +202,12 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
         'GET /api/admin/storages': { data: {
             defaultStorageId: 'src-a',
             storages: [
-                { id: 'src-a', name: '源A', type: 'webdav', enabled: true, hasSecret: true, quotaBytes: 1000, usage: { bytes: 900, files: 3, percent: 90 } },
-                { id: 'src-b', name: '源B', type: 's3', enabled: true, hasSecret: true, quotaBytes: 0, usage: { bytes: 2048, files: 1, percent: null } },
-                { id: 'src-disabled', name: '停用源', type: 'r2', enabled: false, hasSecret: true, quotaBytes: 0, usage: { bytes: 0, files: 0, percent: null } }
+                { id: 'src-a', name: '源A', type: 'webdav', enabled: true, hasSecret: true, quotaBytes: 1000, usage: { bytes: 900, files: 3, percent: 90 }, contents: { files: 3, folders: 1, mounts: 1, versions: 2 }, mounts: [{ id: 20, name: 'Team', path: '/', ownerName: 'admin', ownedByCurrentUser: true }] },
+                { id: 'src-b', name: '源B', type: 's3', enabled: true, hasSecret: true, quotaBytes: 0, usage: { bytes: 2048, files: 1, percent: null }, contents: { files: 1, folders: 1, mounts: 0, versions: 0 } },
+                { id: 'src-disabled', name: '停用源', type: 'r2', enabled: false, hasSecret: true, quotaBytes: 0, usage: { bytes: 0, files: 0, percent: null }, contents: { files: 0, folders: 2, mounts: 2, versions: 0 }, mounts: [
+                    { id: 30, name: '旧挂载一', path: '/', ownerName: 'admin', ownedByCurrentUser: true },
+                    { id: 31, name: '旧挂载二', path: '/backup', ownerName: 'peer-admin', ownedByCurrentUser: false }
+                ] }
             ],
             orphanUsage: [{ id: 'gone', bytes: 4096, files: 2 }]
         } },
@@ -213,6 +232,30 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
     assert.equal(defaultAdminItem.querySelector('.danger-btn'), null, '默认管理员不能显示删除按钮');
     let bobItem = [...document.querySelectorAll('#userList .user-list-item')].find(item => item.textContent.includes('bob'));
     assert.ok(bobItem.querySelector('.primary-btn'), '普通用户应有“设为管理员”操作');
+    const permissionsButton = [...bobItem.querySelectorAll('button')].find(button => button.textContent.includes('权限'));
+    assert.ok(permissionsButton, '普通用户应有权限设置入口');
+    click(window, permissionsButton);
+    const permissionModal = document.getElementById('userPermissionModal');
+    assert.ok(permissionModal.classList.contains('open'));
+    assert.match(document.getElementById('userPermissionPath').textContent, /路径：\/.*全局生效/);
+    const permissionInputs = [...permissionModal.querySelectorAll('[data-user-permission]')];
+    assert.equal(permissionInputs.length, 10, '仅展示当前已实现且可校验的权限项');
+    assert.ok(permissionInputs.every(input => input.checked), '未配置的旧用户权限默认勾选');
+    permissionModal.querySelector('[data-user-permission="write"]').checked = false;
+    permissionModal.querySelector('[data-user-permission="webdavRead"]').checked = false;
+    document.getElementById('userPermissionDisabled').checked = true;
+    click(window, document.getElementById('saveUserPermissionsBtn'));
+    await tick(30);
+    const permissionCall = calls.find(call => call[0] === 'POST' && call[1] === '/api/admin/user-permissions');
+    assert.equal(permissionCall[2].userId, '2');
+    assert.equal(permissionCall[2].permissions.write, false);
+    assert.equal(permissionCall[2].permissions.webdavRead, false);
+    assert.equal(permissionCall[2].permissions.delete, true);
+    assert.equal(permissionCall[2].isDisabled, true);
+    assert.ok(!permissionModal.classList.contains('open'), '保存后应关闭权限窗口');
+    bobItem = [...document.querySelectorAll('#userList .user-list-item')].find(item => item.textContent.includes('bob'));
+    assert.match(bobItem.textContent, /已停用/);
+
     bobItem.querySelector('.primary-btn').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
     await tick(30);
     assert.ok(calls.some(call => call[0] === 'POST' && call[1] === '/api/admin/promote-user' && call[2].userId === 2));
@@ -295,6 +338,19 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
     const barA = rowA.querySelector('div > div');
     assert.match(barA.getAttribute('style'), /width:90\.0%/);
     assert.match(barA.getAttribute('style'), /#ffc107/, '90% 应为黄色告警');
+    const rowDisabled = rows.find(r => r.textContent.includes('停用源'));
+    assert.match(rowDisabled.textContent, /旧数据中有 2 个配置挂载根/,
+        '检测到旧重复配置时明确提示，不把别名算成配置根');
+    assert.ok(rowDisabled.querySelector('[data-mount-unmount="31"]'),
+        '管理员应能解除其他管理员拥有的历史重复挂载根');
+    assert.equal(rowDisabled.querySelector('[data-mount-rename="31"]'), null,
+        '改名仍只由挂载所属管理员执行');
+    click(window, rowDisabled.querySelector('[data-mount-unmount="31"]'));
+    await tick(30);
+    const crossOwnerUnmount = calls.filter(c => c[0] === 'POST' && c[1] === '/api/admin/mount').at(-1);
+    assert.equal(crossOwnerUnmount[2].folderId, 31);
+    assert.equal(crossOwnerUnmount[2].unmount, true, '解除按钮必须按真实配置根提交 unmount');
+    assert.match(confirmationMessages.at(-1), /清理本地镜像/);
     const rowB = rows.find(r => r.textContent.includes('源B'));
     assert.match(rowB.textContent, /不限容量/, '无上限时显示不限容量');
     assert.equal(rowB.querySelectorAll('div > div').length, 0, '无上限时没有进度条');
@@ -308,7 +364,8 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
     const editStyle = window.getComputedStyle(rowA.querySelector('[data-storage-edit]'));
     assert.equal(editStyle.color, 'rgb(55, 65, 81)', '编辑按钮不能白字白底');
     assert.equal(editStyle.backgroundColor, 'rgb(255, 255, 255)', '编辑按钮应有可见的浅色背景');
-    const disableButton = rowA.querySelector('[data-storage-toggle]');
+    const rowAAfterOtherUnmount = [...document.querySelectorAll('#storageSourceList tr')].find(r => r.textContent.includes('源A'));
+    const disableButton = rowAAfterOtherUnmount.querySelector('[data-storage-toggle]');
     assert.equal(disableButton.textContent, '停用');
     assert.equal(window.getComputedStyle(disableButton).color, 'rgb(138, 90, 0)', '停用按钮应使用可读的深色文字');
 
@@ -317,13 +374,38 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
     await tick(20);
     const toggleCall = calls.find(c => c[0] === 'POST' && c[1] === '/api/admin/storages/update' && c[2].id === 'src-a');
     assert.equal(toggleCall[2].enabled, false);
+    assert.equal(toggleCall[2].force, true, '有文件、目录或挂载时，二次确认后应提交 force');
+    assert.match(confirmationMessages.at(-1), /强制停用只会停用源配置/);
+    assert.match(confirmationMessages.at(-1), /重新启用后可恢复/);
 
-    // 编辑时把数据库中的字节配额转换成 GB 显示，而不是误把原始字节数当成 GB。
+    const rowAAfterDisable = [...document.querySelectorAll('#storageSourceList tr')].find(r => r.textContent.includes('源A'));
+    click(window, rowAAfterDisable.querySelector('[data-storage-delete]'));
+    await tick(30);
+    const deleteCall = calls.find(c => c[0] === 'DELETE' && c[1].startsWith('/api/admin/storages/src-a'));
+    assert.equal(deleteCall[1], '/api/admin/storages/src-a?force=true', '有数据时删除请求需显式带 force');
+    assert.match(confirmationMessages.at(-1), /强制删除会清理本地索引/);
+    assert.match(confirmationMessages.at(-1), /不会删除远端实时文件/);
+
+    const mountRenameButton = document.querySelector('[data-mount-rename="20"]');
+    assert.ok(mountRenameButton, '已有挂载目录旁应提供改名入口');
+    click(window, mountRenameButton);
+    await tick(30);
+    const renameCall = calls.find(c => c[0] === 'POST' && c[1] === '/api/admin/mount/rename');
+    assert.deepEqual({ ...renameCall[2] }, { folderId: 20, name: '团队资料' });
+
+    // 编辑唯一挂载入口时，表单带出当前目录名；修改后随保存请求提交到后端。
     document.querySelector('[data-storage-edit="src-a"]').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
     await tick(20);
-    assert.equal(document.getElementById('newStorageQuota').value, '0.0000009313');
-    document.getElementById('cancelStorageEditBtn').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
-    await tick(20);
+    assert.equal(document.getElementById('newStorageQuota').value, '0.0000009313', '字节配额应转换成 GB 显示');
+    const mountNameInput = document.getElementById('newStorageMountName');
+    assert.equal(mountNameInput.disabled, false, '唯一挂载入口可在编辑存储源时改名');
+    assert.equal(mountNameInput.value, 'Team');
+    mountNameInput.value = '从保存表单改名';
+    document.getElementById('submitStorageSourceBtn').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+    await tick(30);
+    const sourceEditCall = calls.filter(c => c[0] === 'POST' && c[1] === '/api/admin/storages' && c[2].id === 'src-a').pop();
+    assert.equal(sourceEditCall[2].mountFolderId, 20);
+    assert.equal(sourceEditCall[2].mountFolderName, '从保存表单改名', '表单保存必须把挂载目录改名提交给后端');
 
     // 点「测试」→ 按源 id 测试（不再走全局 mode）
     document.querySelector('[data-storage-test="src-b"]').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));

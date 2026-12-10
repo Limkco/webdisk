@@ -78,6 +78,13 @@
                 badge.className = u.is_admin ? 'badge badge-admin' : 'badge';
                 badge.textContent = u.is_admin ? '管理员' : '用户';
                 info.appendChild(badge);
+                if (u.is_disabled) {
+                    const disabledBadge = document.createElement('span');
+                    disabledBadge.className = 'badge';
+                    disabledBadge.style.cssText = 'background:#fee2e2;color:#991b1b;';
+                    disabledBadge.textContent = '已停用';
+                    info.appendChild(disabledBadge);
+                }
                 if (u.username === 'admin') {
                     const defaultBadge = document.createElement('span');
                     defaultBadge.className = 'badge';
@@ -107,6 +114,15 @@
                 kickBtn.innerHTML = '<i class="fas fa-sign-out-alt"></i> 强制下线';
                 kickBtn.addEventListener('click', () => revokeSessions(u.id, u.username));
                 actions.appendChild(kickBtn);
+
+                if (!u.is_admin) {
+                    const permissionBtn = document.createElement('button');
+                    permissionBtn.className = 'btn';
+                    permissionBtn.style.cssText = 'padding:2px 8px;font-size:0.8rem;margin-right:5px;background:#0f766e;color:#fff;';
+                    permissionBtn.innerHTML = '<i class="fas fa-user-cog"></i> 权限';
+                    permissionBtn.addEventListener('click', () => openUserPermissions(u));
+                    actions.appendChild(permissionBtn);
+                }
 
                 if (!u.is_admin) {
                     const promoteBtn = document.createElement('button');
@@ -139,6 +155,63 @@
             });
         } catch (e) { listEl.textContent = '加载用户列表失败'; }
     }
+
+    function openUserPermissions(user) {
+        const modal = document.getElementById('userPermissionModal');
+        if (!modal || !user || user.is_admin) return;
+        modal.dataset.userId = String(user.id);
+        document.getElementById('userPermissionTitle').textContent = `用户权限 · ${user.username}`;
+        const permissions = user.permissions && typeof user.permissions === 'object' ? user.permissions : {};
+        modal.querySelectorAll('[data-user-permission]').forEach(input => {
+            const key = input.dataset.userPermission;
+            input.checked = Object.prototype.hasOwnProperty.call(permissions, key) ? permissions[key] === true : true;
+        });
+        document.getElementById('userPermissionDisabled').checked = !!user.is_disabled;
+        modal.classList.add('open');
+        modal.setAttribute('aria-hidden', 'false');
+    }
+
+    function closeUserPermissions() {
+        const modal = document.getElementById('userPermissionModal');
+        if (!modal) return;
+        modal.classList.remove('open');
+        modal.setAttribute('aria-hidden', 'true');
+        delete modal.dataset.userId;
+    }
+
+    async function saveUserPermissions() {
+        const modal = document.getElementById('userPermissionModal');
+        const userId = modal?.dataset.userId;
+        if (!userId) return;
+        const permissions = {};
+        modal.querySelectorAll('[data-user-permission]').forEach(input => {
+            permissions[input.dataset.userPermission] = !!input.checked;
+        });
+        const button = document.getElementById('saveUserPermissionsBtn');
+        if (button) button.disabled = true;
+        try {
+            await axios.post('/api/admin/user-permissions', {
+                userId,
+                permissions,
+                isDisabled: document.getElementById('userPermissionDisabled').checked
+            });
+            showMsg('用户权限已更新');
+            closeUserPermissions();
+            await loadUsers();
+        } catch (e) {
+            showMsg('保存权限失败: ' + (e.response?.data?.message || e.message), 'error');
+        } finally {
+            if (button) button.disabled = false;
+        }
+    }
+
+    document.addEventListener('click', (e) => {
+        const modal = document.getElementById('userPermissionModal');
+        if (modal && e.target === modal) closeUserPermissions();
+    });
+    document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') closeUserPermissions();
+    });
 
     async function addUser() {
         const u = document.getElementById('newUsername').value;

@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { createTestApp, startFakeWebDAV } from './helpers/test-app.mjs';
 import { generateTotp } from '../src/twofa.js';
 import * as data from '../src/data.js';
+import { DEFAULT_USER_PERMISSIONS } from '../src/permissions.js';
 
 // 代码复查后的回归测试：D1 绑定参数上限、缩略图回收、标签泄露、恢复码、用量统计、CSP
 
@@ -79,7 +80,10 @@ test('管理员配额列表在用户很多时也分块查询用量', async (t) =
 });
 
 test('标签列表不泄露加密目录中的标签名', async (t) => {
-    const { app, idOf } = await setup(t);
+    const { app, idOf, userId } = await setup(t);
+    await app.db.run('UPDATE users SET is_admin = 0, permissions = ? WHERE id = ?', [
+        JSON.stringify({ ...DEFAULT_USER_PERMISSIONS, passwordBypass: false }), userId
+    ]);
     await app.upload([{ name: 'open.txt', content: 'o' }]);
 
     const folderRes = await app.json('/api/folder/create', { name: 'docs', parentId: app.encryptedRootId });

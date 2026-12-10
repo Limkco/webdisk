@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 
 import { createTestApp, startFakeWebDAV } from './helpers/test-app.mjs';
 import { startFakeS3 } from './helpers/fake-s3.mjs';
-import { listStorages, defaultStorageId, resolveStorageIdForFolder, STORAGE_MODES } from '../src/storage/index.js';
+import Database from '../src/database.js';
+import { listStorages, defaultStorageId, resolveStorageIdForFolder, lookupFolderStorageId, STORAGE_MODES } from '../src/storage/index.js';
 
 // 多存储源：同时挂载多个存储后端，并按目录挂载。
 //   - config.storages: [{ id, type, name, config, enabled }]
@@ -77,6 +78,37 @@ test('目录继承父目录的存储源', async () => {
     assert.equal(resolveStorageIdForFolder({ id: 2, parent: { id: 1, storage_id: 'src-a' } }, config), 'src-a');
     // 都没设：默认源
     assert.equal(resolveStorageIdForFolder({ id: 3, parent: { id: 1 } }, config), 'src-b');
+
+    let deepFolder = { id: 0, storage_id: 'src-a' };
+    for (let depth = 1; depth <= 65; depth++) deepFolder = { id: depth, parent: deepFolder };
+    assert.equal(resolveStorageIdForFolder(deepFolder, config), 'src-a',
+        '内存目录父链不应因 64 层保护而错回默认源');
+});
+
+test('数据库存储源继承会遍历超过 64 层的祖先', async (t) => {
+    const app = await createTestApp({ config: {} });
+    t.after(() => app.d1.close());
+    const userId = app.accounts.tester.id;
+    const rootId = app.accounts.tester.rootId;
+    const config = {
+        storages: [
+            { id: 'src-a', type: 'webdav', name: 'A', config: {}, enabled: true },
+            { id: 'src-b', type: 's3', name: 'B', config: {}, enabled: true }
+        ],
+        defaultStorageId: 'src-b'
+    };
+    await app.db.run('UPDATE folders SET storage_id = ? WHERE id = ? AND user_id = ?', ['src-a', rootId, userId]);
+
+    let parentId = rootId;
+    for (let depth = 1; depth <= 65; depth++) {
+        const result = await app.db.run(
+            'INSERT INTO folders (name, parent_id, user_id, is_deleted) VALUES (?, ?, ?, 0)',
+            [`Inherited ${depth}`, parentId, userId]
+        );
+        parentId = result.meta.last_row_id;
+    }
+    assert.equal(await lookupFolderStorageId(app.db, parentId, config), 'src-a',
+        '跨源验证与存储路由必须识别任意深度上的源归属');
 });
 
 test('两个源同时在线：各自上传的文件记住自己的源', async (t) => {
@@ -280,11 +312,15 @@ test('存储源 CRUD：新增、校验、默认源、占用保护、删除', asy
     assert.equal(renamed.success, true);
     assert.equal(renamed.storages.find(s => s.id === idB).name, '改过名');
 
-    // 有文件占用时不允许停用 / 删除
+    // 有文件占用时，API 先返回明确检查结果；只有管理员再次强制确认才继续。
     await app.upload([{ name: 'occupied.txt', content: 'x' }]);
+    const uploaded = app.d1.query(`SELECT file_id FROM files WHERE fileName = 'occupied.txt'`)[0];
+    const remoteKey = `/${uploaded.file_id}`;
     const busyDel = await (await app.request(`/api/admin/storages/${idB}`, { method: 'DELETE' })).json();
     assert.equal(busyDel.success, false);
-    assert.match(busyDel.message, /还有 1 个文件/);
+    assert.equal(busyDel.requiresForce, true);
+    assert.equal(busyDel.contents.files, 1);
+    assert.match(busyDel.message, /强制删除/);
 
     const busyDisable = await (await app.request('/api/admin/storages/update', {
         method: 'POST',
@@ -292,11 +328,22 @@ test('存储源 CRUD：新增、校验、默认源、占用保护、删除', asy
         body: JSON.stringify({ id: idB, enabled: false })
     })).json();
     assert.equal(busyDisable.success, false);
+    assert.equal(busyDisable.requiresForce, true);
+    assert.match(busyDisable.message, /重新启用后可恢复/);
 
-    // 清理后可以删除
-    app.d1.exec('DELETE FROM files');
-    const deleted = await (await app.request(`/api/admin/storages/${idB}`, { method: 'DELETE' })).json();
+    const forceDisable = await app.json('/api/admin/storages/update', { id: idB, enabled: false, force: true });
+    assert.equal(forceDisable.status, 200);
+    assert.equal(app.d1.query(`SELECT COUNT(*) AS n FROM files WHERE fileName = 'occupied.txt'`)[0].n, 1,
+        '强制停用只改源配置，不删文件索引');
+    assert.equal(davB.objects.get(remoteKey).toString(), 'x');
+    const reenabled = await app.json('/api/admin/storages/update', { id: idB, enabled: true });
+    assert.equal(reenabled.status, 200);
+
+    // 强制删除清理本地记录但保留远端实时文件。
+    const deleted = await (await app.request(`/api/admin/storages/${idB}?force=true`, { method: 'DELETE' })).json();
     assert.equal(deleted.success, true, JSON.stringify(deleted));
+    assert.equal(app.d1.query(`SELECT COUNT(*) AS n FROM files WHERE fileName = 'occupied.txt'`)[0].n, 0);
+    assert.equal(davB.objects.get(remoteKey).toString(), 'x');
     assert.equal((await (await app.request('/api/admin/storages')).json()).storages.length, 0);
 });
 
@@ -365,8 +412,55 @@ test('删除旧版存储源时保护 storage_id 为空的历史文件', async (t
 
     const deleted = await app.request('/api/admin/storages/webdav', { method: 'DELETE' });
     assert.equal(deleted.status, 409);
-    assert.match((await deleted.json()).message, /还有 1 个文件/);
+    assert.match((await deleted.json()).message, /1 个文件/);
     assert.equal((await (await app.request('/api/admin/storages')).json()).storages.length, 1);
+});
+
+test('从旧单源添加同类型源时保留旧文件归属，删除新源不清理旧文件', async (t) => {
+    const app = await createTestApp({
+        config: { storageMode: 'webdav', webdav: { endpoint: 'https://legacy.example' } }
+    });
+    t.after(() => app.d1.close());
+    const userId = app.accounts.tester.id;
+    const rootId = app.accounts.tester.rootId;
+    await app.db.run(
+        `INSERT INTO files (message_id, fileName, file_id, folder_id, user_id, storage_type, storage_id, is_deleted)
+         VALUES (?, ?, ?, ?, ?, 'webdav', NULL, 0)`,
+        ['legacy-multi-msg', 'legacy-multi.txt', 'legacy-multi-object', rootId, userId]
+    );
+
+    const addedResponse = await app.json('/api/admin/storages', {
+        type: 'webdav',
+        name: '新 WebDAV',
+        config: { endpoint: 'https://new.example' }
+    });
+    assert.equal(addedResponse.status, 200, await addedResponse.clone().text());
+    const added = await addedResponse.json();
+    const config = await app.kv.get('config', { type: 'json' });
+    assert.equal(config.defaultStorageId, 'webdav', '新增同类型源不能改掉旧版单源的默认归属');
+
+    const newSourceFolder = (await mkFolder(app, 'New source folder', rootId, added.id)).folder;
+    await app.db.run(
+        `INSERT INTO files (message_id, fileName, file_id, folder_id, user_id, storage_type, storage_id, is_deleted)
+         VALUES (?, ?, ?, ?, ?, 'webdav', NULL, 0)`,
+        ['legacy-row-in-new-folder', 'legacy-row.txt', 'legacy-row-object', newSourceFolder.id, userId]
+    );
+
+    const beforeDelete = await (await app.request('/api/admin/storages')).json();
+    assert.equal(beforeDelete.storages.find(source => source.id === 'webdav').contents.files, 2);
+    assert.equal(beforeDelete.storages.find(source => source.id === added.id).contents.files, 0,
+        'storage_id 为空且 storage_type 为 WebDAV 的文件应归属旧版默认源，即使位于新源目录');
+
+    const deleted = await app.request(`/api/admin/storages/${added.id}?force=true`, { method: 'DELETE' });
+    assert.equal(deleted.status, 200, await deleted.clone().text());
+    assert.equal(app.d1.query('SELECT COUNT(*) AS n FROM files WHERE message_id = ?', ['legacy-multi-msg'])[0].n, 1,
+        '强制删除新源不能删除仍归属旧源的历史记录');
+    assert.equal(app.d1.query('SELECT COUNT(*) AS n FROM files WHERE message_id = ?', ['legacy-row-in-new-folder'])[0].n, 1,
+        '不能仅因父目录属于新源，就误删仍由旧版存储类型路由的历史文件');
+    const retainedFolder = app.d1.query('SELECT storage_id FROM folders WHERE id = ?', [newSourceFolder.id])[0];
+    assert.ok(retainedFolder, '含有其他源历史文件的目录必须保留');
+    assert.equal(retainedFolder.storage_id, null, '源删除后保留目录应解除已删除源的归属');
+    assert.equal((await app.kv.get('config', { type: 'json' })).defaultStorageId, 'webdav');
 });
 
 test('存储源接口仅管理员可用', async (t) => {
@@ -715,7 +809,13 @@ test('添加存储源时填挂载目录名称：自动建目录并挂上', async
     const dav = await startFakeWebDAV();
     dav.directories.add('/photos');
     t.after(() => dav.server.close());
-    const app = await createTestApp({ config: {} });
+    const app = await createTestApp({
+        config: {},
+        users: [
+            { username: 'tester', password: 'password123', isAdmin: true, session: 'test-token' },
+            { username: 'bob', password: 'password123', isAdmin: false, session: 'bob-token' }
+        ]
+    });
     t.after(() => app.d1.close());
 
     const created = await app.json('/api/admin/storages', {
@@ -742,6 +842,22 @@ test('添加存储源时填挂载目录名称：自动建目录并挂上', async
     assert.equal(row.mount_source_id, body.id);
     assert.equal(row.mount_path, '/photos');
     assert.equal(row.mount_auto_created, 1);
+    assert.equal(app.d1.query('SELECT COUNT(*) AS n FROM mount_aliases WHERE mount_folder_id = ?', [row.id])[0].n, 2,
+        'owner 与其他用户各有一个全局别名，但它们不是额外配置挂载');
+
+    const secondMountFolder = await mkFolder(app, '第二个挂载点', rootId);
+    const duplicate = await app.json('/api/admin/mount', {
+        folderId: secondMountFolder.folder.id,
+        sourceId: body.id,
+        path: '/photos'
+    });
+    assert.equal(duplicate.status, 409);
+    assert.equal((await duplicate.json()).code, 'SOURCE_ALREADY_MOUNTED');
+    assert.equal(app.d1.query('SELECT COUNT(*) AS n FROM folders WHERE mount_source_id = ?', [body.id])[0].n, 2,
+        '数据库中仍是一个配置根和一个用户别名，没有新增第二个挂载根');
+    const listed = await (await app.request('/api/admin/storages')).json();
+    assert.equal(listed.storages.find(source => source.id === body.id).mounts.length, 1,
+        '存储源列表只计配置根，不把别名当作重复挂载');
 
     // 往这个目录上传 → 写到这个源，记录也认这个源
     const res = await app.request(
@@ -759,6 +875,183 @@ test('添加存储源时填挂载目录名称：自动建目录并挂上', async
     assert.equal(source.mounts.length, 1);
     assert.equal(source.mounts[0].name, '家里 NAS');
     assert.equal(source.mounts[0].autoCreated, true);
+});
+
+test('检测到历史重复配置挂载时明确提示；管理员可跨拥有者逐个解除', async (t) => {
+    const dav = await startFakeWebDAV();
+    t.after(() => dav.server.close());
+    const app = await createTestApp({
+        config: {},
+        users: [
+            { username: 'tester', password: 'password123', isAdmin: true, session: 'test-token' },
+            { username: 'peer-admin', password: 'password123', isAdmin: true, session: 'peer-admin-token' }
+        ]
+    });
+    t.after(() => app.d1.close());
+    const created = await (await app.json('/api/admin/storages', {
+        type: 'webdav', name: '旧源', config: { endpoint: dav.endpoint }
+    })).json();
+
+    const first = await mkFolder(app, '旧挂载一', app.accounts.tester.rootId);
+    const secondResult = await app.db.run(
+        'INSERT INTO folders (name, parent_id, user_id, is_deleted) VALUES (?, ?, ?, 0)',
+        ['旧挂载二', app.accounts['peer-admin'].rootId, app.accounts['peer-admin'].id]
+    );
+    const second = { id: secondResult.meta.last_row_id, name: '旧挂载二' };
+    for (const folder of [first.folder, second]) {
+        await app.db.run(
+            'UPDATE folders SET mount_source_id = ?, mount_path = ?, storage_id = NULL WHERE id = ?',
+            [created.id, '/', folder.id]
+        );
+    }
+    const { ensureGlobalMountAliasesForAllUsers } = await import('../src/data.js');
+    await ensureGlobalMountAliasesForAllUsers(app.db);
+    const aliasesBefore = app.d1.query('SELECT COUNT(*) AS n FROM mount_aliases WHERE mount_folder_id IN (?, ?)', [first.folder.id, second.id])[0].n;
+    assert.equal(aliasesBefore, 4, '两个拥有者都应保留自己的根和另一个用户的别名');
+
+    const target = await mkFolder(app, '新挂载', app.accounts.tester.rootId);
+    const rejected = await app.json('/api/admin/mount', {
+        folderId: target.folder.id, sourceId: created.id, path: '/'
+    });
+    assert.equal(rejected.status, 409);
+    const body = await rejected.json();
+    assert.equal(body.code, 'DUPLICATE_SOURCE_MOUNTS');
+    assert.equal(body.mounts.length, 2);
+    assert.match(body.message, /旧数据重复挂载/);
+    assert.equal(app.d1.query('SELECT COUNT(*) AS n FROM mount_aliases WHERE mount_folder_id IN (?, ?)', [first.folder.id, second.id])[0].n, aliasesBefore,
+        '冲突检查不能静默删除任何用户别名');
+    assert.equal(app.d1.query('SELECT COUNT(*) AS n FROM folders WHERE mount_source_id = ?', [created.id])[0].n, 4,
+        '历史根与其他管理员的别名都保留给管理员逐个处理');
+
+    const list = await (await app.request('/api/admin/storages')).json();
+    assert.equal(list.storages.find(source => source.id === created.id).mounts.length, 2,
+        '管理界面收到真实的重复配置根数量');
+
+    const unmountedOtherOwner = await app.json('/api/admin/mount', { folderId: second.id, unmount: true });
+    assert.equal(unmountedOtherOwner.status, 200, '管理员可解除其他管理员拥有的重复配置根');
+    assert.equal(app.d1.query('SELECT mount_source_id FROM folders WHERE id = ?', [second.id])[0].mount_source_id, null);
+    assert.equal(app.d1.query('SELECT COUNT(*) AS n FROM mount_aliases WHERE mount_folder_id = ?', [second.id])[0].n, 0);
+    assert.equal(app.d1.query('SELECT COUNT(*) AS n FROM mount_aliases WHERE mount_folder_id = ?', [first.folder.id])[0].n, 2,
+        '解除一个重复根不能清理另一个根及其用户别名');
+    assert.equal((await (await app.request('/api/admin/storages')).json()).storages
+        .find(source => source.id === created.id).mounts.length, 1);
+
+    const unmountedSecond = await app.json('/api/admin/mount', { folderId: first.folder.id, unmount: true });
+    assert.equal(unmountedSecond.status, 200);
+    assert.equal((await (await app.request('/api/admin/storages')).json()).storages
+        .find(source => source.id === created.id).mounts.length, 0);
+});
+
+test('挂载预检期间持有源租约，竞争挂载和删除均被拒绝', async (t) => {
+    const dav = await startFakeWebDAV();
+    t.after(() => dav.server.close());
+    const app = await createTestApp({ config: {
+        storages: [{ id: 'src-lock', type: 'webdav', name: '租约源', config: { endpoint: dav.endpoint }, enabled: true }],
+        defaultStorageId: 'src-lock'
+    } });
+    t.after(() => app.d1.close());
+
+    const first = await mkFolder(app, '占用租约的挂载', app.accounts.tester.rootId);
+    const second = await mkFolder(app, '竞争挂载', app.accounts.tester.rootId);
+    const originalFetch = globalThis.fetch;
+    let reachedValidation;
+    const validationReached = new Promise(resolve => { reachedValidation = resolve; });
+    let releaseValidation;
+    const validationGate = new Promise(resolve => { releaseValidation = resolve; });
+    let paused = false;
+    globalThis.fetch = async (input, init = {}) => {
+        const url = typeof input === 'string' ? input : input?.url || '';
+        if (!paused && String(init.method || '').toUpperCase() === 'PROPFIND' && url.startsWith(dav.endpoint)) {
+            paused = true;
+            reachedValidation();
+            await validationGate;
+        }
+        return originalFetch(input, init);
+    };
+
+    let firstRequest;
+    try {
+        firstRequest = app.json('/api/admin/mount', {
+            folderId: first.folder.id, sourceId: 'src-lock', path: '/'
+        });
+        await validationReached;
+        const competingMount = await app.json('/api/admin/mount', {
+            folderId: second.folder.id, sourceId: 'src-lock', path: '/'
+        });
+        assert.equal(competingMount.status, 409, '同一存储源的并发配置不能同时获得租约');
+        const deleting = await app.request('/api/admin/storages/src-lock', { method: 'DELETE' });
+        assert.equal(deleting.status, 409, '删除源不能穿过正在进行的挂载配置');
+        releaseValidation();
+        const mounted = await firstRequest;
+        assert.equal(mounted.status, 200);
+    } finally {
+        releaseValidation();
+        globalThis.fetch = originalFetch;
+        await firstRequest?.catch(() => {});
+    }
+});
+
+test('并发挂载配置持有租约，并在持锁后复核已有根以拒绝第二个配置挂载', async (t) => {
+    const dav = await startFakeWebDAV();
+    t.after(() => dav.server.close());
+    const app = await createTestApp({ config: {
+        storages: [{ id: 'src-race', type: 'webdav', name: '并发源', config: { endpoint: dav.endpoint }, enabled: true }],
+        defaultStorageId: 'src-race'
+    } });
+    t.after(() => app.d1.close());
+
+    const first = await mkFolder(app, '先完成的挂载', app.accounts.tester.rootId);
+    const second = await mkFolder(app, '晚到的挂载', app.accounts.tester.rootId);
+    const originalAll = Database.prototype.all;
+    let matchingReads = 0;
+    let continueStaleRead;
+    let staleReadCaptured;
+    const staleRead = new Promise(resolve => { staleReadCaptured = resolve; });
+    const holdRead = new Promise(resolve => { continueStaleRead = resolve; });
+    Database.prototype.all = async function (sql, params) {
+        const result = await originalAll.call(this, sql, params);
+        if (sql.includes('FROM folders f') && sql.includes('WHERE f.mount_source_id = ?')
+            && String(params?.[0]) === 'src-race') {
+            matchingReads++;
+            // The late request has already read zero roots inside reserveStorageMountRoot.
+            // Let the first request commit before allowing that stale snapshot to continue.
+            if (matchingReads === 2) {
+                staleReadCaptured();
+                await holdRead;
+            }
+        }
+        return result;
+    };
+
+    let lateRequest;
+    try {
+        lateRequest = app.json('/api/admin/mount', {
+            folderId: second.folder.id, sourceId: 'src-race', path: '/'
+        });
+        await staleRead;
+        const early = await app.json('/api/admin/mount', {
+            folderId: first.folder.id, sourceId: 'src-race', path: '/'
+        });
+        assert.equal(early.status, 200, '先取得租约的配置应能提交');
+        continueStaleRead();
+        const late = await lateRequest;
+        assert.equal(late.status, 409, '即使早先读到空列表，持锁后的复核也要拒绝第二个根');
+        assert.match((await late.json()).message, /每个源只能配置一个挂载目录/);
+        const roots = app.d1.query(
+            `SELECT f.id FROM folders f
+             WHERE f.mount_source_id = ? AND NOT EXISTS (
+                 SELECT 1 FROM mount_aliases ma WHERE ma.alias_folder_id = f.id
+                   AND ma.user_id = f.user_id AND ma.mount_folder_id != f.id
+             )`,
+            ['src-race']
+        );
+        assert.deepEqual(roots.map(root => Number(root.id)), [first.folder.id]);
+        assert.equal(app.d1.query('SELECT mount_source_id FROM folders WHERE id = ?', [second.folder.id])[0].mount_source_id, null);
+    } finally {
+        continueStaleRead();
+        Database.prototype.all = originalAll;
+        await lateRequest?.catch(() => {});
+    }
 });
 
 test('挂载目录重名时自动加后缀，不影响添加', async (t) => {
@@ -806,7 +1099,7 @@ test('不填挂载目录时不会建目录，只作为默认源', async (t) => {
     assert.equal(app.d1.query(`SELECT storage_id FROM files WHERE fileName = 'root.txt'`)[0].storage_id, body.id);
 });
 
-test('删除存储源时连带清掉它自动建的挂载目录', async (t) => {
+test('删除存储源时解除挂载并清理镜像，但保留远端实时文件', async (t) => {
     const dav = await startFakeWebDAV();
     t.after(() => dav.server.close());
     const app = await createTestApp({ config: {} });
@@ -816,45 +1109,102 @@ test('删除存储源时连带清掉它自动建的挂载目录', async (t) => {
         type: 'webdav', name: '临时源', config: { endpoint: dav.endpoint }, mountFolder: '临时目录'
     })).json();
 
-    // 有内容时不能删
     const folderId = created.mountFolder.id;
     await app.request(
         `/upload?folderId=${encodeURIComponent(app.encryptId(folderId))}&conflictMode=rename`,
         { method: 'POST', body: (() => { const f = new FormData(); f.append('files', new File(['y'], 'b.txt'), 'b.txt'); return f; })() }
     );
-    const blocked = await app.request(`/api/admin/storages/${created.id}`, { method: 'DELETE' });
-    assert.equal(blocked.status, 409, '有文件时应拒绝删除');
-    assert.match((await blocked.json()).message, /还有 1 个文件/, '提示里要说明还有文件');
+    assert.equal(dav.objects.get('/b.txt').toString(), 'y');
 
-    // 清空内容后可以删，并且自动目录一起消失
-    const mid = app.d1.query(`SELECT CAST(message_id AS TEXT) AS id FROM files WHERE fileName = 'b.txt'`)[0].id;
-    await app.json('/api/delete', { files: [mid], folders: [], permanent: true });
-    const del = await app.request(`/api/admin/storages/${created.id}`, { method: 'DELETE' });
-    assert.equal(del.status, 200);
-    assert.deepEqual((await del.json()).removedMounts, ['临时目录']);
-    assert.equal(app.d1.query(`SELECT COUNT(*) AS n FROM folders WHERE id = ?`, [folderId])[0].n, 0);
+    const inspect = await app.request(`/api/admin/storages/${created.id}`, { method: 'DELETE' });
+    assert.equal(inspect.status, 409);
+    assert.equal((await inspect.json()).requiresForce, true);
+    const del = await app.request(`/api/admin/storages/${created.id}?force=true`, { method: 'DELETE' });
+    assert.equal(del.status, 200, JSON.stringify(await del.clone().json()));
+    const body = await del.json();
+    assert.deepEqual(body.removedMounts, ['临时目录']);
+    assert.equal(app.d1.query(`SELECT COUNT(*) AS n FROM folders WHERE id = ?`, [folderId])[0].n, 0,
+        '自动挂载目录与别名镜像一并移除');
+    assert.equal(app.d1.query('SELECT COUNT(*) AS n FROM files WHERE storage_id = ?', [created.id])[0].n, 0,
+        '本地镜像记录不应继续引用已删除源');
+    assert.equal(dav.objects.get('/b.txt').toString(), 'y', '删除源配置不能删除远端实时文件');
 });
 
-test('源上还有正常文件时不能删除（保护仍然有效）', async (t) => {
+test('强制删除非挂载源时清理索引、分享与私有版本但保留远端实时文件', async (t) => {
     const dav = await startFakeWebDAV();
     t.after(() => dav.server.close());
     const app = await createTestApp({ config: {} });
     t.after(() => app.d1.close());
 
     const created = await (await app.json('/api/admin/storages', {
-        type: 'webdav', name: '有数据的源', config: { endpoint: dav.endpoint }, mountFolder: '有数据'
+        type: 'webdav', name: '有数据的源', config: { endpoint: dav.endpoint }
     })).json();
-    await app.request(
-        `/upload?folderId=${encodeURIComponent(app.encryptId(created.mountFolder.id))}&conflictMode=rename`,
-        { method: 'POST', body: (() => { const f = new FormData(); f.append('files', new File(['z'], 'keep.txt'), 'keep.txt'); return f; })() }
+    const folder = await mkFolder(app, '独立目录', app.accounts.tester.rootId, created.id);
+    assert.equal(folder.success, true);
+    const upload = await app.request(
+        `/upload?folderId=${encodeURIComponent(app.encryptId(folder.folder.id))}&conflictMode=rename`,
+        { method: 'POST', body: (() => { const f = new FormData(); f.append('files', new File(['z'], 'keep.txt', { type: 'text/plain' }), 'keep.txt'); return f; })() }
     );
+    assert.equal(upload.status, 200);
+    const file = app.d1.query(`SELECT CAST(message_id AS TEXT) AS message_id, file_id FROM files WHERE fileName = 'keep.txt'`)[0];
+    const share = await app.json('/api/share/create', { itemType: 'file', itemId: file.message_id });
+    assert.equal(share.status, 200);
+    const shareBody = await share.json();
+    const folderShare = await app.json('/api/share/create', { itemType: 'folder', itemId: folder.folder.id });
+    assert.equal(folderShare.status, 200);
+    const folderShareBody = await folderShare.json();
+    const edit = await app.json('/api/file/save', { id: file.message_id, content: 'new version' });
+    assert.equal(edit.status, 200);
+    const currentFile = app.d1.query('SELECT file_id FROM files WHERE message_id = ?', [file.message_id])[0];
+    const liveKey = `/${currentFile.file_id}`;
+    const version = app.d1.query(
+        'SELECT id, file_id FROM file_versions WHERE message_id = ? AND user_id = ?',
+        [file.message_id, app.accounts.tester.id]
+    )[0];
+    assert.ok(version);
+    const privateVersionKey = `/${version.file_id}`;
 
-    const res = await app.request(`/api/admin/storages/${created.id}`, { method: 'DELETE' });
-    assert.equal(res.status, 409);
-    const body = await res.json();
-    assert.match(body.message, /请先清空/);
-    // 目录和源都还在
-    assert.equal(app.d1.query(`SELECT COUNT(*) AS n FROM folders WHERE id = ?`, [created.mountFolder.id])[0].n, 1);
+    const inspect = await app.request(`/api/admin/storages/${created.id}`, { method: 'DELETE' });
+    assert.equal(inspect.status, 409);
+    const warning = await inspect.json();
+    assert.equal(warning.requiresForce, true);
+    assert.equal(warning.contents.files, 1);
+    assert.equal(warning.contents.folders, 1);
+
+    const res = await app.request(`/api/admin/storages/${created.id}?force=true`, { method: 'DELETE' });
+    assert.equal(res.status, 200, JSON.stringify(await res.clone().json()));
+    assert.equal(app.d1.query(`SELECT COUNT(*) AS n FROM files WHERE message_id = ?`, [file.message_id])[0].n, 0,
+        '文件本地索引必须删除');
+    assert.equal(app.d1.query(`SELECT COUNT(*) AS n FROM folders WHERE id = ?`, [folder.folder.id])[0].n, 0,
+        '属于该源的本地目录索引必须删除');
+    assert.equal(app.d1.query('SELECT COUNT(*) AS n FROM shares WHERE token IN (?, ?)', [shareBody.token, folderShareBody.token])[0].n, 0,
+        '文件与目录分享必须撤销');
+    assert.equal(app.d1.query('SELECT COUNT(*) AS n FROM file_versions WHERE id = ?', [version.id])[0].n, 0,
+        '私有版本记录必须删除');
+    assert.equal(dav.objects.get(liveKey).toString(), 'new version', '远端实时文件保留最新内容');
+    assert.equal(dav.objects.has(privateVersionKey), false, '私有版本对象应回收');
+
+    // 同一 WebDAV 端点重新添加为新源后，可重新挂载并逐层扫描导入保留的实时文件。
+    const readded = await app.json('/api/admin/storages', {
+        type: 'webdav', name: '重新添加源', config: { endpoint: dav.endpoint },
+        mountFolder: '重新扫描', mountPath: '/'
+    });
+    assert.equal(readded.status, 200);
+    const newSource = await readded.json();
+    const newMountId = newSource.mountFolder.id;
+    const rootListing = await app.request(`/api/folder/${encodeURIComponent(app.encryptId(newMountId))}`);
+    assert.equal(rootListing.status, 200);
+    const userDirectory = (await rootListing.json()).contents.folders.find(item => item.name === String(app.accounts.tester.id));
+    assert.ok(userDirectory, '扫描应发现远端用户目录');
+    const userListing = await app.request(`/api/folder/${encodeURIComponent(app.encryptId(userDirectory.id))}`);
+    assert.equal(userListing.status, 200);
+    const sourceDirectory = (await userListing.json()).contents.folders.find(item => item.name === String(folder.folder.id));
+    assert.ok(sourceDirectory, '扫描应发现原远端目录路径');
+    const sourceListing = await app.request(`/api/folder/${encodeURIComponent(app.encryptId(sourceDirectory.id))}`);
+    assert.equal(sourceListing.status, 200);
+    const imported = (await sourceListing.json()).contents.files.find(item => item.file_id === currentFile.file_id);
+    assert.ok(imported, '重新扫描应把保留的远端文件重新写入本地索引');
+    assert.equal(imported.storage_id, newSource.id);
 });
 
 // ---------------------------------------------------------------------------
@@ -974,9 +1324,12 @@ test('删除源时：手动挂载的目录保留下来，只解除挂载（不�
     });
     assert.equal(mounted.status, 200);
 
-    // 源上没有文件：应该能删掉，而不是 409 卡住
-    const res = await app.request(`/api/admin/storages/${created.id}`, { method: 'DELETE' });
-    assert.equal(res.status, 200, '只剩手动挂载点时也必须能删源');
+    // 空挂载目录也会在操作前提示；管理员确认 force 后可正常删除源配置。
+    const inspect = await app.request(`/api/admin/storages/${created.id}`, { method: 'DELETE' });
+    assert.equal(inspect.status, 409);
+    assert.equal((await inspect.json()).requiresForce, true);
+    const res = await app.request(`/api/admin/storages/${created.id}?force=true`, { method: 'DELETE' });
+    assert.equal(res.status, 200, '只剩手动挂载点时确认后也必须能删源');
     const body = await res.json();
     assert.deepEqual(body.unmountedMounts, ['我的目录']);
 

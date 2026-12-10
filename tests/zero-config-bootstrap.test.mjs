@@ -43,11 +43,15 @@ function ctx() {
 
 let ipSeq = 0;
 // 限速器是进程内全局状态，测试里给每个请求一个独立的客户端 IP，避免互相干扰
-function call(env, path, init = {}, c = ctx()) {
+async function call(env, path, init = {}, c = ctx()) {
     const headers = new Headers(init.headers || {});
     if (!headers.has('accept')) headers.set('accept', 'text/html');
     if (!headers.has('cf-connecting-ip')) headers.set('cf-connecting-ip', `10.1.0.${++ipSeq}`);
-    return worker.fetch(new Request(`${BASE}${path}`, { ...init, headers }), env, c);
+    const response = await worker.fetch(new Request(`${BASE}${path}`, { ...init, headers }), env, c);
+    // Cloudflare keeps waitUntil work alive after the response. In these tests the SQL.js
+    // database is closed at teardown, so drain that work first rather than racing DB.close().
+    await Promise.allSettled(c.pending);
+    return response;
 }
 
 // 新语义：GET /setup 只显示表单，必须 POST 才会创建管理员

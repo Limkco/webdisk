@@ -1,0 +1,44 @@
+export const USER_PERMISSION_DEFINITIONS = Object.freeze([
+    { key: 'viewHidden', label: '隐藏可见', description: '允许访问管理员隐藏的挂载目录。' },
+    { key: 'passwordBypass', label: '无需密码访问', description: '允许访问设置了文件夹密码的目录及内容。' },
+    { key: 'write', label: '写入内容', description: '创建目录、上传文件、在线修改或覆盖文件。' },
+    { key: 'rename', label: '重命名', description: '重命名文件和文件夹。' },
+    { key: 'move', label: '移动', description: '移动文件和文件夹。' },
+    { key: 'copy', label: '复制', description: '允许通过 WebDAV COPY 方法复制文件。' },
+    { key: 'delete', label: '删除', description: '移入回收站、永久删除及清空回收站。' },
+    { key: 'webdavRead', label: 'WebDAV 读取', description: '通过 WebDAV 列出和读取文件。' },
+    { key: 'webdavManage', label: 'WebDAV 管理', description: '通过 WebDAV 上传、创建、移动、复制和删除。' },
+    { key: 'share', label: '分享', description: '创建分享链接。' }
+]);
+
+export const DEFAULT_USER_PERMISSIONS = Object.freeze(
+    Object.fromEntries(USER_PERMISSION_DEFINITIONS.map(({ key }) => [key, true]))
+);
+
+export function normalizeUserPermissions(value) {
+    let permissions = value;
+    if (typeof permissions === 'string') {
+        try {
+            permissions = JSON.parse(permissions);
+        } catch (e) {
+            permissions = null;
+        }
+    }
+
+    if (!permissions || typeof permissions !== 'object' || Array.isArray(permissions)) {
+        return { ...DEFAULT_USER_PERMISSIONS };
+    }
+
+    return Object.fromEntries(USER_PERMISSION_DEFINITIONS.map(({ key }) => [
+        key,
+        Object.prototype.hasOwnProperty.call(permissions, key)
+            ? permissions[key] === true
+            : DEFAULT_USER_PERMISSIONS[key]
+    ]));
+}
+
+export function hasUserPermission(user, permission) {
+    if (!user) return false;
+    if (user.isAdmin === true || user.is_admin === true || Number(user.is_admin) === 1) return true;
+    return normalizeUserPermissions(user.permissions)[permission] === true;
+}

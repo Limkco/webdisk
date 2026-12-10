@@ -103,6 +103,62 @@ test('WebDAV internal version and trash paths stay hidden and cannot be mounted'
     }
 });
 
+test('WebDAV trash restore remains retryable when its source is temporarily disabled', async (t) => {
+    const dav = await startFakeWebDAV();
+    const app = await createTestApp({ config: configFor(dav) });
+    t.after(() => app.d1.close());
+    t.after(() => dav.server.close());
+
+    const userId = app.accounts.tester.id;
+    const rootId = app.accounts.tester.rootId;
+    const messageId = 'stashed-webdav-file';
+    const stashKey = `.webdisk-trash/${userId}/${messageId}/stash-object`;
+    dav.objects.set(`/${stashKey}`, Buffer.from('recoverable content'));
+    await app.db.run('UPDATE folders SET storage_id = ? WHERE id = ?', ['dav-main', rootId]);
+    await app.db.run(
+        `INSERT INTO files (message_id, fileName, file_id, folder_id, user_id, storage_type, storage_id, is_deleted, deleted_at)
+         VALUES (?, ?, ?, ?, ?, 'webdav', ?, 1, ?)`,
+        [messageId, 'stashed.txt', stashKey, rootId, userId, 'dav-main', Date.now()]
+    );
+
+    const disabled = await app.json('/api/admin/storages/update', {
+        id: 'dav-main', enabled: false, force: true
+    });
+    assert.equal(disabled.status, 200, await disabled.clone().text());
+    const failedRestore = await app.json('/api/trash/restore', { files: [messageId] });
+    assert.equal(failedRestore.status, 400);
+    const afterFailure = app.d1.query(
+        'SELECT is_deleted, deleted_at, file_id FROM files WHERE message_id = ?', [messageId]
+    )[0];
+    assert.equal(afterFailure.is_deleted, 1,
+        '存储源不可用导致恢复失败时，文件必须仍留在回收站供重试');
+    assert.ok(afterFailure.deleted_at);
+    assert.equal(afterFailure.file_id, stashKey);
+
+    const enabled = await app.json('/api/admin/storages/update', { id: 'dav-main', enabled: true });
+    assert.equal(enabled.status, 200);
+    dav.failNext('MOVE', stashKey, 503);
+    const moveFailure = await app.json('/api/trash/restore', { files: [messageId] });
+    assert.equal(moveFailure.status, 400);
+    const afterMoveFailure = app.d1.query(
+        'SELECT is_deleted, deleted_at, file_id FROM files WHERE message_id = ?', [messageId]
+    )[0];
+    assert.equal(afterMoveFailure.is_deleted, 1);
+    assert.equal(afterMoveFailure.file_id, stashKey);
+    assert.ok(dav.objects.has(`/${stashKey}`), '远端 MOVE 失败时 stash 对象应仍可重试');
+
+    const retry = await app.json('/api/trash/restore', { files: [messageId] });
+    assert.equal(retry.status, 200, await retry.clone().text());
+    const restored = app.d1.query(
+        'SELECT is_deleted, deleted_at, file_id FROM files WHERE message_id = ?', [messageId]
+    )[0];
+    assert.equal(restored.is_deleted, 0);
+    assert.equal(restored.deleted_at, null);
+    assert.ok(restored.file_id.startsWith(`${userId}/${rootId}/`));
+    assert.equal(dav.objects.has(`/${stashKey}`), false);
+    assert.equal(dav.objects.get(`/${restored.file_id}`).toString(), 'recoverable content');
+});
+
 test('mounted WebDAV browses existing remote items and keeps CRUD operations live on the remote source', async (t) => {
     const dav = await startFakeWebDAV();
     dav.directories.add('/library');

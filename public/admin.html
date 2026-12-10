@@ -66,6 +66,17 @@
         .user-info { display: flex; align-items: center; gap: 10px; }
         .badge { padding: 2px 6px; border-radius: 4px; font-size: 0.75rem; background: #eee; color: #555; }
         .badge-admin { background: #007bff; color: #fff; }
+        .user-permission-modal { display:none; position:fixed; inset:0; z-index:1100; align-items:center; justify-content:center; padding:16px; background:rgba(15,23,42,.48); }
+        .user-permission-modal.open { display:flex; }
+        .user-permission-dialog { width:min(680px,100%); max-height:90vh; overflow:auto; background:#fff; border-radius:10px; box-shadow:0 16px 48px rgba(0,0,0,.22); padding:22px; }
+        .user-permission-header { display:flex; justify-content:space-between; align-items:center; gap:12px; margin-bottom:10px; }
+        .user-permission-header h3 { margin:0; color:#1f2937; }
+        .user-permission-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:8px; margin:16px 0; }
+        .user-permission-option { display:flex; align-items:flex-start; gap:9px; border:1px solid #e5e7eb; border-radius:6px; padding:10px; cursor:pointer; }
+        .user-permission-option input { flex:none; width:16px; height:16px; margin:2px 0 0; }
+        .user-permission-option small { display:block; margin-top:3px; color:#6b7280; line-height:1.45; }
+        .user-permission-actions { display:flex; justify-content:flex-end; gap:8px; border-top:1px solid #eee; padding-top:14px; }
+        @media(max-width:560px) { .user-list-item { align-items:flex-start; flex-direction:column; gap:8px; } .user-info { flex-wrap:wrap; } }
 
         .status-msg { position: fixed; top: 20px; right: 20px; padding: 15px 25px; border-radius: 4px; color: #fff; display: none; z-index: 1000; box-shadow: 0 4px 12px rgba(0,0,0,0.15); }
         .msg-success { background-color: #28a745; }
@@ -91,7 +102,8 @@
         <p style="font-size:0.85rem; color:#666; margin-top:0;">
             这里就是全部存储后端：可以添加任意多个源，<b>每个源各自选类型</b>（S3 / WebDAV / Telegram / R2），
             类型互不影响。上传时写入「目标目录所属的源」，历史文件始终从自己的源读取。
-            其中「默认源」负责没有指定归属的目录。
+            其中「默认源」负责没有指定归属的目录；<b>每个源最多配置一个挂载目录</b>，自动生成的用户别名不算额外挂载。
+            如果发现旧数据重复挂载，页面会明确提示，需管理员逐个解除，不会静默删除。
         </p>
 
         <table class="data-table" style="margin-bottom:12px;">
@@ -106,6 +118,7 @@
         <p style="font-size:0.8rem; color:#666; margin-top:0;">
             「记录占用」按源实时统计当前文件的大小，<b>不含</b>版本历史与回收站里的内容，所以可能小于存储后端上的实际占用。
             给某个源设置容量上限后，写入超过上限会被拒绝（WebDAV 客户端会收到 507 Insufficient Storage）。
+            停用前会检查文件和目录：强制停用保留数据与挂载设置，重新启用可恢复；强制删除会清理本地索引、相关分享和私有版本对象，但保留远端实时文件，之后可重新添加源并扫描导入。
         </p>
 
         <details style="margin-top:6px;" id="addStorageDetails">
@@ -145,7 +158,7 @@
                     <input type="text" id="newStorageMountPath" class="form-control" value="/" placeholder="/">
                 </div>
             </div>
-            <p style="font-size:0.8rem; color:#888; margin:0 0 10px;">
+            <p id="newStorageMountHelp" style="font-size:0.8rem; color:#888; margin:0 0 10px;">
                 填了「挂载目录名称」就会在你的根目录下建一个同名文件夹并挂到这个源上，
                 之后直接往那个文件夹里上传即可。留空则这个源只做「默认源」，不建目录。
             </p>
@@ -213,6 +226,7 @@
         </summary>
         <p style="font-size:0.85rem; color:#666; margin:10px 0 0;">
             直接选择文件管理器中的空文件夹和已启用的存储源，无需查找或输入 ID。空文件夹用于挂载，已挂载的文件夹可用于解除挂载；远端路径可浏览确认。
+            每个存储源最多一个配置挂载目录；要更换时先解除旧挂载。系统会保留并提示历史重复配置，不会自动删掉；自动生成的用户别名不是额外挂载点。
             一般用不着——在上面添加存储源时填「挂载目录名称」就会自动建好目录；这里用于把已有目录挂到存储源。
         </p>
         <div class="form-row mount-source-row">
@@ -453,6 +467,36 @@
 </div>
 
 <div id="statusMsg" class="status-msg"></div>
+
+<div id="userPermissionModal" class="user-permission-modal" aria-hidden="true">
+    <section class="user-permission-dialog" role="dialog" aria-modal="true" aria-labelledby="userPermissionTitle">
+        <div class="user-permission-header">
+            <h3 id="userPermissionTitle">用户权限</h3>
+            <button type="button" class="btn" data-action="closeUserPermissions" aria-label="关闭">关闭</button>
+        </div>
+        <div id="userPermissionPath" style="padding:9px 11px;background:#f8fafc;border-radius:5px;color:#475569;font-size:.9rem;">路径：/（对该用户全局生效）</div>
+        <div id="userPermissionGrid" class="user-permission-grid">
+            <label class="user-permission-option"><input type="checkbox" data-user-permission="viewHidden"><span><b>隐藏可见</b><small>允许访问管理员隐藏的挂载目录。</small></span></label>
+            <label class="user-permission-option"><input type="checkbox" data-user-permission="passwordBypass"><span><b>无需密码访问</b><small>无需输入文件夹密码即可访问该目录及内容。</small></span></label>
+            <label class="user-permission-option"><input type="checkbox" data-user-permission="write"><span><b>写入内容</b><small>创建目录、上传文件、在线修改或覆盖文件。</small></span></label>
+            <label class="user-permission-option"><input type="checkbox" data-user-permission="rename"><span><b>重命名</b><small>重命名文件和文件夹。</small></span></label>
+            <label class="user-permission-option"><input type="checkbox" data-user-permission="move"><span><b>移动</b><small>移动文件和文件夹。</small></span></label>
+            <label class="user-permission-option"><input type="checkbox" data-user-permission="copy"><span><b>复制</b><small>允许通过 WebDAV COPY 方法复制文件。</small></span></label>
+            <label class="user-permission-option"><input type="checkbox" data-user-permission="delete"><span><b>删除</b><small>移入回收站、永久删除及清空回收站。</small></span></label>
+            <label class="user-permission-option"><input type="checkbox" data-user-permission="webdavRead"><span><b>WebDAV 读取</b><small>通过 WebDAV 列出和读取文件。</small></span></label>
+            <label class="user-permission-option"><input type="checkbox" data-user-permission="webdavManage"><span><b>WebDAV 管理</b><small>通过 WebDAV 上传、创建、移动、复制和删除。</small></span></label>
+            <label class="user-permission-option"><input type="checkbox" data-user-permission="share"><span><b>分享</b><small>创建分享链接。</small></span></label>
+        </div>
+        <label class="user-permission-option" style="border-color:#fecaca;background:#fffafa;">
+            <input type="checkbox" id="userPermissionDisabled">
+            <span><b>停用</b><small>立即注销现有会话，并阻止网页登录及 WebDAV 登录。</small></span>
+        </label>
+        <div class="user-permission-actions">
+            <button type="button" class="btn" data-action="closeUserPermissions">取消</button>
+            <button type="button" id="saveUserPermissionsBtn" class="btn primary-btn" data-action="saveUserPermissions">保存权限</button>
+        </div>
+    </section>
+</div>
 
 <script src="/vendor/axios/axios.min.js"></script>
 <script src="/admin.js"></script>
