@@ -2098,16 +2098,17 @@ app.post('/upload', async (c) => {
                     await archiveMountedFile(c, db, oldFile, user.id, storage, targetStorageId);
                 }
 
+                const thumb = thumbs.get(index);
                 const up = mountContext
                     ? await storage.putObject(remoteKey, file, file.type, { overwrite: conflictMode === 'overwrite' })
                     : file.size === 0
                         ? { fileId: '', thumbId: null, tgMessageId: null }
                         : await storage.upload(file, finalName, file.type, user.id, folderId, config);
 
-                // WebDAV 上传不生成远端缩略图；其他后端沿用既有缩略图逻辑。
+                // Telegram 只上传原文件，跳过客户端缩略图，避免在频道额外产生文件消息；
+                // 其他后端仍以独立对象保存缩略图。
                 let thumbFileId = up.thumbId || null;
-                const thumb = thumbs.get(index);
-                if (!mountContext && !thumbFileId && thumb && thumb.size > 0 && file.size > 0) {
+                if (!mountContext && targetStorageType !== 'telegram' && !thumbFileId && thumb && thumb.size > 0 && file.size > 0) {
                     try {
                         const thumbUp = await storage.upload(thumb, `${finalName}.thumb.jpg`, 'image/jpeg', user.id, folderId, config);
                         thumbFileId = thumbUp.fileId || null;

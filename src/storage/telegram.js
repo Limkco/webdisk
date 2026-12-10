@@ -27,7 +27,6 @@ export class TelegramStorage {
         // 为了方便管理，可以在 caption 中添加元数据
         formData.append('caption', `User: ${userId}\nPath: ${folderId}/${fileName}`);
         formData.append('document', file, fileName);
-
         const res = await fetch(`${this.apiUrl}/sendDocument`, {
             method: 'POST',
             body: formData
@@ -53,16 +52,14 @@ export class TelegramStorage {
             throw new Error(`Telegram 上传失败${status}：${detail}`);
         }
 
-        // 获取 file_id
-        const doc = data.result.document;
-        const fileId = doc.file_id;
-        // [修复] 获取 message_id 用于后续删除
-        const messageId = data.result.message_id;
-
+        // 只上传原文件；如果 Telegram 自行返回预览缩略图 ID，可用于站内预览。
+        // 删除时通过 message_id 删除这条原文件消息。
+        const doc = data.result.document || {};
+        const telegramThumbnail = doc.thumbnail || doc.thumb || data.result.thumb || null;
         return {
-            fileId: fileId,
-            thumbId: data.result.thumb ? data.result.thumb.file_id : null,
-            tgMessageId: messageId // 返回给 worker 保存到数据库
+            fileId: doc.file_id,
+            thumbId: telegramThumbnail?.file_id || null,
+            tgMessageId: data.result.message_id || null
         };
     }
 
