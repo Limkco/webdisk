@@ -151,9 +151,18 @@
             const defaultId = res.data.defaultStorageId;
             const select = document.getElementById('mountSourceId');
             if (select) {
-                select.innerHTML = '<option value="">-- 选择源 --</option>' + storageSources
-                    .map(s => `<option value="${esc(s.id)}">${esc(s.name)}（${storageTypeLabel(s.type)}）</option>`)
+                const previousSelection = select.value;
+                const enabledSources = storageSources.filter(source => source.enabled !== false);
+                select.innerHTML = enabledSources.length
+                    ? '<option value="">-- 选择已启用的源 --</option>'
+                    : '<option value="">-- 没有已启用的源 --</option>';
+                select.innerHTML += enabledSources
+                    .map(source => `<option value="${esc(source.id)}">${esc(source.name)}（${storageTypeLabel(source.type)}）</option>`)
                     .join('');
+                select.disabled = enabledSources.length === 0;
+                if (enabledSources.some(source => source.id === previousSelection)) {
+                    select.value = previousSelection;
+                }
             }
             if (!tbody) return;
             const addDetails = document.getElementById('addStorageDetails');
@@ -194,6 +203,11 @@
                     </td>
                 </tr>`).join('');
         } catch (e) {
+            const select = document.getElementById('mountSourceId');
+            if (select) {
+                select.innerHTML = '<option value="">-- 加载存储源失败 --</option>';
+                select.disabled = true;
+            }
             if (tbody) tbody.innerHTML = `<tr><td colspan="5" style="color:#dc3545;">加载失败：${esc(e.response?.data?.message || e.message)}</td></tr>`;
         }
     }
