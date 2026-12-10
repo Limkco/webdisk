@@ -10,7 +10,7 @@ import * as shares from './shares.js';
 import * as versions from './versions.js';
 import * as invites from './invites.js';
 import { initStorage, getStorage, getStorageById, resolveStorageForFile, resolveStorageIdForFolder, lookupFolderStorageId, listStorages, defaultStorageId, findStorage, DEFAULT_STORAGE_NAMES, STORAGE_MODES } from './storage/index.js';
-import { buildObjectKey, normalizeMountPath } from './storage/keys.js';
+import { buildObjectKey, normalizeMountPath, toSafeStorageKey } from './storage/keys.js';
 import { initCrypto, encrypt, decrypt, createSignedToken, verifySignedToken } from './crypto.js';
 import { createZipStream } from './zip.js';
 import { logAudit, listAuditLogs, cleanupAuditLogs } from './audit.js';
@@ -203,6 +203,7 @@ async function archiveOrRecycle(c, db, oldFile, userId) {
             tgMessageId: oldFile.tg_message_id ?? null,
             thumbFileId: oldFile.thumb_file_id ?? null,
             storageType: oldFile.storage_type ?? null,
+            storageId: oldFile.storage_id ?? null,
             size: Number(oldFile.size) || 0
         });
         const evicted = await versions.pruneVersions(db, oldFile.message_id, userId);
@@ -211,6 +212,19 @@ async function archiveOrRecycle(c, db, oldFile, userId) {
         console.warn('归档版本失败，改为直接回收旧对象:', e.message);
         recycleObjects(c, [oldFile], userId);
     }
+}
+
+// 挂载文件使用远端原路径作 file_id。覆盖前先 COPY 到隐藏的版本区，防止覆盖掉旧内容。
+async function archiveMountedFile(c, db, oldFile, userId, storage, sourceId) {
+    if (!oldFile || !oldFile.file_id) return;
+    const versionKey = `.webdisk-versions/${userId}/${oldFile.message_id}/${crypto.randomUUID()}`;
+    await storage.copy(oldFile.file_id, versionKey);
+    await archiveOrRecycle(c, db, {
+        ...oldFile,
+        file_id: versionKey,
+        storage_type: 'webdav',
+        storage_id: sourceId
+    }, userId);
 }
 
 /**
@@ -604,7 +618,7 @@ const redirectToSetupIfUninstalled = async (c, next) => {
 //
 // 关键：缓存值必须带上结构版本号。以前只存一个时间戳，导致升级后再加了新列也
 // 永远不会补——老部署会直接报「no such column」。现在版本号一变就会重跑迁移。
-const SCHEMA_VERSION = '2';
+const SCHEMA_VERSION = '3';
 async function ensureSchema(c, db) {
     const kv = c.env.CONFIG_KV;
     const key = 'schema_ready_v1';
@@ -1572,7 +1586,32 @@ app.get('/api/folder/:encryptedId', async (c) => {
             }, 403);
         }
 
+        let remoteListing = null;
+        try {
+            remoteListing = await syncMountedWebDAVFolder(c, folder);
+        } catch (e) {
+            console.error('Sync mounted WebDAV folder failed:', e);
+            return c.json({ success: false, message: `读取 WebDAV 挂载目录失败：${e.message}` }, 502);
+        }
+
         const res = await data.getFolderContents(db, id, user.id);
+        if (remoteListing) {
+            const baseKey = toSafeStorageKey(remoteListing.path);
+            res.files = res.files.filter(file => {
+                const key = toSafeStorageKey(file.file_id || '');
+                if (!key) return true;
+                const underMount = !baseKey || key === baseKey || key.startsWith(`${baseKey}/`);
+                if (!underMount) return true;
+                const relative = baseKey ? key.slice(baseKey.length).replace(/^\/+/, '') : key;
+                if (isLegacyWebDAVObjectKey(relative)) return true;
+                return remoteListing.files.has(key);
+            });
+            res.folders = res.folders.filter(child => {
+                if (!child.storage_id || child.storage_id !== remoteListing.sourceId || !child.mount_path || child.mount_source_id) return true;
+                if (!mountPathHasChild(remoteListing.path, child.mount_path)) return true;
+                return remoteListing.folders.has(normalizeMountPath(child.mount_path));
+            });
+        }
         const path = await data.getFolderPath(db, id, user.id);
         return c.json({ contents: res, path });
     } catch (e) {
@@ -1693,8 +1732,7 @@ app.post('/api/file/save', async (c) => {
     try {
         const user = c.get('user');
         const db = c.get('db');
-        const storage = c.get('storage');
-        if (!storage) return c.json({ success: false, message: '存储服务未配置' }, 500);
+        let storage = c.get('storage');
 
         let body;
         try {
@@ -1726,6 +1764,18 @@ app.post('/api/file/save', async (c) => {
             return c.json({ success: false, error: 'LOCKED', message: '文件所在目录已加密，请先解锁' }, 403);
         }
 
+        const config = c.get('config') || {};
+        const mountContext = await getWebDAVMountContext(db, fileInfo.folder_id, user.id, config);
+        let mountStorageId = null;
+        if (mountContext) {
+            mountStorageId = mountContext.sourceId;
+            storage = getStorageById(mountStorageId, config, c.env);
+            if (typeof storage.putObject !== 'function') {
+                return c.json({ success: false, message: '当前 WebDAV 存储源不支持在线写入' }, 400);
+            }
+        }
+        if (!storage) return c.json({ success: false, message: '存储服务未配置' }, 500);
+
         // 配额校验：编辑后的增量也要计费
         const delta = contentBytes - (Number(fileInfo.size) || 0);
         if (delta > 0 && !(await data.checkQuota(db, user.id, delta))) {
@@ -1739,27 +1789,30 @@ app.post('/api/file/save', async (c) => {
             if (sourceQuotaMsg) return c.json({ success: false, message: sourceQuotaMsg }, 413);
         }
 
-        // 清空内容（0 字节）时不写入存储后端：Telegram 等后端会拒绝空文件。
-        // 这里只把记录标记为空文件（file_id = ''），旧对象在下面归档为版本。
-        const up = contentBytes === 0
-            ? { fileId: '', thumbId: null, tgMessageId: null }
-            : await storage.upload(
-                new Blob([content], { type: 'text/plain; charset=utf-8' }),
-                fileInfo.fileName,
-                'text/plain; charset=utf-8',
-                user.id,
-                fileInfo.folder_id
-            );
-
-        // 先记下旧对象：updateFile 之后 fileInfo 就不再代表旧状态
+        const blob = new Blob([content], { type: 'text/plain; charset=utf-8' });
+        const mountedKey = mountContext
+            ? toSafeStorageKey(fileInfo.file_id || joinMountedPath(mountContext.path, fileInfo.fileName))
+            : null;
         const oldFile = {
             message_id: fileInfo.message_id,
             file_id: fileInfo.file_id,
             tg_message_id: fileInfo.tg_message_id,
             thumb_file_id: fileInfo.thumb_file_id,
             storage_type: fileInfo.storage_type,
+            storage_id: fileInfo.storage_id,
             size: fileInfo.size
         };
+
+        let up;
+        if (mountContext) {
+            if (oldFile.file_id) await archiveMountedFile(c, db, oldFile, user.id, storage, mountStorageId);
+            up = await storage.putObject(mountedKey, blob, 'text/plain; charset=utf-8');
+        } else {
+            // Telegram 等后端不接受 0 字节对象，仍按既有方式只在数据库登记空文件。
+            up = contentBytes === 0
+                ? { fileId: '', thumbId: null, tgMessageId: null }
+                : await storage.upload(blob, fileInfo.fileName, 'text/plain; charset=utf-8', user.id, fileInfo.folder_id);
+        }
 
         await data.updateFile(db, id, {
             file_id: up.fileId,
@@ -1767,10 +1820,11 @@ app.post('/api/file/save', async (c) => {
             date: Date.now(),
             thumb_file_id: up.thumbId || null,
             tg_message_id: up.tgMessageId || null,
-            storage_type: c.get('config').storageMode || fileInfo.storage_type || null
+            storage_type: mountContext ? 'webdav' : (config.storageMode || fileInfo.storage_type || null),
+            ...(mountContext ? { storage_id: mountStorageId } : {})
         }, user.id);
 
-        if (oldFile.file_id && oldFile.file_id !== up.fileId) {
+        if (!mountContext && oldFile.file_id && oldFile.file_id !== up.fileId) {
             await archiveOrRecycle(c, db, oldFile, user.id);
         }
         recordUsage(c, user.id, 'upload', contentBytes);
@@ -1820,6 +1874,14 @@ app.post('/upload', async (c) => {
             } catch (e) {
                 return c.json({ success: false, message: `目标目录的存储源不可用: ${e.message}` }, 400);
             }
+        }
+        const mountContext = await getWebDAVMountContext(db, folderId, user.id, config);
+        if (mountContext) {
+            if (mountContext.sourceId !== targetStorageId || typeof storage.putObject !== 'function') {
+                return c.json({ success: false, message: 'WebDAV 挂载目录必须使用对应的 WebDAV 存储源' }, 400);
+            }
+            targetStorageType = 'webdav';
+            await syncMountedWebDAVFolder(c, folder);
         }
 
         let formData;
@@ -1874,17 +1936,33 @@ app.post('/upload', async (c) => {
                     finalName = await data.getUniqueName(db, folderId, finalName, user.id, 'file');
                 }
 
-                // 0 字节文件（例如「新建文本文件」）不写入存储后端：
-                // Telegram 等后端会拒绝空文件，这里只登记数据库记录（file_id = ''）。
-                // 覆盖上传时旧对象会在下面归档为版本。
-                const up = file.size === 0
-                    ? { fileId: '', thumbId: null, tgMessageId: null }
-                    : await storage.upload(file, finalName, file.type, user.id, folderId, config);
+                // WebDAV 挂载直接使用远端路径作为对象 key；零字节文件也要 PUT，
+                // 否则目录同步会把一个没有远端对象的数据库记录误当成已存在文件。
+                const remoteKey = mountContext ? toSafeStorageKey(joinMountedPath(mountContext.path, finalName)) : null;
+                if (mountContext && isReservedWebDAVPath(remoteKey)) throw new Error('该名称是系统保留名称，不能用于 WebDAV 内容');
+                const oldFile = existing ? {
+                    message_id: existing.message_id,
+                    file_id: existing.file_id,
+                    tg_message_id: existing.tg_message_id,
+                    thumb_file_id: existing.thumb_file_id,
+                    storage_type: existing.storage_type,
+                    storage_id: existing.storage_id,
+                    size: existing.size
+                } : null;
+                if (mountContext && existing && conflictMode === 'overwrite' && oldFile.file_id) {
+                    await archiveMountedFile(c, db, oldFile, user.id, storage, targetStorageId);
+                }
 
-                // 缩略图：Telegram 自带缩略图优先；其余后端使用客户端生成的小图
+                const up = mountContext
+                    ? await storage.putObject(remoteKey, file, file.type, { overwrite: conflictMode === 'overwrite' })
+                    : file.size === 0
+                        ? { fileId: '', thumbId: null, tgMessageId: null }
+                        : await storage.upload(file, finalName, file.type, user.id, folderId, config);
+
+                // WebDAV 上传不生成远端缩略图；其他后端沿用既有缩略图逻辑。
                 let thumbFileId = up.thumbId || null;
                 const thumb = thumbs.get(index);
-                if (!thumbFileId && thumb && thumb.size > 0 && file.size > 0) {
+                if (!mountContext && !thumbFileId && thumb && thumb.size > 0 && file.size > 0) {
                     try {
                         const thumbUp = await storage.upload(thumb, `${finalName}.thumb.jpg`, 'image/jpeg', user.id, folderId, config);
                         thumbFileId = thumbUp.fileId || null;
@@ -1896,12 +1974,13 @@ app.post('/upload', async (c) => {
                 if (existing) {
                     // 先记下旧对象：updateFile 之后 existing 就不再代表旧状态
                     // （覆盖为空文件时 file_id 会变成 ''，不能等更新后再读）
-                    const oldFile = {
+                    const previousFile = {
                         message_id: existing.message_id,
                         file_id: existing.file_id,
                         tg_message_id: existing.tg_message_id,
                         thumb_file_id: existing.thumb_file_id,
                         storage_type: existing.storage_type,
+                        storage_id: existing.storage_id,
                         size: existing.size
                     };
 
@@ -1916,9 +1995,12 @@ app.post('/upload', async (c) => {
                         storage_id: targetStorageId || existing.storage_id || null
                     }, user.id);
 
-                    // 旧对象归档为版本（超过上限的旧版本才回收），避免误删后无法找回
-                    if (oldFile.file_id && oldFile.file_id !== up.fileId) {
-                        await archiveOrRecycle(c, db, oldFile, user.id);
+                    // 非挂载 WebDAV 后端使用随机对象 key，上传成功后再归档旧对象。
+                    // 挂载文件已在 PUT 前 COPY 到版本区；若旧 key 与新 key 不同，再清理旧路径。
+                    if (!mountContext && previousFile.file_id && previousFile.file_id !== up.fileId) {
+                        await archiveOrRecycle(c, db, previousFile, user.id);
+                    } else if (mountContext && previousFile.file_id && previousFile.file_id !== up.fileId) {
+                        await storage.remove([{ file_id: previousFile.file_id }], [], user.id);
                     }
                 } else {
                     const mid = crypto.randomUUID();
@@ -2099,9 +2181,13 @@ app.post('/api/move', async (c) => {
             }
         }
 
-        await data.moveItems(db, storage, parsedFileIds, parsedFolderIds, tid, userId, conflictMode, {
-            config: c.get('config') || {}
-        });
+        const moveMode = ['overwrite', 'skip'].includes(conflictMode) ? conflictMode : 'rename';
+        const mountedResult = await moveWebDAVItems(c, parsedFileIds, parsedFolderIds, tid, userId, moveMode);
+        if (!mountedResult) {
+            await data.moveItems(db, storage, parsedFileIds, parsedFolderIds, tid, userId, moveMode, {
+                config: c.get('config') || {}
+            });
+        }
         return c.json({ success: true });
     } catch (e) {
         console.error('Move failed:', e);
@@ -2176,13 +2262,39 @@ app.post('/api/folder/create', async (c) => {
     try {
         // 多存储源：新目录默认继承父目录的源（含挂载点），也可显式指定 sourceId
         let storageId = null;
-        if (body?.sourceId && findStorage(c.get('config') || {}, body.sourceId)) {
+        let remoteFolderPath = null;
+        const config = c.get('config') || {};
+        if (body?.sourceId && findStorage(config, body.sourceId)) {
             storageId = body.sourceId;
         } else if (parentId !== null) {
             const parent = await data.getFolder(db, parentId, user.id);
             storageId = parent ? (parent.mount_source_id || parent.storage_id || null) : null;
         }
+
+        const mountContext = parentId !== null
+            ? await getWebDAVMountContext(db, parentId, user.id, config)
+            : null;
+        let mountStorage = null;
+        if (mountContext) {
+            if (storageId && storageId !== mountContext.sourceId) {
+                return c.json({ success: false, message: 'WebDAV 挂载目录内不能新建到其他存储源的目录' }, 400);
+            }
+            storageId = mountContext.sourceId;
+            remoteFolderPath = joinMountedPath(mountContext.path, name);
+            if (isReservedWebDAVPath(remoteFolderPath)) {
+                return c.json({ success: false, message: '该名称是系统保留名称，不能用于 WebDAV 内容' }, 400);
+            }
+            mountStorage = getStorageById(mountContext.sourceId, config, c.env);
+            if (typeof mountStorage.createDirectory !== 'function') {
+                return c.json({ success: false, message: '当前 WebDAV 存储源不支持新建目录' }, 400);
+            }
+            await mountStorage.createDirectory(toSafeStorageKey(remoteFolderPath));
+        }
+
         const folder = await data.createFolder(db, name, parentId, user.id, storageId);
+        if (remoteFolderPath && folder?.id) {
+            await db.run('UPDATE folders SET mount_path = ? WHERE id = ? AND user_id = ?', [remoteFolderPath, folder.id, user.id]);
+        }
         return c.json({ success: true, folder });
     } catch (e) {
         if (e.message && e.message.includes('已存在')) {
@@ -2247,16 +2359,41 @@ app.post('/api/trash/check', async (c) => {
 app.post('/api/trash/restore', async (c) => {
     try {
         const body = await c.req.json().catch(() => ({}));
+        const db = c.get('db');
+        const userId = c.get('user').id;
+        const parsedFileIds = (body.files || []).map(String);
         const parsedFolderIds = (body.folders || []).map(id => parseInt(id, 10)).filter(Number.isInteger);
         const mode = body.conflictMode === 'overwrite' ? 'overwrite' : 'rename';
-        await data.restoreItems(
-            c.get('db'),
-            c.get('storage'),
-            (body.files || []).map(String),
-            parsedFolderIds,
-            c.get('user').id,
-            mode
-        );
+        const candidateMap = new Map();
+        for (const file of await data.getFilesByIds(db, parsedFileIds, userId)) candidateMap.set(file.message_id, file);
+        for (const folderId of parsedFolderIds) {
+            const deletionData = await data.getFolderDeletionData(db, folderId, userId);
+            for (const file of deletionData.files) candidateMap.set(file.message_id, file);
+        }
+        const candidates = [...candidateMap.values()];
+        const config = c.get('config') || {};
+        for (const file of candidates) {
+            if (!String(file.file_id || '').startsWith('.webdisk-trash/')) continue;
+            const sourceId = file.storage_id || await lookupFolderStorageId(db, file.folder_id, config);
+            let destinationFolderId = file.folder_id;
+            let includedByFolder = false;
+            for (const folderId of parsedFolderIds) {
+                if (await data.isDescendant(db, folderId, file.folder_id, userId)) { includedByFolder = true; break; }
+            }
+            if (!includedByFolder) {
+                const parent = await db.get('SELECT is_deleted, deleted_at FROM folders WHERE id = ? AND user_id = ?', [file.folder_id, userId]);
+                if (!parent || parent.is_deleted || parent.deleted_at) {
+                    const root = await data.getRootFolder(db, userId);
+                    destinationFolderId = root?.id;
+                }
+            }
+            if (!destinationFolderId || await lookupFolderStorageId(db, destinationFolderId, config) !== sourceId) {
+                return c.json({ success: false, message: '不能跨存储源恢复 WebDAV 文件' }, 400);
+            }
+        }
+
+        await data.restoreItems(db, c.get('storage'), parsedFileIds, parsedFolderIds, userId, mode);
+        await restoreWebDAVTrashObjects(c, candidates, userId);
         return c.json({ success: true });
     } catch (e) {
         return c.json({ success: false, message: e.message || '还原失败' }, 400);
@@ -2285,31 +2422,11 @@ app.post('/api/rename', async (c) => {
     }
 
     const { type, id } = body || {};
-    const db = c.get('db');
-    const userId = c.get('user').id;
-
-    if (!['file', 'folder'].includes(type)) {
-        return c.json({ success: false, message: '类型错误' }, 400);
-    }
-
-    const name = data.sanitizeName(body.name);
-    if (!name) return c.json({ success: false, message: '名称不能为空' }, 400);
-
-    if (await data.isItemLocked(db, type === 'folder' ? parseInt(id) : String(id), type, userId)) {
-        return c.json({ success: false, message: '无法重命名：目标位于已加密目录或受保护' }, 403);
-    }
-
     try {
-        if (type === 'file') {
-            await data.renameFile(db, c.get('storage'), String(id), name, userId);
-        } else {
-            const folderId = parseInt(id);
-            if (!Number.isInteger(folderId)) return c.json({ success: false, message: '无效的文件夹 ID' }, 400);
-            await data.renameFolder(db, c.get('storage'), folderId, name, userId);
-        }
+        const name = await renameOwnedItem(c, type, id, body?.name, c.get('user').id);
         return c.json({ success: true, name });
     } catch (e) {
-        return c.json({ success: false, message: e.message || '重命名失败' }, 400);
+        return c.json({ success: false, message: e.message || '重命名失败' }, e.status || 400);
     }
 });
 
@@ -2465,7 +2582,16 @@ app.post('/api/rename/batch', async (c) => {
         type: item?.type,
         name: typeof item?.name === 'string' ? item.name : ''
     }));
-    const results = await data.batchRename(c.get('db'), c.get('storage'), normalized, c.get('user').id);
+    const userId = c.get('user').id;
+    const results = [];
+    for (const item of normalized) {
+        try {
+            const name = await renameOwnedItem(c, item.type, item.id, item.name, userId, { batchValidation: true });
+            results.push({ id: item.id, type: item.type, success: true, name });
+        } catch (e) {
+            results.push({ id: item.id, type: item.type, success: false, message: e.message || '重命名失败' });
+        }
+    }
     const failed = results.filter(r => !r.success);
     if (results.length > 0) {
         audit(c, 'batch_rename', { userId: c.get('user').id, detail: `total=${results.length} failed=${failed.length}` });
@@ -2502,6 +2628,7 @@ app.get('/api/file/version/download', async (c) => {
         message_id: `${file.message_id}@${version.id}`,
         file_id: version.file_id,
         storage_type: version.storage_type,
+        storage_id: version.storage_id,
         size: version.size,
         date: version.created_at,
         mimetype: file.mimetype,
@@ -2537,39 +2664,78 @@ app.post('/api/file/version/restore', async (c) => {
         if (sourceQuotaMsg) return c.json({ success: false, message: sourceQuotaMsg }, 413);
     }
 
-    // 引用转移：当前对象归档为新版本，文件直接指向被恢复版本的对象（无需复制对象）
     const oldFile = {
         message_id: file.message_id,
         file_id: file.file_id,
         tg_message_id: file.tg_message_id,
         thumb_file_id: file.thumb_file_id,
         storage_type: file.storage_type,
+        storage_id: file.storage_id,
         size: file.size
     };
+    const config = c.get('config') || {};
+    const mountContext = await getWebDAVMountContext(db, file.folder_id, user.id, config);
+    const versionSource = version.storage_id || (version.storage_type === 'webdav' ? file.storage_id : null);
+    const mountedVersion = version.storage_type === 'webdav'
+        && String(version.file_id || '').startsWith('.webdisk-versions/');
 
-    await data.updateFile(db, file.message_id, {
-        file_id: version.file_id,
-        size: version.size,
-        date: Date.now(),
-        thumb_file_id: version.thumb_file_id || null,
-        tg_message_id: version.tg_message_id ?? null,
-        storage_type: version.storage_type ?? file.storage_type ?? null
-    }, user.id);
-    // 被恢复的版本行不再需要：其对象已成为当前对象，不能回收
-    await versions.deleteVersion(db, version.id, user.id);
+    if (mountContext || mountedVersion) {
+        const sourceId = mountContext?.sourceId || versionSource || file.storage_id;
+        const source = findStorage(config, sourceId);
+        if (!source || source.type !== 'webdav' || (version.storage_type && version.storage_type !== 'webdav')
+            || (versionSource && versionSource !== sourceId)) {
+            return c.json({ success: false, message: '该版本不属于当前 WebDAV 存储源，无法原位恢复' }, 400);
+        }
+        const storage = getStorageById(sourceId, config, c.env);
+        const targetKey = toSafeStorageKey(file.file_id || (mountContext
+            ? joinMountedPath(mountContext.path, file.fileName)
+            : buildObjectKey(user.id, file.folder_id, file.fileName)));
+        if (!targetKey) return c.json({ success: false, message: '无法确定 WebDAV 文件路径' }, 400);
 
-    if (oldFile.file_id && oldFile.file_id !== version.file_id) {
-        await versions.addVersion(db, {
-            messageId: oldFile.message_id,
-            userId: user.id,
-            fileId: oldFile.file_id,
-            tgMessageId: oldFile.tg_message_id ?? null,
-            thumbFileId: oldFile.thumb_file_id ?? null,
-            storageType: oldFile.storage_type ?? null,
-            size: Number(oldFile.size) || 0
-        });
-        const evicted = await versions.pruneVersions(db, oldFile.message_id, user.id);
-        if (evicted.length > 0) recycleObjects(c, evicted, user.id);
+        // 挂载文件必须保持原远端路径；先复制当前内容做版本，再把选中版本复制回原路径。
+        if (oldFile.file_id && oldFile.file_id !== version.file_id) {
+            await archiveMountedFile(c, db, oldFile, user.id, storage, sourceId);
+        }
+        await storage.copy(toSafeStorageKey(version.file_id), targetKey);
+        await data.updateFile(db, file.message_id, {
+            file_id: targetKey,
+            size: version.size,
+            date: Date.now(),
+            thumb_file_id: null,
+            tg_message_id: null,
+            storage_type: 'webdav',
+            storage_id: sourceId
+        }, user.id);
+        await versions.deleteVersion(db, version.id, user.id);
+        // COPY 后版本对象仍在隐藏区；该版本记录已删除，随即回收副本。
+        recycleObjects(c, [version], user.id);
+    } else {
+        // 其他后端沿用引用转移：当前对象归档为新版本，文件直接指向历史对象。
+        await data.updateFile(db, file.message_id, {
+            file_id: version.file_id,
+            size: version.size,
+            date: Date.now(),
+            thumb_file_id: version.thumb_file_id || null,
+            tg_message_id: version.tg_message_id ?? null,
+            storage_type: version.storage_type ?? file.storage_type ?? null,
+            storage_id: version.storage_id ?? file.storage_id ?? null
+        }, user.id);
+        await versions.deleteVersion(db, version.id, user.id);
+
+        if (oldFile.file_id && oldFile.file_id !== version.file_id) {
+            await versions.addVersion(db, {
+                messageId: oldFile.message_id,
+                userId: user.id,
+                fileId: oldFile.file_id,
+                tgMessageId: oldFile.tg_message_id ?? null,
+                thumbFileId: oldFile.thumb_file_id ?? null,
+                storageType: oldFile.storage_type ?? null,
+                storageId: oldFile.storage_id ?? null,
+                size: Number(oldFile.size) || 0
+            });
+            const evicted = await versions.pruneVersions(db, oldFile.message_id, user.id);
+            if (evicted.length > 0) recycleObjects(c, evicted, user.id);
+        }
     }
 
     audit(c, 'version_restore', { userId: user.id, target: file.fileName, detail: `version=${version.id}` });
@@ -2654,6 +2820,642 @@ app.get('/api/file/presign/:messageId', async (c) => {
         return c.json({ success: false, message: '生成直链失败: ' + e.message }, 500);
     }
 });
+
+function joinMountedPath(parentPath, name) {
+    const parent = normalizeMountPath(parentPath || '/');
+    if (parent === null) throw new Error('WebDAV 挂载路径不合法');
+    const segment = String(name || '').replace(/^\/+|\/+$/g, '');
+    const joined = normalizeMountPath(`${parent === '/' ? '' : parent}/${segment}`);
+    if (joined === null) throw new Error('WebDAV 目标路径不合法');
+    return joined;
+}
+
+function mountPathHasChild(parentPath, childPath) {
+    const parent = normalizeMountPath(parentPath || '/');
+    const child = normalizeMountPath(childPath || '/');
+    if (parent === null || child === null || parent === child) return false;
+    const parentKey = toSafeStorageKey(parent);
+    const childKey = toSafeStorageKey(child);
+    if (!parentKey) return !childKey.includes('/');
+    if (!childKey.startsWith(`${parentKey}/`)) return false;
+    return !childKey.slice(parentKey.length + 1).includes('/');
+}
+
+function isReservedWebDAVPath(path) {
+    const key = toSafeStorageKey(path).toLowerCase();
+    return ['.webdisk-versions', '.webdisk-trash'].some(root => key === root || key.startsWith(`${root}/`));
+}
+
+function parentMountedPath(path) {
+    const normalized = normalizeMountPath(path || '/');
+    if (normalized === null || normalized === '/') return normalized;
+    const slash = normalized.lastIndexOf('/');
+    return slash <= 0 ? '/' : normalized.slice(0, slash);
+}
+
+// WebDAV MOVE 一个目录后，数据库中缓存的远端路径也要按完整路径段更新。
+// 版本区与临时回收区都在这些路径之外，不会被一并改写。
+async function rewriteMountedPrefix(db, userId, sourceId, oldPath, newPath) {
+    const oldNormalized = normalizeMountPath(oldPath || '/');
+    const newNormalized = normalizeMountPath(newPath || '/');
+    if (oldNormalized === null || newNormalized === null) throw new Error('WebDAV 移动路径不合法');
+    if (oldNormalized === newNormalized) return;
+
+    const folders = await db.all(
+        'SELECT id, mount_path FROM folders WHERE user_id = ? AND storage_id = ? AND mount_path IS NOT NULL',
+        [userId, sourceId]
+    );
+    for (const folder of folders) {
+        const path = normalizeMountPath(folder.mount_path);
+        if (path === null || (path !== oldNormalized && !path.startsWith(`${oldNormalized}/`))) continue;
+        const nextPath = `${newNormalized}${path.slice(oldNormalized.length)}`;
+        await db.run('UPDATE folders SET mount_path = ? WHERE id = ? AND user_id = ?', [nextPath, folder.id, userId]);
+    }
+
+    const oldKey = toSafeStorageKey(oldNormalized);
+    const newKey = toSafeStorageKey(newNormalized);
+    if (!oldKey) return; // 不允许用此 helper 重写 WebDAV 源根
+    const files = await db.all(
+        `SELECT ${data.SAFE_SELECT_MESSAGE_ID}, file_id FROM files
+         WHERE user_id = ? AND (storage_id = ? OR (storage_id IS NULL AND storage_type = 'webdav'))`,
+        [userId, sourceId]
+    );
+    for (const file of files) {
+        const key = toSafeStorageKey(file.file_id || '');
+        if (!key || (key !== oldKey && !key.startsWith(`${oldKey}/`))) continue;
+        const nextKey = `${newKey}${key.slice(oldKey.length)}`;
+        await db.run('UPDATE files SET file_id = ?, storage_type = \'webdav\', storage_id = ? WHERE message_id = ? AND user_id = ?', [nextKey, sourceId, file.message_id, userId]);
+    }
+}
+
+async function resolveMountedFolderPath(db, folderId, userId) {
+    let currentId = folderId;
+    const suffix = [];
+    const visited = new Set();
+    for (let depth = 0; currentId != null && depth < 100; depth++) {
+        if (visited.has(String(currentId))) return null;
+        visited.add(String(currentId));
+        const row = await db.get(
+            'SELECT id, name, parent_id, storage_id, mount_source_id, mount_path FROM folders WHERE id = ? AND user_id = ? AND is_deleted = 0 AND deleted_at IS NULL',
+            [currentId, userId]
+        );
+        if (!row) return null;
+
+        if (row.mount_source_id) {
+            let path = normalizeMountPath(row.mount_path || '/');
+            if (path === null) throw new Error('WebDAV 挂载路径包含不安全的路径段');
+            for (const part of suffix) path = joinMountedPath(path, part);
+            return { sourceId: row.mount_source_id, path, mountRootId: row.id, isMountRoot: suffix.length === 0 };
+        }
+        if (row.storage_id && row.mount_path) {
+            let path = normalizeMountPath(row.mount_path);
+            if (path === null) throw new Error('WebDAV 目录路径包含不安全的路径段');
+            for (const part of suffix) path = joinMountedPath(path, part);
+            return { sourceId: row.storage_id, path, mountRootId: null, isMountRoot: false };
+        }
+        suffix.unshift(row.name);
+        currentId = row.parent_id;
+    }
+    return null;
+}
+
+async function getWebDAVMountContext(db, folderId, userId, config = {}) {
+    const location = await resolveMountedFolderPath(db, folderId, userId);
+    if (!location) return null;
+    const source = findStorage(config, location.sourceId);
+    if (!source || source.type !== 'webdav') return null;
+    return { ...location, source };
+}
+
+function isLegacyWebDAVObjectKey(key) {
+    return /^\d+\/\d+\/[0-9a-f-]{20,}(?:\.[A-Za-z0-9]{1,10})?$/i.test(String(key || ''));
+}
+
+async function syncMountedWebDAVFolder(c, folder) {
+    const db = c.get('db');
+    const userId = c.get('user').id;
+    const config = c.get('config') || {};
+    const context = await getWebDAVMountContext(db, folder.id, userId, config);
+    if (!context) return null;
+
+    const storage = getStorageById(context.sourceId, config, c.env);
+    if (typeof storage.listDirectory !== 'function') return null;
+    const listing = await storage.listDirectory(context.path);
+    const folderPaths = new Set();
+    const fileKeys = new Set();
+    const now = Date.now();
+
+    for (const remote of listing.folders || []) {
+        const path = normalizeMountPath(remote.path || joinMountedPath(context.path, remote.name));
+        const name = data.sanitizeName(remote.name);
+        if (!path || !name) continue;
+
+        let local = await db.get(
+            'SELECT id, name, parent_id, storage_id, mount_source_id, mount_path, is_deleted, deleted_at FROM folders WHERE user_id = ? AND mount_path = ? AND storage_id = ? ORDER BY id LIMIT 1',
+            [userId, path, context.sourceId]
+        );
+        if (local && (local.is_deleted || local.deleted_at)) continue;
+        if (local && local.mount_source_id) continue;
+
+        if (!local) {
+            local = await db.get(
+                'SELECT id, name, parent_id, storage_id, mount_source_id, mount_path, is_deleted, deleted_at FROM folders WHERE parent_id = ? AND user_id = ? AND name = ? AND is_deleted = 0 AND deleted_at IS NULL ORDER BY id LIMIT 1',
+                [folder.id, userId, name]
+            );
+            if (local && (local.mount_source_id || (local.storage_id && local.storage_id !== context.sourceId))) continue;
+            if (local) {
+                await db.run('UPDATE folders SET storage_id = ?, mount_path = ? WHERE id = ? AND user_id = ?',
+                    [context.sourceId, path, local.id, userId]);
+            } else {
+                const created = await data.createFolder(db, name, folder.id, userId, context.sourceId);
+                if (!created?.id) continue;
+                await db.run('UPDATE folders SET mount_path = ? WHERE id = ? AND user_id = ?', [path, created.id, userId]);
+                local = { id: created.id, name, parent_id: folder.id, storage_id: context.sourceId, mount_path: path };
+            }
+        } else if (local.name !== name) {
+            const conflict = await db.get(
+                'SELECT id FROM folders WHERE parent_id = ? AND user_id = ? AND name = ? AND id != ? AND is_deleted = 0 AND deleted_at IS NULL LIMIT 1',
+                [folder.id, userId, name, local.id]
+            );
+            if (!conflict) await db.run('UPDATE folders SET name = ?, parent_id = ? WHERE id = ? AND user_id = ?', [name, folder.id, local.id, userId]);
+        } else if (String(local.parent_id) !== String(folder.id)) {
+            const conflict = await db.get(
+                'SELECT id FROM folders WHERE parent_id = ? AND user_id = ? AND name = ? AND id != ? AND is_deleted = 0 AND deleted_at IS NULL LIMIT 1',
+                [folder.id, userId, name, local.id]
+            );
+            if (!conflict) await db.run('UPDATE folders SET parent_id = ? WHERE id = ? AND user_id = ?', [folder.id, local.id, userId]);
+        }
+        folderPaths.add(path);
+    }
+
+    for (const remote of listing.files || []) {
+        const key = toSafeStorageKey(remote.fileId || '');
+        const name = data.sanitizeName(remote.name);
+        if (!key || !name) continue;
+        fileKeys.add(key);
+
+        let local = await db.get(
+            `SELECT ${data.SAFE_SELECT_MESSAGE_ID}, fileName, file_id, folder_id, storage_id, storage_type, is_deleted, deleted_at
+             FROM files WHERE user_id = ? AND file_id = ? AND (storage_id = ? OR (storage_id IS NULL AND storage_type = 'webdav'))
+             ORDER BY CASE WHEN storage_id = ? THEN 0 ELSE 1 END, id LIMIT 1`,
+            [userId, key, context.sourceId, context.sourceId]
+        );
+        if (local && (local.is_deleted || local.deleted_at)) continue;
+        const size = Number.isFinite(Number(remote.size)) ? Math.max(0, Math.floor(Number(remote.size))) : 0;
+        const date = Number.isFinite(Number(remote.updatedAt)) && Number(remote.updatedAt) > 0 ? Number(remote.updatedAt) : now;
+        const mimetype = remote.contentType || 'application/octet-stream';
+        if (local) {
+            await db.run(
+                `UPDATE files SET fileName = ?, mimetype = ?, size = ?, date = ?, folder_id = ?, storage_type = 'webdav', storage_id = ?
+                 WHERE message_id = ? AND user_id = ?`,
+                [name, mimetype, size, date, folder.id, context.sourceId, local.message_id, userId]
+            );
+        } else {
+            const sameName = await db.get(
+                `SELECT ${data.SAFE_SELECT_MESSAGE_ID}, file_id, storage_id, storage_type, is_deleted, deleted_at
+                 FROM files WHERE folder_id = ? AND user_id = ? AND fileName = ? AND is_deleted = 0 AND deleted_at IS NULL
+                 ORDER BY id LIMIT 1`,
+                [folder.id, userId, name]
+            );
+            if (sameName) {
+                // 同名 WebDAV 条目可能被远端移动/重命名；对同一源的记录更新对象 key，
+                // 不同源的同名文件则保留本站原条目，避免跨源串改。
+                const belongsToSameSource = sameName.storage_id === context.sourceId
+                    || (!sameName.storage_id && sameName.storage_type === 'webdav');
+                if (!belongsToSameSource) continue;
+                await db.run(
+                    `UPDATE files SET file_id = ?, mimetype = ?, size = ?, date = ?, storage_type = 'webdav', storage_id = ?
+                     WHERE message_id = ? AND user_id = ?`,
+                    [key, mimetype, size, date, context.sourceId, sameName.message_id, userId]
+                );
+            } else {
+                await data.addFile(db, {
+                    message_id: crypto.randomUUID(), fileName: name, mimetype, file_id: key,
+                    thumb_file_id: null, tg_message_id: null, date, size
+                }, folder.id, userId, 'webdav', context.sourceId);
+            }
+        }
+    }
+
+    return { sourceId: context.sourceId, path: context.path, folders: folderPaths, files: fileKeys };
+}
+
+async function moveWebDAVItems(c, fileIds, folderIds, targetId, userId, conflictMode = 'rename') {
+    const db = c.get('db');
+    const config = c.get('config') || {};
+    const targetFolder = await data.getFolder(db, targetId, userId);
+    if (!targetFolder) throw new Error('目标文件夹不存在');
+    const targetContext = await getWebDAVMountContext(db, targetId, userId, config);
+    if (targetContext) await syncMountedWebDAVFolder(c, targetFolder);
+
+    const files = await data.getFilesByIds(db, fileIds, userId);
+    if (files.length !== new Set(fileIds.map(String)).size) throw new Error('文件不存在或无权访问');
+    const folders = [];
+    for (const id of folderIds) {
+        const folder = await data.getFolder(db, id, userId);
+        if (!folder) throw new Error('文件夹不存在或无权访问');
+        folders.push(folder);
+    }
+
+    const folderContexts = new Map();
+    let hasMountedItem = !!targetContext;
+    for (const file of files) {
+        const context = await getWebDAVMountContext(db, file.folder_id, userId, config);
+        if (context) hasMountedItem = true;
+    }
+    for (const folder of folders) {
+        const context = await getWebDAVMountContext(db, folder.id, userId, config);
+        folderContexts.set(String(folder.id), context);
+        if (context && !context.isMountRoot) hasMountedItem = true;
+    }
+    if (!hasMountedItem) return null;
+
+    const targetSourceId = targetContext?.sourceId || await lookupFolderStorageId(db, targetId, config);
+    const targetSource = findStorage(config, targetSourceId);
+    if (!targetSource || targetSource.type !== 'webdav') {
+        throw new Error('WebDAV 挂载内容只能移动到同一 WebDAV 存储源');
+    }
+    const storage = getStorageById(targetSourceId, config, c.env);
+    if (typeof storage.moveObject !== 'function' || typeof storage.moveDirectory !== 'function') {
+        throw new Error('当前 WebDAV 存储源不支持移动操作');
+    }
+
+    const mode = ['overwrite', 'skip'].includes(conflictMode) ? conflictMode : 'rename';
+    const filePlans = [];
+    const folderPlans = [];
+    const stashPlans = [];
+    const claimedNames = new Set();
+    const filePlanNames = new Set();
+    const appliedMoves = [];
+
+    const chooseName = async (type, originalName) => {
+        const table = type === 'file' ? 'files' : 'folders';
+        const column = type === 'file' ? 'fileName' : 'name';
+        const parentColumn = type === 'file' ? 'folder_id' : 'parent_id';
+        const taken = async (candidate) => {
+            if (claimedNames.has(candidate)) return true;
+            return !!(await db.get(
+                `SELECT 1 FROM ${table} WHERE ${parentColumn} = ? AND user_id = ? AND ${column} = ? AND deleted_at IS NULL LIMIT 1`,
+                [targetId, userId, candidate]
+            ));
+        };
+        if (!(await taken(originalName))) {
+            claimedNames.add(originalName);
+            return originalName;
+        }
+        if (mode === 'skip') return null;
+        if (mode === 'overwrite') throw new Error('批量移动中存在重复名称，请分批移动后再选择覆盖');
+
+        const dot = type === 'file' ? originalName.lastIndexOf('.') : -1;
+        const base = dot > 0 ? originalName.slice(0, dot) : originalName;
+        const ext = dot > 0 ? originalName.slice(dot) : '';
+        for (let counter = 1; counter < 10000; counter++) {
+            const candidate = `${base} (${counter})${ext}`;
+            if (await taken(candidate)) continue;
+            claimedNames.add(candidate);
+            return candidate;
+        }
+        throw new Error('无法生成不冲突的名称');
+    };
+
+    for (const file of files) {
+        if (String(file.folder_id) === String(targetId)) continue;
+        const fileMount = await getWebDAVMountContext(db, file.folder_id, userId, config);
+        const folderSourceId = await lookupFolderStorageId(db, file.folder_id, config);
+        const sourceId = file.storage_id || folderSourceId;
+        const source = findStorage(config, sourceId);
+        if (!source || source.type !== 'webdav' || sourceId !== targetSourceId || folderSourceId !== targetSourceId) {
+            throw new Error(`不能跨存储源移动：文件「${file.fileName}」与目标目录不属于同一个 WebDAV 存储源`);
+        }
+        if (fileMount && fileMount.sourceId !== targetSourceId) {
+            throw new Error(`不能跨存储源移动：文件「${file.fileName}」与目标目录不属于同一个 WebDAV 存储源`);
+        }
+
+        const existing = await db.get(
+            `SELECT ${data.SAFE_SELECT_MESSAGE_ID}, fileName, file_id, storage_id, storage_type
+             FROM files WHERE folder_id = ? AND user_id = ? AND fileName = ? AND deleted_at IS NULL LIMIT 1`,
+            [targetId, userId, file.fileName]
+        );
+        const folderCollision = targetContext ? await db.get(
+            'SELECT id FROM folders WHERE parent_id = ? AND user_id = ? AND name = ? AND deleted_at IS NULL LIMIT 1',
+            [targetId, userId, file.fileName]
+        ) : null;
+        if (folderCollision) throw new Error(`WebDAV 目标目录中已有同名文件夹「${file.fileName}」`);
+        if (existing && mode === 'skip') continue;
+        if (existing?.storage_id && existing.storage_id !== targetSourceId) {
+            throw new Error(`不能跨存储源覆盖文件「${file.fileName}」`);
+        }
+        if (mode === 'skip' && claimedNames.has(file.fileName)) continue;
+
+        let finalName = file.fileName;
+        if (mode === 'rename') finalName = await chooseName('file', file.fileName);
+        else if (mode === 'overwrite') {
+            if (claimedNames.has(file.fileName)) throw new Error('批量移动中存在重复名称，请分批移动');
+            claimedNames.add(file.fileName);
+        } else {
+            claimedNames.add(file.fileName);
+        }
+        if (!finalName) continue;
+
+        let targetKey;
+        if (targetContext) {
+            const targetPath = joinMountedPath(targetContext.path, finalName);
+            if (isReservedWebDAVPath(targetPath)) throw new Error('该名称是系统保留名称，不能用于 WebDAV 内容');
+            targetKey = toSafeStorageKey(targetPath);
+        } else {
+            targetKey = buildObjectKey(userId, targetId, finalName);
+        }
+
+        if (existing && mode === 'overwrite' && targetContext && existing.file_id) {
+            const stashKey = `.webdisk-trash/${userId}/${existing.message_id}/${crypto.randomUUID()}`;
+            stashPlans.push({ messageId: existing.message_id, fileId: existing.file_id, stashKey });
+        }
+        filePlanNames.add(finalName);
+        filePlans.push({ file, finalName, targetKey, existing, sourceKey: toSafeStorageKey(file.file_id || '') });
+    }
+
+    for (const folder of folders) {
+        const context = folderContexts.get(String(folder.id));
+        if (folder.mount_source_id || context?.isMountRoot) {
+            const sourceId = folder.mount_source_id || context?.sourceId;
+            if (sourceId && sourceId !== targetSourceId) {
+                throw new Error(`不能跨存储源移动：挂载目录「${folder.name}」与目标目录不属于同一个存储源`);
+            }
+            continue; // 挂载点是本站的目录别名，不移动远端资源本身
+        }
+        if (!context && !targetContext) continue; // 普通目录沿用原来的元数据移动
+        if (!context || !targetContext || context.sourceId !== targetSourceId) {
+            throw new Error(`WebDAV 文件夹「${folder.name}」只能在同一 WebDAV 挂载结构中移动`);
+        }
+        if (String(folder.parent_id) === String(targetId)) continue;
+        if (await data.isDescendant(db, folder.id, targetId, userId)) {
+            throw new Error(`不能将文件夹「${folder.name}」移动到其自身或子目录中`);
+        }
+
+        const existingFolder = await db.get(
+            'SELECT id, name FROM folders WHERE parent_id = ? AND user_id = ? AND name = ? AND deleted_at IS NULL LIMIT 1',
+            [targetId, userId, folder.name]
+        );
+        const fileCollision = await db.get(
+            `SELECT ${data.SAFE_SELECT_MESSAGE_ID} FROM files
+             WHERE folder_id = ? AND user_id = ? AND fileName = ? AND deleted_at IS NULL LIMIT 1`,
+            [targetId, userId, folder.name]
+        );
+        if (fileCollision || filePlanNames.has(folder.name)) {
+            throw new Error(`WebDAV 目标目录中已有同名文件「${folder.name}」`);
+        }
+        if (existingFolder && mode === 'skip') continue;
+        if (existingFolder && mode === 'overwrite') {
+            throw new Error('WebDAV 暂不支持以覆盖方式合并目录，请选择重命名或先处理目标目录');
+        }
+        if (mode === 'skip' && claimedNames.has(folder.name)) continue;
+        if (mode === 'overwrite' && claimedNames.has(folder.name)) {
+            throw new Error('批量移动中存在重复名称，请分批移动后再选择覆盖');
+        }
+
+        let finalName = folder.name;
+        if (mode === 'rename') finalName = await chooseName('folder', folder.name);
+        else claimedNames.add(folder.name);
+        if (!finalName) continue;
+        if (filePlanNames.has(finalName)) throw new Error(`WebDAV 目标目录中已有同名文件「${finalName}」`);
+        const targetPath = joinMountedPath(targetContext.path, finalName);
+        if (isReservedWebDAVPath(targetPath)) throw new Error('该名称是系统保留名称，不能用于 WebDAV 内容');
+        folderPlans.push({ folder, oldPath: context.path, newPath: targetPath });
+    }
+
+    const rollbackRemoteMoves = async () => {
+        for (const move of appliedMoves.reverse()) {
+            try {
+                if (move.kind === 'created') await storage.remove([{ file_id: move.to }], [], userId);
+                else if (move.kind === 'directory') await storage.moveDirectory(move.to, move.from);
+                else await storage.moveObject(move.to, move.from);
+            } catch (e) {
+                console.error('WebDAV 移动回滚失败:', e.message);
+            }
+        }
+    };
+
+    try {
+        for (const stash of stashPlans) {
+            await storage.moveObject(stash.fileId, stash.stashKey);
+            appliedMoves.push({ kind: 'file', from: stash.fileId, to: stash.stashKey });
+        }
+        for (const plan of filePlans) {
+            if (plan.sourceKey && plan.sourceKey !== plan.targetKey) {
+                await storage.moveObject(plan.sourceKey, plan.targetKey);
+                appliedMoves.push({ kind: 'file', from: plan.sourceKey, to: plan.targetKey });
+            } else if (!plan.sourceKey) {
+                await storage.putObject(plan.targetKey, new Blob([]), plan.file.mimetype || 'application/octet-stream');
+                appliedMoves.push({ kind: 'created', to: plan.targetKey });
+            }
+        }
+        for (const plan of folderPlans) {
+            await storage.moveDirectory(toSafeStorageKey(plan.oldPath), toSafeStorageKey(plan.newPath));
+            appliedMoves.push({ kind: 'directory', from: toSafeStorageKey(plan.oldPath), to: toSafeStorageKey(plan.newPath) });
+        }
+
+        await data.moveItems(db, c.get('storage'), fileIds, folderIds, targetId, userId, mode, { config });
+    } catch (e) {
+        await rollbackRemoteMoves();
+        throw e;
+    }
+
+    for (const stash of stashPlans) {
+        await db.run(
+            `UPDATE files SET file_id = ?, storage_type = 'webdav', storage_id = ? WHERE message_id = ? AND user_id = ?`,
+            [stash.stashKey, targetSourceId, stash.messageId, userId]
+        );
+    }
+    for (const plan of filePlans) {
+        await db.run(
+            `UPDATE files SET file_id = ?, storage_type = 'webdav', storage_id = ? WHERE message_id = ? AND user_id = ?`,
+            [plan.targetKey, targetSourceId, plan.file.message_id, userId]
+        );
+    }
+    for (const plan of folderPlans) {
+        await rewriteMountedPrefix(db, userId, targetSourceId, plan.oldPath, plan.newPath);
+    }
+    return { success: true };
+}
+
+async function restoreWebDAVTrashObjects(c, candidateRows, userId) {
+    const db = c.get('db');
+    const config = c.get('config') || {};
+    for (const candidate of candidateRows || []) {
+        if (!String(candidate.file_id || '').startsWith('.webdisk-trash/')) continue;
+        const [restored] = await data.getFilesByIds(db, [candidate.message_id], userId);
+        if (!restored || restored.is_deleted || restored.deleted_at) continue;
+
+        const sourceId = restored.storage_id || candidate.storage_id
+            || await lookupFolderStorageId(db, restored.folder_id, config);
+        const source = findStorage(config, sourceId);
+        if (!source || source.type !== 'webdav') throw new Error('回收站中的 WebDAV 文件无法恢复：原存储源不可用');
+        const folder = await data.getFolder(db, restored.folder_id, userId);
+        if (!folder) throw new Error('恢复的目标目录不存在');
+        const targetContext = await getWebDAVMountContext(db, folder.id, userId, config);
+        if (targetContext && targetContext.sourceId !== sourceId) {
+            throw new Error('不能跨存储源恢复 WebDAV 文件');
+        }
+        const folderSource = targetContext?.sourceId || await lookupFolderStorageId(db, folder.id, config);
+        if (folderSource !== sourceId) throw new Error('不能跨存储源恢复 WebDAV 文件');
+
+        const targetKey = targetContext
+            ? toSafeStorageKey(joinMountedPath(targetContext.path, restored.fileName))
+            : buildObjectKey(userId, restored.folder_id, restored.fileName);
+        if (targetContext && isReservedWebDAVPath(targetKey)) throw new Error('该名称是系统保留名称，无法恢复');
+        const storage = getStorageById(sourceId, config, c.env);
+        try {
+            await storage.moveObject(toSafeStorageKey(restored.file_id), targetKey);
+            await data.updateFile(db, restored.message_id, {
+                file_id: targetKey,
+                storage_type: 'webdav',
+                storage_id: sourceId
+            }, userId);
+        } catch (e) {
+            try {
+                if (targetKey) await storage.moveObject(targetKey, toSafeStorageKey(restored.file_id));
+            } catch (rollbackError) {
+                console.error('WebDAV 回收站恢复回滚失败:', rollbackError.message);
+            }
+            await db.run('UPDATE files SET is_deleted = 1, deleted_at = ? WHERE message_id = ? AND user_id = ?',
+                [Date.now(), restored.message_id, userId]);
+            throw new Error(`恢复 WebDAV 文件失败：${e.message}`);
+        }
+    }
+}
+
+async function renameOwnedItem(c, type, id, rawName, userId, { batchValidation = false } = {}) {
+    const db = c.get('db');
+    if (!['file', 'folder'].includes(type)) throw new Error('类型错误');
+    const name = data.sanitizeName(rawName);
+    if (!name) throw new Error('名称不能为空');
+    const itemId = type === 'folder' ? parseInt(id, 10) : String(id);
+    if (type === 'folder' && !Number.isInteger(itemId)) throw new Error('无效的文件夹 ID');
+
+    // 批量重命名原先额外拒绝回收站项目和同类型重名；保留该 API 合约，
+    // 同时让挂载 WebDAV 的项目也走下面统一的远端 MOVE 逻辑。
+    let batchParentId = null;
+    if (batchValidation) {
+        const exists = type === 'folder'
+            ? await db.get(
+                'SELECT parent_id FROM folders WHERE id = ? AND user_id = ? AND is_deleted = 0 AND deleted_at IS NULL',
+                [itemId, userId]
+            )
+            : await db.get(
+                'SELECT folder_id AS parent_id FROM files WHERE message_id = ? AND user_id = ? AND is_deleted = 0 AND deleted_at IS NULL',
+                [itemId, userId]
+            );
+        if (!exists) throw new Error('项目不存在或已在回收站');
+        batchParentId = exists.parent_id;
+    }
+
+    if (await data.isItemLocked(db, itemId, type, userId)) {
+        const error = new Error(batchValidation ? '位于已加密目录，无法重命名' : '无法重命名：目标位于已加密目录或受保护');
+        error.status = 403;
+        throw error;
+    }
+    if (batchValidation) {
+        const conflict = type === 'folder'
+            ? await db.get(
+                'SELECT 1 AS ok FROM folders WHERE parent_id = ? AND name = ? AND user_id = ? AND id != ? AND is_deleted = 0 AND deleted_at IS NULL LIMIT 1',
+                [batchParentId, name, userId, itemId]
+            )
+            : await db.get(
+                'SELECT 1 AS ok FROM files WHERE folder_id = ? AND fileName = ? AND user_id = ? AND message_id != ? AND is_deleted = 0 AND deleted_at IS NULL LIMIT 1',
+                [batchParentId, name, userId, itemId]
+            );
+        if (conflict) throw new Error('同名项目已存在');
+    }
+
+    const config = c.get('config') || {};
+    if (type === 'file') {
+        const messageId = String(id);
+        const rows = await data.getFilesByIds(db, [messageId], userId);
+        if (!rows.length) throw new Error('文件不存在或无权操作');
+        const file = rows[0];
+        const mountContext = await getWebDAVMountContext(db, file.folder_id, userId, config);
+        if (!mountContext) {
+            await data.renameFile(db, c.get('storage'), messageId, name, userId);
+            return name;
+        }
+
+        const parent = await data.getFolder(db, file.folder_id, userId);
+        if (parent) await syncMountedWebDAVFolder(c, parent);
+        const fileConflict = await db.get(
+            `SELECT ${data.SAFE_SELECT_MESSAGE_ID} FROM files
+             WHERE folder_id = ? AND user_id = ? AND fileName = ? AND is_deleted = 0 AND deleted_at IS NULL AND message_id != ? LIMIT 1`,
+            [file.folder_id, userId, name, messageId]
+        );
+        const folderConflict = await db.get(
+            'SELECT id FROM folders WHERE parent_id = ? AND user_id = ? AND name = ? AND is_deleted = 0 AND deleted_at IS NULL LIMIT 1',
+            [file.folder_id, userId, name]
+        );
+        if (fileConflict || folderConflict) throw new Error('同名文件或文件夹已存在');
+
+        const targetPath = joinMountedPath(mountContext.path, name);
+        if (isReservedWebDAVPath(targetPath)) throw new Error('该名称是系统保留名称，不能用于 WebDAV 内容');
+        const storage = getStorageById(mountContext.sourceId, config, c.env);
+        if (typeof storage.moveObject !== 'function') throw new Error('当前 WebDAV 存储源不支持重命名');
+        const oldKey = toSafeStorageKey(file.file_id || joinMountedPath(mountContext.path, file.fileName));
+        const targetKey = toSafeStorageKey(targetPath);
+        if (oldKey !== targetKey) {
+            if (file.file_id) await storage.moveObject(oldKey, targetKey);
+            else await storage.putObject(targetKey, new Blob([]), file.mimetype || 'application/octet-stream');
+        }
+        await data.updateFile(db, messageId, {
+            fileName: name,
+            file_id: targetKey,
+            storage_type: 'webdav',
+            storage_id: mountContext.sourceId
+        }, userId);
+        return name;
+    }
+
+    const folderId = parseInt(id, 10);
+    if (!Number.isInteger(folderId)) throw new Error('无效的文件夹 ID');
+    const folder = await data.getFolder(db, folderId, userId);
+    if (!folder) throw new Error('文件夹不存在或无权操作');
+    const mountContext = await getWebDAVMountContext(db, folderId, userId, config);
+    if (!mountContext || mountContext.isMountRoot) {
+        // 挂载点自身只是本站的入口别名；改名不应移动远端所挂载的目录。
+        await data.renameFolder(db, c.get('storage'), folderId, name, userId);
+        return name;
+    }
+
+    const parent = folder.parent_id == null ? null : await data.getFolder(db, folder.parent_id, userId);
+    const parentContext = parent ? await getWebDAVMountContext(db, parent.id, userId, config) : null;
+    if (parent) await syncMountedWebDAVFolder(c, parent);
+    const fileConflict = parent ? await db.get(
+        `SELECT ${data.SAFE_SELECT_MESSAGE_ID} FROM files
+         WHERE folder_id = ? AND user_id = ? AND fileName = ? AND is_deleted = 0 AND deleted_at IS NULL LIMIT 1`,
+        [parent.id, userId, name]
+    ) : null;
+    const folderConflict = parent ? await db.get(
+        'SELECT id FROM folders WHERE parent_id = ? AND user_id = ? AND name = ? AND id != ? AND is_deleted = 0 AND deleted_at IS NULL LIMIT 1',
+        [parent.id, userId, name, folderId]
+    ) : null;
+    if (fileConflict || folderConflict) throw new Error('同名文件或文件夹已存在');
+
+    const targetParentPath = parentContext?.path || parentMountedPath(mountContext.path);
+    if (!targetParentPath) throw new Error('无法确定 WebDAV 目录的父路径');
+    const targetPath = joinMountedPath(targetParentPath, name);
+    if (isReservedWebDAVPath(targetPath)) throw new Error('该名称是系统保留名称，不能用于 WebDAV 内容');
+    const oldPath = mountContext.path;
+    const storage = getStorageById(mountContext.sourceId, config, c.env);
+    if (typeof storage.moveDirectory !== 'function') throw new Error('当前 WebDAV 存储源不支持重命名目录');
+    if (oldPath !== targetPath) await storage.moveDirectory(toSafeStorageKey(oldPath), toSafeStorageKey(targetPath));
+    try {
+        await data.renameFolder(db, c.get('storage'), folderId, name, userId);
+    } catch (renameError) {
+        if (oldPath !== targetPath) {
+            try { await storage.moveDirectory(toSafeStorageKey(targetPath), toSafeStorageKey(oldPath)); }
+            catch (rollbackError) { console.error('WebDAV 目录重命名回滚失败:', rollbackError); }
+        }
+        throw renameError;
+    }
+    await rewriteMountedPrefix(db, userId, mountContext.sourceId, oldPath, targetPath);
+    return name;
+}
 
 // 解析目录实际所属的源 id：挂载点 > 目录自身 > 沿父链继承 > 默认源
 async function folderSourceId(c, db, folder) {
@@ -3172,6 +3974,19 @@ app.post('/api/admin/storages', adminMiddleware, async (c) => {
             await db.run('UPDATE folders SET is_deleted = 1, deleted_at = ? WHERE id = ?', [Date.now(), folderId]);
             return c.json({ success: false, message: `挂载路径不合法：${rawMountPath}。请填写存储源内的绝对路径（以 / 开头，不能包含 ..）` }, 400);
         }
+        if (candidate.type === 'webdav' && isReservedWebDAVPath(mountPath)) {
+            await db.run('UPDATE folders SET is_deleted = 1, deleted_at = ? WHERE id = ?', [Date.now(), folderId]);
+            return c.json({ success: false, message: 'WebDAV 系统保留目录不能作为挂载路径' }, 400);
+        }
+        if (candidate.type === 'webdav') {
+            try {
+                const mountStorage = getStorageById(candidate.id, { ...config, storages: list }, c.env);
+                await mountStorage.listDirectory(mountPath);
+            } catch (e) {
+                await db.run('UPDATE folders SET is_deleted = 1, deleted_at = ? WHERE id = ?', [Date.now(), folderId]);
+                return c.json({ success: false, message: `无法读取 WebDAV 目录 ${mountPath}：${e.message}` }, 400);
+            }
+        }
 
         await db.run(
             'UPDATE folders SET mount_source_id = ?, mount_path = ?, storage_id = NULL, mount_auto_created = 1 WHERE id = ?',
@@ -3318,12 +4133,16 @@ app.post('/api/admin/mount', adminMiddleware, async (c) => {
     }
 
     const sourceId = body.sourceId;
-    if (!findStorage(config, sourceId)) return c.json({ success: false, message: '存储源不存在' }, 400);
+    const mountSource = findStorage(config, sourceId);
+    if (!mountSource) return c.json({ success: false, message: '存储源不存在' }, 400);
 
     const rawMountPath = body.path === undefined ? '/' : body.path;
     const mountPath = normalizeMountPath(rawMountPath);
     if (mountPath === null) {
         return c.json({ success: false, message: `挂载路径不合法：${rawMountPath}。请填写存储源内的绝对路径（以 / 开头，不能包含 ..）` }, 400);
+    }
+    if (mountSource.type === 'webdav' && isReservedWebDAVPath(mountPath)) {
+        return c.json({ success: false, message: 'WebDAV 系统保留目录不能作为挂载路径' }, 400);
     }
 
     // 挂载点必须是空目录，否则原有内容会被“遮住”
@@ -3338,15 +4157,19 @@ app.post('/api/admin/mount', adminMiddleware, async (c) => {
     // 校验这个路径在这个源上确实存在
     try {
         const storage = getStorageById(sourceId, config, c.env);
-        const listing = await storage.list(mountPath);
-        if (!listing || listing.error) {
-            return c.json({ success: false, message: `无法读取远端路径 ${mountPath}：${listing?.error || '未知错误'}` }, 400);
+        if (typeof storage.listDirectory === 'function') {
+            await storage.listDirectory(mountPath);
+        } else {
+            const listing = await storage.list(mountPath);
+            if (!listing || listing.error) {
+                return c.json({ success: false, message: `无法读取远端路径 ${mountPath}：${listing?.error || '未知错误'}` }, 400);
+            }
         }
     } catch (e) {
         return c.json({ success: false, message: `存储源不可用：${e.message}` }, 400);
     }
 
-    await db.run('UPDATE folders SET mount_source_id = ?, mount_path = ? WHERE id = ?', [sourceId, mountPath, folderId]);
+    await db.run('UPDATE folders SET mount_source_id = ?, mount_path = ?, storage_id = NULL WHERE id = ?', [sourceId, mountPath, folderId]);
     audit(c, 'storage_mount', { userId: user.id, target: String(folderId), detail: `${sourceId}:${mountPath}` });
     return c.json({ success: true, folderId, sourceId, path: mountPath });
 });
@@ -3359,7 +4182,9 @@ app.get('/api/admin/storages/:id/browse', adminMiddleware, async (c) => {
     const path = c.req.query('path') || '/';
     try {
         const storage = getStorageById(source.id, config, c.env);
-        const listing = await storage.list(path);
+        const listing = typeof storage.listDirectory === 'function'
+            ? await storage.listDirectory(path)
+            : { folders: [], files: await storage.list(path) };
         return c.json({
             success: true,
             path,

@@ -4,7 +4,20 @@
 // - 目录创建结果缓存，避免批量上传时重复 PROPFIND/MKCOL
 // - 对象名使用随机 ID，避免重命名后同名上传覆盖旧内容
 
-import { buildObjectKey, toSafeStorageKey } from './keys.js';
+import { buildObjectKey, normalizeMountPath, toSafeStorageKey } from './keys.js';
+
+function decodeXml(value) {
+    return String(value || '').replace(/&(#x[0-9a-f]+|#\d+|amp|lt|gt|quot|apos);/gi, (entity, code) => {
+        const key = code.toLowerCase();
+        if (key === 'amp') return '&';
+        if (key === 'lt') return '<';
+        if (key === 'gt') return '>';
+        if (key === 'quot') return '"';
+        if (key === 'apos') return "'";
+        const number = key.startsWith('#x') ? parseInt(key.slice(2), 16) : parseInt(key.slice(1), 10);
+        try { return Number.isFinite(number) ? String.fromCodePoint(number) : entity; } catch (e) { return entity; }
+    });
+}
 
 function encodePath(path) {
     return String(path).split('/').map(encodeURIComponent).join('/');
@@ -24,6 +37,10 @@ function compactHeaders(headers) {
         if (value !== null && value !== undefined && value !== '') out[key] = String(value);
     }
     return out;
+}
+
+function isInternalKey(key) {
+    return /^(?:\.webdisk-versions|\.webdisk-trash)(?:\/|$)/i.test(String(key || '').replace(/^\/+/, ''));
 }
 
 export class WebDAVStorage {
@@ -51,10 +68,11 @@ export class WebDAVStorage {
     }
 
     urlFor(key) {
-        // 兜底：历史上 mount_path 允许过 `..`，这类脏数据拼进 URL 后会被服务端
-        // 归一化成源目录之外的路径（越权）。统一在拼 URL 这一步消掉。
+        // 历史 mount_path 可能含 `..`；不能把无效 key 静默降级为源根 URL，
+        // 否则读取或删除脏数据可能访问到整个 WebDAV 源。
         const safe = toSafeStorageKey(key);
-        return safe ? `${this.endpoint}/${encodePath(safe)}` : `${this.endpoint}/`;
+        if (!safe) throw new Error('WebDAV 对象路径无效');
+        return `${this.endpoint}/${encodePath(safe)}`;
     }
 
     // 目录 URL 需要以 "/" 结尾，否则不少 WebDAV 服务端会 301/404
@@ -64,15 +82,16 @@ export class WebDAVStorage {
     }
 
     hrefToKey(href) {
-        let pathname = href || '';
+        let pathname = decodeXml(href || '');
         try {
-            pathname = new URL(href, this.endpoint).pathname;
+            pathname = new URL(pathname, this.endpoint).pathname;
         } catch (e) {
             // 保持原始 href
         }
         pathname = safeDecode(pathname);
 
-        if (this.endpointPath && pathname.startsWith(this.endpointPath)) {
+        // 必须按完整路径段匹配 endpoint 前缀；/dav2 不能误当成 /dav 下的对象。
+        if (this.endpointPath && (pathname === this.endpointPath || pathname.startsWith(`${this.endpointPath}/`))) {
             pathname = pathname.slice(this.endpointPath.length);
         }
         return pathname.replace(/^\/+/, '');
@@ -106,6 +125,61 @@ export class WebDAVStorage {
 
             this.ensuredDirs.add(current);
         }
+    }
+
+    async createDirectory(dirPath) {
+        const safe = toSafeStorageKey(dirPath);
+        if (!safe) return;
+        await this.ensureDir(safe);
+    }
+
+    async putObject(key, body, contentType = 'application/octet-stream', { overwrite = true } = {}) {
+        const safe = toSafeStorageKey(key);
+        if (!safe) throw new Error('WebDAV 对象路径无效');
+        const slash = safe.lastIndexOf('/');
+        if (slash >= 0) await this.ensureDir(safe.slice(0, slash));
+        const headers = { 'Content-Type': contentType || 'application/octet-stream' };
+        if (!overwrite) headers['If-None-Match'] = '*';
+        const res = await fetch(this.urlFor(safe), {
+            method: 'PUT',
+            headers: this.authHeaders(headers),
+            body
+        });
+        if (res.status === 412) throw new Error('远端已存在同名项目');
+        if (!res.ok) throw new Error(`WebDAV 上传失败: ${res.status} ${res.statusText}`);
+        return { fileId: safe, thumbId: null };
+    }
+
+    async moveObject(sourceKey, targetKey) {
+        const source = toSafeStorageKey(sourceKey);
+        const target = toSafeStorageKey(targetKey);
+        if (!source || !target) throw new Error('WebDAV 移动路径无效');
+        const slash = target.lastIndexOf('/');
+        if (slash >= 0) await this.ensureDir(target.slice(0, slash));
+        const res = await fetch(this.urlFor(source), {
+            method: 'MOVE',
+            headers: this.authHeaders({ Destination: this.urlFor(target), Overwrite: 'F' })
+        });
+        if (res.status === 412 || res.status === 409) throw new Error('远端已存在同名项目');
+        if (res.status === 405 || res.status === 501) throw new Error('此 WebDAV 服务不支持 MOVE，无法执行重命名或移动');
+        if (!res.ok) throw new Error(`WebDAV 移动失败: ${res.status} ${res.statusText}`);
+        return { fileId: target };
+    }
+
+    async moveDirectory(sourceKey, targetKey) {
+        const source = toSafeStorageKey(sourceKey);
+        const target = toSafeStorageKey(targetKey);
+        if (!source || !target) throw new Error('WebDAV 移动目录路径无效');
+        const slash = target.lastIndexOf('/');
+        if (slash >= 0) await this.ensureDir(target.slice(0, slash));
+        const res = await fetch(this.dirUrl(source), {
+            method: 'MOVE',
+            headers: this.authHeaders({ Destination: this.dirUrl(target), Overwrite: 'F' })
+        });
+        if (res.status === 412 || res.status === 409) throw new Error('远端已存在同名项目');
+        if (res.status === 405 || res.status === 501) throw new Error('此 WebDAV 服务不支持 MOVE，无法执行重命名或移动');
+        if (!res.ok) throw new Error(`WebDAV 移动目录失败: ${res.status} ${res.statusText}`);
+        return { path: target };
     }
 
     async upload(file, fileName, contentType, userId, folderId) {
@@ -189,23 +263,44 @@ export class WebDAVStorage {
     // 服务端复制对象（WebDAV COPY、版本恢复等场景）
     // WebDAV COPY 的语义是：把 Request-URI 指向的资源复制到 Destination 指向的位置
     async copy(sourceKey, targetKey) {
-        const res = await fetch(this.urlFor(sourceKey), {
+        const source = toSafeStorageKey(sourceKey);
+        const target = toSafeStorageKey(targetKey);
+        if (!source || !target) throw new Error('WebDAV 复制路径无效');
+        const slash = target.lastIndexOf('/');
+        if (slash >= 0) await this.ensureDir(target.slice(0, slash));
+        const res = await fetch(this.urlFor(source), {
             method: 'COPY',
-            headers: this.authHeaders({ Destination: this.urlFor(targetKey), Overwrite: 'T' })
+            headers: this.authHeaders({ Destination: this.urlFor(target), Overwrite: 'T' })
         });
         if (!res.ok) throw new Error(`WebDAV Copy Failed: ${res.status} ${res.statusText}`);
-        return { fileId: targetKey, thumbId: null };
+        return { fileId: target, thumbId: null };
     }
 
     async remove(files, folders, userId) {
-        const targets = (files || []).map(f => f.file_id).filter(Boolean);
-        const dirsToCheck = new Set();
+        const requestedFolders = (folders || [])
+            .map(folder => toSafeStorageKey(folder.mount_path || folder.remotePath || ''))
+            .filter(Boolean);
+        // 删除最上层目录即可；WebDAV DELETE collection 会递归删除其内容。
+        const folderPaths = requestedFolders
+            .filter(path => !requestedFolders.some(parent => parent !== path && path.startsWith(`${parent}/`)))
+            .sort((a, b) => a.localeCompare(b));
 
-        for (const path of targets) {
-            const lastSlash = path.lastIndexOf('/');
-            if (lastSlash !== -1) dirsToCheck.add(path.substring(0, lastSlash));
+        const removedPrefixes = [];
+        for (const path of folderPaths) {
+            try {
+                const res = await fetch(this.dirUrl(path), { method: 'DELETE', headers: this.authHeaders() });
+                if (!res.ok && res.status !== 404) {
+                    console.error(`WebDAV directory delete failed (${path}): ${res.status}`);
+                } else {
+                    removedPrefixes.push(path);
+                }
+            } catch (e) {
+                console.error(`WebDAV directory delete error (${path}):`, e);
+            }
         }
 
+        const targets = (files || []).map(f => toSafeStorageKey(f.file_id || '')).filter(Boolean)
+            .filter(key => !removedPrefixes.some(prefix => key === prefix || key.startsWith(`${prefix}/`)));
         const CONCURRENT_LIMIT = 5;
         for (let i = 0; i < targets.length; i += CONCURRENT_LIMIT) {
             const chunk = targets.slice(i, i + CONCURRENT_LIMIT);
@@ -220,10 +315,7 @@ export class WebDAVStorage {
                 }
             }));
         }
-
-        for (const dir of dirsToCheck) {
-            await this.deleteDirIfEmpty(dir);
-        }
+        // 不自动清理空父目录：挂载路径可能本身就是该目录，删单个文件不能连带删挂载点。
     }
 
     async deleteDirIfEmpty(dirPath) {
@@ -260,15 +352,18 @@ export class WebDAVStorage {
             const isCollection = /<(?:[A-Za-z0-9]+:)?collection\b/i.test(block);
             const sizeMatch = block.match(/<(?:[A-Za-z0-9]+:)?getcontentlength>(\d+)<\//i);
             const dateMatch = block.match(/<(?:[A-Za-z0-9]+:)?getlastmodified>([\s\S]*?)<\//i);
+            const typeMatch = block.match(/<(?:[A-Za-z0-9]+:)?getcontenttype>([\s\S]*?)<\//i);
 
             const key = this.hrefToKey(hrefMatch[1].trim()).replace(/\/+$/, '');
             if (!key) continue;
 
             items.push({
                 key,
+                name: key.split('/').pop(),
                 isCollection,
                 size: sizeMatch ? parseInt(sizeMatch[1], 10) : 0,
-                updatedAt: dateMatch && dateMatch[1] ? new Date(dateMatch[1]).getTime() : Date.now()
+                contentType: typeMatch ? decodeXml(typeMatch[1].trim()) : null,
+                updatedAt: dateMatch && dateMatch[1] ? new Date(decodeXml(dateMatch[1].trim())).getTime() : Date.now()
             });
         }
         return items;
@@ -290,6 +385,47 @@ export class WebDAVStorage {
         return { status: res.status, text: await res.text() };
     }
 
+    async listDirectory(dirPath = '/') {
+        const normalized = normalizeMountPath(typeof dirPath === 'string' ? dirPath : '/');
+        if (normalized === null) throw new Error('WebDAV 目录路径不合法');
+        const prefix = toSafeStorageKey(normalized);
+        if (isInternalKey(prefix)) throw new Error('WebDAV 系统保留目录不可浏览');
+        const response = await this.propfind(prefix, '1');
+        if (response.status === 404) throw new Error(`WebDAV 目录不存在：${normalized}`);
+
+        const items = this.parsePropfindResponse(response.text);
+        const self = items.find(item => item.key === prefix);
+        if (prefix && self && !self.isCollection) throw new Error(`WebDAV 路径不是目录：${normalized}`);
+
+        const childPrefix = prefix ? `${prefix}/` : '';
+        const result = { folders: [], files: [] };
+        for (const item of items) {
+            const key = item.key.replace(/^\/+/, '').replace(/\/+$/, '');
+            if (!key || key === prefix) continue; // PROPFIND 通常也返回目录自身
+            if (prefix && !key.startsWith(childPrefix)) continue;
+            const name = key.slice(childPrefix.length);
+            if (!name || name.includes('/')) continue; // 只返回当前目录的直接子项
+            const safePath = normalizeMountPath('/' + key);
+            if (safePath === null) continue;
+            // 版本与回收站备份是本系统的内部对象，不能作为普通文件展示。
+            if (!prefix && isInternalKey(key)) continue;
+            if (item.isCollection) {
+                result.folders.push({ name, path: safePath, updatedAt: item.updatedAt });
+            } else {
+                result.files.push({
+                    name,
+                    fileId: safePath.replace(/^\/+/, ''),
+                    size: item.size,
+                    contentType: item.contentType,
+                    updatedAt: item.updatedAt
+                });
+            }
+        }
+        result.folders.sort((a, b) => a.name.localeCompare(b.name));
+        result.files.sort((a, b) => a.name.localeCompare(b.name));
+        return result;
+    }
+
     async list(prefix) {
         const normalizedPrefix = String(prefix || '').replace(/^\/+/, '').replace(/\/+$/, '');
 
@@ -298,7 +434,8 @@ export class WebDAVStorage {
             const items = this.parsePropfindResponse(text);
             return items
                 .filter(item => !item.isCollection)
-                .filter(item => item.key && (normalizedPrefix === '' || item.key.startsWith(normalizedPrefix)))
+                .filter(item => item.key && !isInternalKey(item.key))
+                .filter(item => normalizedPrefix === '' || item.key === normalizedPrefix || item.key.startsWith(`${normalizedPrefix}/`))
                 .map(item => ({ fileId: item.key, size: item.size, updatedAt: item.updatedAt }));
         } catch (e) {
             // 许多 WebDAV 服务端（Nextcloud/SabreDAV 等）禁用 Depth: infinity
@@ -332,7 +469,7 @@ export class WebDAVStorage {
             for (const item of this.parsePropfindResponse(response.text)) {
                 const key = item.key.replace(/\/+$/, '');
                 if (!key) continue;
-                if (prefix && !key.startsWith(prefix)) continue;
+                if (prefix && key !== prefix && !key.startsWith(`${prefix}/`)) continue;
 
                 if (item.isCollection) {
                     if (key !== dirKey) queue.push(key);
@@ -341,6 +478,6 @@ export class WebDAVStorage {
                 }
             }
         }
-        return results;
+        return results.filter(item => !isInternalKey(item.fileId));
     }
 }

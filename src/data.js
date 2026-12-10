@@ -435,7 +435,7 @@ export async function addFile(db, fileData, folderId = 1, userId, storageType, s
         if (err.message && err.message.includes('UNIQUE')) {
             const resolved = await handleTrashConflict(db, 'files', 'fileName', 'folder_id', fileName, folderId, userId);
             if (resolved) {
-                const retryResult = await db.run(sql, [message_id, fileName, mimetype, file_id, thumb_file_id ?? null, tg_message_id ?? null, date, size, folderId, userId, storageType]);
+                const retryResult = await db.run(sql, [message_id, fileName, mimetype, file_id, thumb_file_id ?? null, tg_message_id ?? null, date, size, folderId, userId, storageType, storageId]);
                 return { success: true, id: retryResult.meta.last_row_id || 0, fileId: message_id };
             }
         }
@@ -525,7 +525,7 @@ export async function createFolder(db, name, parentId, userId, storageId = null)
                 if (row.deleted_at !== null) {
                     const trashName = `${name}_deleted_${Date.now()}`;
                     await db.run("UPDATE folders SET name = ? WHERE id = ?", [trashName, row.id]);
-                    const retryResult = await db.run(sql, [name, parentId, userId]);
+                    const retryResult = await db.run(sql, [name, parentId, userId, storageId]);
                     return { success: true, id: retryResult.meta.last_row_id };
                 } else {
                     throw new Error('文件夹已存在');
@@ -546,7 +546,7 @@ export async function getFolder(db, folderId, userId) {
 
 export async function getFolderContents(db, folderId, userId) {
     // mount_source_id 非空表示这是一个挂载点（内容是另一个存储源上的目录映射）
-    const sqlFolders = `SELECT id, name, parent_id, starred, 'folder' as type, (password IS NOT NULL AND password != '') as is_locked, mount_source_id, mount_path FROM folders WHERE parent_id = ? AND user_id = ? AND is_deleted = 0 AND deleted_at IS NULL ORDER BY name ASC`;
+    const sqlFolders = `SELECT id, name, parent_id, storage_id, starred, 'folder' as type, (password IS NOT NULL AND password != '') as is_locked, mount_source_id, mount_path FROM folders WHERE parent_id = ? AND user_id = ? AND is_deleted = 0 AND deleted_at IS NULL ORDER BY name ASC`;
     const sqlFiles = `SELECT ${SAFE_SELECT_MESSAGE_ID}, ${ALL_FILE_COLUMNS}, ${SAFE_SELECT_ID_AS_TEXT}, fileName as name, 'file' as type FROM files WHERE folder_id = ? AND user_id = ? AND is_deleted = 0 AND deleted_at IS NULL ORDER BY fileName ASC`;
     
     const folders = await db.all(sqlFolders, [folderId, userId]);
@@ -702,29 +702,44 @@ export async function searchItems(db, query, userId) {
 // 按对象实际所在的存储后端分组后删除。
 // resolveStorage(row) 可选：切换过存储后端时，旧文件/旧版本要交给原来的后端回收。
 async function removeObjects(storage, rows, folders, userId, resolveStorage = null) {
-    if (!storage || !storage.remove || !rows || rows.length === 0) return;
+    const files = rows || [];
+    const dirs = folders || [];
+    if (!storage || !storage.remove || (files.length === 0 && dirs.length === 0)) return;
 
     const groups = new Map();
-    for (const row of rows) {
-        let target = storage;
-        if (resolveStorage) {
-            try {
-                target = resolveStorage(row) || storage;
-            } catch (e) {
-                console.warn('解析存储后端失败，改用当前后端:', e.message);
-            }
+    const ensureGroup = (target) => {
+        if (!groups.has(target)) groups.set(target, { files: [], folders: [] });
+        return groups.get(target);
+    };
+    const resolveTarget = (row) => {
+        if (!resolveStorage) return storage;
+        try { return resolveStorage(row) || storage; }
+        catch (e) {
+            console.warn('解析存储后端失败，改用当前后端:', e.message);
+            return storage;
         }
-        if (!groups.has(target)) groups.set(target, []);
-        groups.get(target).push({ file_id: row.file_id, tg_message_id: row.tg_message_id ?? null });
+    };
+
+    for (const row of files) {
+        const group = ensureGroup(resolveTarget(row));
+        group.files.push({ file_id: row.file_id, tg_message_id: row.tg_message_id ?? null });
         // 独立缩略图对象也要回收（Telegram 的缩略图随消息删除，缺少 tg_message_id 的行会被忽略）
-        if (row.thumb_file_id) {
-            groups.get(target).push({ file_id: row.thumb_file_id, tg_message_id: null });
-        }
+        if (row.thumb_file_id) group.files.push({ file_id: row.thumb_file_id, tg_message_id: null });
+    }
+    for (const folder of dirs) {
+        const sourceId = folder.storage_id || folder.mount_source_id || null;
+        if (!sourceId && !folder.mount_path) continue;
+        const row = { ...folder, storage_id: sourceId };
+        ensureGroup(resolveTarget(row)).folders.push({
+            id: folder.id,
+            mount_path: folder.mount_path || null,
+            storage_id: sourceId
+        });
     }
 
-    for (const [target, list] of groups) {
+    for (const [target, group] of groups) {
         try {
-            await target.remove(list, folders, userId);
+            await target.remove(group.files, group.folders, userId);
         } catch (err) {
             console.error('实体删除失败:', err);
         }
@@ -827,7 +842,15 @@ export async function getFolderDeletionData(db, folderId, userId) {
         }
     }
     await findContentsRecursive(folderId);
-    const foldersToDelete = foldersToDeleteIds.map(id => ({ id }));
+    const foldersToDelete = [];
+    for (const ids of chunkArray([...new Set(foldersToDeleteIds)])) {
+        const placeholders = ids.map(() => '?').join(',');
+        foldersToDelete.push(...await db.all(
+            `SELECT id, parent_id, name, storage_id, mount_source_id, mount_path
+             FROM folders WHERE id IN (${placeholders}) AND user_id = ?`,
+            [...ids, userId]
+        ));
+    }
     return { files: filesToDelete, folders: foldersToDelete };
 }
 

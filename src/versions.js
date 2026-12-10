@@ -5,7 +5,7 @@ import { SQL_CHUNK_SIZE } from './data.js';
 
 export const MAX_VERSIONS_PER_FILE = 10;
 
-const VERSION_COLUMNS = `id, message_id, file_id, tg_message_id, thumb_file_id, storage_type, size, created_at`;
+const VERSION_COLUMNS = `id, message_id, file_id, tg_message_id, thumb_file_id, storage_type, storage_id, size, created_at`;
 
 // 分块大小必须留在 D1 的绑定参数上限（100）以内
 function chunk(items, size = SQL_CHUNK_SIZE) {
@@ -14,11 +14,11 @@ function chunk(items, size = SQL_CHUNK_SIZE) {
     return out;
 }
 
-export async function addVersion(db, { messageId, userId, fileId, tgMessageId = null, thumbFileId = null, storageType = null, size = 0 }) {
+export async function addVersion(db, { messageId, userId, fileId, tgMessageId = null, thumbFileId = null, storageType = null, storageId = null, size = 0 }) {
     const result = await db.run(
-        `INSERT INTO file_versions (message_id, user_id, file_id, tg_message_id, thumb_file_id, storage_type, size, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        [messageId, userId, fileId, tgMessageId, thumbFileId, storageType, size, Date.now()]
+        `INSERT INTO file_versions (message_id, user_id, file_id, tg_message_id, thumb_file_id, storage_type, storage_id, size, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [messageId, userId, fileId, tgMessageId, thumbFileId, storageType, storageId, size, Date.now()]
     );
     return { id: result?.meta?.last_row_id || 0 };
 }
