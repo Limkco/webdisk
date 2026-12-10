@@ -212,13 +212,13 @@
             <i class="fas fa-plug"></i> 挂到已有目录（高级）
         </summary>
         <p style="font-size:0.85rem; color:#666; margin:10px 0 0;">
-            把某个<b>已存在的空文件夹</b>映射成某个存储源上的目录。存储源可直接从下方列表选择（仅显示已启用的源），无需手动输入源 ID。
-            一般用不着——在上面添加存储源时填「挂载目录名称」就会自动建好目录；这里用于把已有的空目录改挂到别的源。
+            直接选择文件管理器中的空文件夹和已启用的存储源，无需查找或输入 ID。空文件夹用于挂载，已挂载的文件夹可用于解除挂载；远端路径可浏览确认。
+            一般用不着——在上面添加存储源时填「挂载目录名称」就会自动建好目录；这里用于把已有目录挂到存储源。
         </p>
         <div class="form-row mount-source-row">
             <div class="form-group">
-                <label>文件夹 ID（在文件管理器里右键查看不了时，填当前目录 ID）:</label>
-                <input type="number" id="mountFolderId" class="form-control" placeholder="例如 12">
+                <label for="mountFolderId">网盘文件夹:</label>
+                <select id="mountFolderId" class="form-control" disabled><option value="">-- 正在加载目录 --</option></select>
             </div>
             <div class="form-group">
                 <label for="mountSourceId">已启用的存储源:</label>

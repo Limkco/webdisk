@@ -177,6 +177,57 @@ test('挂载点：目录映射到另一个源的路径，必须是空目录', as
     assert.equal(app.d1.query(`SELECT mount_source_id FROM folders WHERE id = ${empty}`)[0].mount_source_id, null);
 });
 
+test('高级挂载目录列表：只返回当前用户的空目录和已有挂载点，并显示路径', async (t) => {
+    const davA = await startFakeWebDAV();
+    const davB = await startFakeWebDAV();
+    t.after(() => { davA.server.close(); davB.server.close(); });
+
+    const app = await createTestApp({
+        config: twoStorageConfig(davA, davB),
+        users: [
+            { username: 'tester', password: 'password123', isAdmin: true, session: 'test-token' },
+            { username: 'other', password: 'password123', isAdmin: false, session: 'other-token' }
+        ]
+    });
+    t.after(() => app.d1.close());
+    const rootId = app.accounts.tester.rootId;
+
+    const parent = (await mkFolder(app, '父目录', rootId)).folder;
+    const empty = (await mkFolder(app, '空目录', parent.id)).folder;
+    const occupied = (await mkFolder(app, '非空目录', rootId)).folder;
+    const child = (await mkFolder(app, '子目录', occupied.id)).folder;
+    const mounted = (await mkFolder(app, '已挂载目录', rootId)).folder;
+    const mountResponse = await app.json('/api/admin/mount', {
+        folderId: mounted.id,
+        sourceId: 'src-b',
+        path: '/'
+    });
+    assert.equal(mountResponse.status, 200);
+
+    const deleted = (await mkFolder(app, '已删除目录', rootId)).folder;
+    await app.db.run('UPDATE folders SET is_deleted = 1, deleted_at = ? WHERE id = ?', [Date.now(), deleted.id]);
+
+    const other = app.accounts.other;
+    await app.db.run(
+        'INSERT INTO folders (name, parent_id, user_id, is_deleted) VALUES (?, ?, ?, 0)',
+        ['其他用户目录', other.rootId, other.id]
+    );
+
+    const response = await app.request('/api/admin/mount-folders');
+    assert.equal(response.status, 200);
+    const { folders } = await response.json();
+    assert.deepEqual(folders.map(folder => ({
+        id: folder.id,
+        path: folder.path,
+        mountable: folder.mountable,
+        mounted: folder.mounted
+    })), [
+        { id: mounted.id, path: '/已挂载目录', mountable: false, mounted: true },
+        { id: empty.id, path: '/父目录/空目录', mountable: true, mounted: false },
+        { id: child.id, path: '/非空目录/子目录', mountable: true, mounted: false }
+    ].sort((a, b) => a.path.localeCompare(b.path)));
+});
+
 test('存储源 CRUD：新增、校验、默认源、占用保护、删除', async (t) => {
     const davA = await startFakeWebDAV();
     const davB = await startFakeWebDAV();

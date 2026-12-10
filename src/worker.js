@@ -4112,6 +4112,47 @@ app.delete('/api/admin/storages/:id', adminMiddleware, async (c) => {
     return c.json({ success: true, removedMounts, unmountedMounts: unmounted });
 });
 
+// 高级挂载的目录选择器：列出当前用户的空目录，以及现有挂载点（供解除挂载）。
+app.get('/api/admin/mount-folders', adminMiddleware, async (c) => {
+    const db = c.get('db');
+    const userId = c.get('user').id;
+    const rows = await db.all(
+        `SELECT f.id, f.name, f.parent_id, f.mount_source_id, f.mount_path,
+                EXISTS(SELECT 1 FROM files x WHERE x.folder_id = f.id AND x.user_id = f.user_id AND x.is_deleted = 0) AS has_files,
+                EXISTS(SELECT 1 FROM folders x WHERE x.parent_id = f.id AND x.user_id = f.user_id AND x.is_deleted = 0) AS has_folders
+         FROM folders f
+         WHERE f.user_id = ? AND f.is_deleted = 0 AND f.deleted_at IS NULL
+         ORDER BY f.name COLLATE NOCASE, f.id`,
+        [userId]
+    );
+    const byId = new Map(rows.map(folder => [String(folder.id), folder]));
+    const folderPath = (folder) => {
+        const parts = [];
+        const visited = new Set();
+        let current = folder;
+        while (current && !visited.has(String(current.id)) && parts.length < 100) {
+            visited.add(String(current.id));
+            if (current.parent_id === null) break;
+            parts.unshift(current.name);
+            current = byId.get(String(current.parent_id));
+        }
+        return parts.length ? `/${parts.join('/')}` : '/';
+    };
+
+    const folders = rows.flatMap(folder => {
+        const mounted = !!folder.mount_source_id;
+        const mountable = folder.parent_id !== null
+            && !mounted
+            && !folder.mount_path
+            && !folder.has_files
+            && !folder.has_folders;
+        if (!mountable && !mounted) return [];
+        return [{ id: folder.id, name: folder.name, path: folderPath(folder), mountable, mounted }];
+    }).sort((a, b) => a.path.localeCompare(b.path));
+
+    return c.json({ folders });
+});
+
 // 目录级挂载：把这个目录变成某个源上某个路径的映射
 app.post('/api/admin/mount', adminMiddleware, async (c) => {
     const body = await c.req.json().catch(() => ({}));
