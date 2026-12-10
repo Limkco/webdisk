@@ -62,59 +62,50 @@
 
     <h2><i class="fas fa-cogs"></i> 系统管理后台</h2>
 
-    <div class="section">
-        <h3><i class="fas fa-hdd"></i> 存储模式设置</h3>
-        <div class="form-group">
-            <label>选择当前使用的存储后端: <span id="currentModeLabel" style="color: #28a745; font-weight: bold; margin-left: 10px;"></span></label>
-            <select id="storageModeSelect" class="form-control">
-                <option value="" disabled selected>-- 请选择存储后端 --</option>
-                <option value="s3">S3 兼容存储 (AWS, MinIO, OSS 等)</option>
-                <option value="webdav">WebDAV (Alist, Nextcloud 等)</option>
-                <option value="telegram">Telegram Bot (无限容量)</option>
-                <option value="r2" id="r2Option">Cloudflare R2 (需绑定 R2 存储桶)</option>
-            </select>
-        </div>
-        <div style="display:flex; gap:10px; flex-wrap:wrap;">
-            <button class="btn primary-btn" data-action="saveStorageMode"><i class="fas fa-save"></i> 保存并应用模式</button>
-            <button class="btn" data-action="testStorage" data-arg-from="storageModeSelect"><i class="fas fa-plug"></i> 测试所选后端连接</button>
-        </div>
-        <div id="r2Hint" style="display:none; margin-top:12px; font-size:0.85rem; color:#856404; background:#fff8e1; border:1px solid #ffe08a; border-radius:4px; padding:10px;">
-            R2 模式直接使用 Worker 的 R2 绑定，无需填写密钥。请在 <code>wrangler.toml</code> 中添加
-            <code>[[r2_buckets]] binding = "R2"</code> 后重新部署。R2 绑定不支持预签名直传，大文件仍通过 Worker 上传（单次上限 95 MB）。
-        </div>
-    </div>
-
     <div class="section" id="multiStorageSection">
-        <h3><i class="fas fa-layer-group"></i> 多存储源</h3>
+        <h3><i class="fas fa-server"></i> 存储源</h3>
         <p style="font-size:0.85rem; color:#666; margin-top:0;">
-            可以同时挂载多个存储后端。上传时写入「目标目录所属的源」，历史文件始终从自己的源读取。
-            不配置这里时，行为与以前完全一致（只用一个存储模式）。
+            这里就是全部存储后端：可以添加任意多个源，<b>每个源各自选类型</b>（S3 / WebDAV / Telegram / R2），
+            类型互不影响。上传时写入「目标目录所属的源」，历史文件始终从自己的源读取。
+            其中「默认源」负责没有指定归属的目录。
         </p>
 
         <table class="data-table" style="margin-bottom:12px;">
             <thead><tr>
-                <th>名称</th><th style="width:15%;">类型</th><th style="width:20%;">状态</th><th style="width:26%;">操作</th>
+                <th>名称</th><th style="width:10%;">类型</th><th style="width:14%;">状态</th><th style="width:26%;">记录占用</th><th>操作</th>
             </tr></thead>
             <tbody id="storageSourceList">
-                <tr><td colspan="4" style="color:#999;">加载中…</td></tr>
+                <tr><td colspan="5" style="color:#999;">加载中…</td></tr>
             </tbody>
         </table>
+        <div id="storageOrphanHint" style="font-size:0.8rem; margin-bottom:10px;"></div>
+        <p style="font-size:0.8rem; color:#666; margin-top:0;">
+            「记录占用」按源实时统计当前文件的大小，<b>不含</b>版本历史与回收站里的内容，所以可能小于存储后端上的实际占用。
+            给某个源设置容量上限后，写入超过上限会被拒绝（WebDAV 客户端会收到 507 Insufficient Storage）。
+        </p>
 
-        <details style="margin-top:6px;">
+        <details style="margin-top:6px;" id="addStorageDetails">
             <summary style="cursor:pointer; font-size:0.9rem; color:#0066cc;">+ 添加存储源</summary>
+            <p style="font-size:0.8rem; color:#888; margin:10px 0 0;">
+                先选类型，再填这个源的参数。每种类型可以添加任意多个。
+            </p>
             <div class="form-row" style="margin-top:12px;">
                 <div class="form-group">
                     <label>类型:</label>
                     <select id="newStorageType" class="form-control" data-action="onNewStorageTypeChange" data-event="change">
                         <option value="webdav">WebDAV (Alist / OpenList / Nextcloud)</option>
-                        <option value="s3">S3 兼容存储</option>
+                        <option value="s3">S3 兼容存储 (AWS / MinIO / R2 S3 API / OSS)</option>
                         <option value="telegram">Telegram Bot</option>
-                        <option value="r2">Cloudflare R2</option>
+                        <option value="r2">Cloudflare R2（使用 Worker 的 R2 绑定）</option>
                     </select>
                 </div>
                 <div class="form-group">
                     <label>名称:</label>
                     <input type="text" id="newStorageName" class="form-control" placeholder="例如：家里 NAS">
+                </div>
+                <div class="form-group">
+                    <label>容量上限（选填）:</label>
+                    <input type="text" id="newStorageQuota" class="form-control" placeholder="留空 = 不限，例如 500GB">
                 </div>
             </div>
             <div class="form-row" id="newStorageWebdavFields">
@@ -166,7 +157,11 @@
             <p id="newStorageR2Hint" style="display:none; font-size:0.85rem; color:#856404;">
                 R2 使用 Worker 的 R2 绑定，无需填写密钥（需先在 wrangler 配置里绑定 R2）。
             </p>
-            <button class="btn primary-btn" data-action="addStorageSource"><i class="fas fa-plus"></i> 添加</button>
+            <div style="display:flex; gap:10px; flex-wrap:wrap;">
+                <button class="btn primary-btn" id="submitStorageSourceBtn" data-action="addStorageSource"><i class="fas fa-plus"></i> 添加存储源</button>
+                <button class="btn" data-action="testNewStorageSource"><i class="fas fa-plug"></i> 测试这个配置</button>
+                <button class="btn" id="cancelStorageEditBtn" style="display:none;" data-action="cancelStorageEdit"><i class="fas fa-times"></i> 取消编辑</button>
+            </div>
         </details>
 
         <hr style="border:0; border-top:1px solid #eee; margin:18px 0;">
@@ -195,81 +190,6 @@
             <button class="btn" data-action="unmountFolder"><i class="fas fa-unlink"></i> 解除挂载</button>
         </div>
         <div id="mountBrowseResult" style="font-size:0.85rem; margin-top:10px;"></div>
-    </div>
-
-    <div class="section" id="s3Section" style="display:none;">
-        <h3><i class="fas fa-cloud"></i> S3 兼容存储配置</h3>
-        <div class="form-row">
-            <div class="form-group">
-                <label>Endpoint (API 地址):</label>
-                <input type="text" id="s3Endpoint" class="form-control" placeholder="https://s3.us-east-1.amazonaws.com">
-            </div>
-            <div class="form-group">
-                <label>Region (区域):</label>
-                <input type="text" id="s3Region" class="form-control" placeholder="auto">
-            </div>
-        </div>
-        <div class="form-group">
-            <label>Bucket Name (存储桶名称):</label>
-            <input type="text" id="s3Bucket" class="form-control" placeholder="my-bucket">
-        </div>
-        <div class="form-row">
-            <div class="form-group">
-                <label>Access Key ID:</label>
-                <input type="text" id="s3AccessKey" class="form-control">
-            </div>
-            <div class="form-group">
-                <label>Secret Access Key:</label>
-                <input type="password" id="s3SecretKey" class="form-control">
-            </div>
-        </div>
-        <div class="form-group">
-            <label>Public URL (自定义域名/CDN，选填):</label>
-            <input type="text" id="s3PublicUrl" class="form-control" placeholder="https://cdn.example.com">
-        </div>
-        <div style="display:flex; gap:10px; flex-wrap:wrap;">
-            <button class="btn primary-btn" data-action="saveS3"><i class="fas fa-save"></i> 保存 S3 配置</button>
-            <button class="btn" data-action="testStorage" data-arg="s3"><i class="fas fa-plug"></i> 测试 S3 连接</button>
-        </div>
-    </div>
-
-    <div class="section" id="webdavSection" style="display:none;">
-        <h3><i class="fas fa-network-wired"></i> WebDAV 配置</h3>
-        <div class="form-group">
-            <label>Endpoint URL (WebDAV 地址):</label>
-            <input type="text" id="webdavEndpoint" class="form-control" placeholder="https://dav.example.com/webdav">
-            <small style="color:#666;">注意：地址不要以斜杠结尾。</small>
-        </div>
-        <div class="form-row">
-            <div class="form-group">
-                <label>用户名:</label>
-                <input type="text" id="webdavUser" class="form-control">
-            </div>
-            <div class="form-group">
-                <label>密码:</label>
-                <input type="password" id="webdavPass" class="form-control">
-            </div>
-        </div>
-        <div style="display:flex; gap:10px; flex-wrap:wrap;">
-            <button class="btn primary-btn" data-action="saveWebDAV"><i class="fas fa-save"></i> 保存 WebDAV 配置</button>
-            <button class="btn" data-action="testStorage" data-arg="webdav"><i class="fas fa-plug"></i> 测试 WebDAV 连接</button>
-        </div>
-    </div>
-
-    <div class="section" id="telegramSection" style="display:none;">
-        <h3><i class="fab fa-telegram"></i> Telegram Bot 配置</h3>
-        <div class="form-group">
-            <label>Bot Token:</label>
-            <input type="text" id="tgBotToken" class="form-control" placeholder="123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11">
-        </div>
-        <div class="form-group">
-            <label>Chat ID (频道或个人ID):</label>
-            <input type="text" id="tgChatId" class="form-control" placeholder="-1001234567890">
-        </div>
-        <div style="display:flex; gap:10px; flex-wrap:wrap;">
-            <button class="btn primary-btn" data-action="saveTelegram"><i class="fas fa-save"></i> 保存 Telegram 配置</button>
-            <button class="btn" data-action="testStorage" data-arg="telegram"><i class="fas fa-plug"></i> 测试 Telegram 连接</button>
-        </div>
     </div>
 
     <div class="section">

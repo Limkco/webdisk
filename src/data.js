@@ -292,6 +292,90 @@ export async function checkQuota(db, userId, incomingSize) {
     return (quota.used + incomingSize) <= quota.max;
 }
 
+// =============================================================================
+// 源级配额 / 统计
+// -----------------------------------------------------------------------------
+// 文件所属的源 = 它所在目录的实际归属（目录可继承父目录的源，挂载点取所挂的源）。
+// 一张递归 CTE 就能从 folders 推出「每个目录最终属于哪个源」，再按文件聚合。
+// 老单源部署：folders.storage_id 全为 NULL → 归到 fallbackStorageId（默认源）。
+// =============================================================================
+
+// 递归 CTE：目录 → 源。挂载点优先取 mount_source_id，否则继承父目录，最后回落默认源。
+const FOLDER_SOURCE_CTE = `
+    WITH RECURSIVE resolved(id, source_id) AS (
+        SELECT f.id,
+               CASE
+                   WHEN f.mount_source_id IS NOT NULL THEN f.mount_source_id
+                   WHEN f.storage_id IS NOT NULL THEN f.storage_id
+                   WHEN f.parent_id IS NULL THEN ?
+                   ELSE NULL
+               END
+        FROM folders f
+        WHERE f.parent_id IS NULL
+        UNION ALL
+        SELECT f.id,
+               CASE
+                   WHEN f.mount_source_id IS NOT NULL THEN f.mount_source_id
+                   WHEN f.storage_id IS NOT NULL THEN f.storage_id
+                   ELSE r.source_id
+               END
+        FROM folders f
+        JOIN resolved r ON f.parent_id = r.id
+    )
+`;
+
+/**
+ * 每个源的实际占用（只算未删除、未进回收站的文件；版本历史不计入，与全局配额口径一致）。
+ * @returns {Map<string, {bytes:number, files:number}>}
+ */
+export async function getSourceUsage(db, fallbackStorageId = null) {
+    const rows = await db.all(
+        `${FOLDER_SOURCE_CTE}
+         SELECT COALESCE(fi.storage_id, r.source_id, ?) AS source_id,
+                COUNT(*) AS files,
+                COALESCE(SUM(fi.size), 0) AS bytes
+         FROM files fi
+         JOIN resolved r ON fi.folder_id = r.id
+         WHERE fi.is_deleted = 0 AND fi.deleted_at IS NULL
+         GROUP BY COALESCE(fi.storage_id, r.source_id, ?)`,
+        // 占位符顺序：CTE 1 个 + SELECT 1 个 + GROUP BY 1 个
+        [fallbackStorageId, fallbackStorageId, fallbackStorageId]
+    );
+    const usage = new Map();
+    for (const row of rows) {
+        usage.set(row.source_id, { bytes: Number(row.bytes) || 0, files: Number(row.files) || 0 });
+    }
+    return usage;
+}
+
+/** 单个源的实际占用 */
+export async function getSingleSourceUsage(db, sourceId, fallbackStorageId = sourceId) {
+    // 占位符顺序：CTE 里 1 个（根目录回落默认源）+ WHERE 里 3 个
+    // 归属优先级：文件自己记录的 storage_id > 所在目录解析出的源 > 默认源
+    const row = await db.get(
+        `${FOLDER_SOURCE_CTE}
+         SELECT COUNT(*) AS files, COALESCE(SUM(fi.size), 0) AS bytes
+         FROM files fi
+         JOIN resolved r ON fi.folder_id = r.id
+         WHERE fi.is_deleted = 0 AND fi.deleted_at IS NULL
+           AND COALESCE(fi.storage_id, r.source_id, ?) = ?`,
+        [fallbackStorageId, fallbackStorageId, sourceId]
+    );
+    return { bytes: Number(row?.bytes) || 0, files: Number(row?.files) || 0 };
+}
+
+/**
+ * 源级配额检查：quotaBytes 为空/0 表示不限。
+ * @returns {{allowed:boolean, used:number, max:number}}
+ */
+export async function checkSourceQuota(db, sourceId, incomingBytes, quotaBytes, fallbackStorageId = sourceId) {
+    const max = Number(quotaBytes) || 0;
+    if (max <= 0) return { allowed: true, used: 0, max: 0 };
+    if (incomingBytes <= 0) return { allowed: true, used: 0, max };
+    const { bytes } = await getSingleSourceUsage(db, sourceId, fallbackStorageId);
+    return { allowed: bytes + incomingBytes <= max, used: bytes, max };
+}
+
 export async function listAllUsersWithQuota(db) {
     const sql = `SELECT id, username, is_admin, max_storage_bytes FROM users ORDER BY is_admin DESC, username ASC`;
     const users = await db.all(sql);

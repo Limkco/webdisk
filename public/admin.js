@@ -2,16 +2,8 @@
         loadSettings();
     });
 
-    const storageSelect = document.getElementById('storageModeSelect');
-    const webdavSection = document.getElementById('webdavSection');
-    const s3Section = document.getElementById('s3Section');
-    const telegramSection = document.getElementById('telegramSection');
-    const currentModeLabel = document.getElementById('currentModeLabel');
-
     // 存储当前用户列表数据，用于切换选择时自动填充配额
     let cachedUsers = [];
-
-    storageSelect.addEventListener('change', updateUI);
 
     // 监听用户选择变化，自动填入当前配额
     document.getElementById('quotaUserSelect').addEventListener('change', function() {
@@ -24,15 +16,6 @@
         }
     });
 
-    function updateUI() {
-        const mode = storageSelect.value;
-        webdavSection.style.display = mode === 'webdav' ? 'block' : 'none';
-        s3Section.style.display = mode === 's3' ? 'block' : 'none';
-        telegramSection.style.display = mode === 'telegram' ? 'block' : 'none';
-        const r2Hint = document.getElementById('r2Hint');
-        if (r2Hint) r2Hint.style.display = mode === 'r2' ? 'block' : 'none';
-    }
-
     function showMsg(text, type = 'success') {
         const el = document.getElementById('statusMsg');
         el.textContent = text;
@@ -41,76 +24,15 @@
         setTimeout(() => el.style.display = 'none', 3000);
     }
 
-    function getModeName(mode) {
-        const map = {
-            's3': 'S3 兼容存储',
-            'webdav': 'WebDAV',
-            'telegram': 'Telegram Bot',
-            'r2': 'Cloudflare R2'
-        };
-        return map[mode] || '未知';
-    }
-
     async function loadSettings() {
         try {
-            // 加载当前存储模式
-            try {
-                const res = await axios.get('/api/admin/storage-mode');
-                const mode = res.data.mode;
-                const r2Option = document.getElementById('r2Option');
-                if (r2Option) {
-                    r2Option.disabled = !res.data.r2Bound;
-                    r2Option.textContent = res.data.r2Bound ? 'Cloudflare R2' : 'Cloudflare R2 (未绑定 R2 存储桶)';
-                }
-                if (mode) {
-                    storageSelect.value = mode;
-                    currentModeLabel.textContent = `(当前: ${getModeName(mode)})`;
-                    updateUI();
-                }
-            } catch(e) {}
-
-            // 加载 S3 配置
-            try {
-                const res = await axios.get('/api/admin/s3');
-                const s3 = res.data.s3 || {};
-                document.getElementById('s3Endpoint').value = s3.endpoint || '';
-                document.getElementById('s3Region').value = s3.region || '';
-                document.getElementById('s3Bucket').value = s3.bucketName || '';
-                document.getElementById('s3AccessKey').value = s3.accessKeyId || '';
-                document.getElementById('s3PublicUrl').value = s3.publicUrl || '';
-                const s3Secret = document.getElementById('s3SecretKey');
-                s3Secret.value = '';
-                s3Secret.placeholder = s3.hasSecretAccessKey ? '已保存，留空则保持不变' : '';
-            } catch(e) {}
-
-            // 加载 WebDAV 配置
-            try {
-                const res = await axios.get('/api/admin/webdav');
-                let dav = res.data;
-                if(Array.isArray(dav)) dav = dav[0] || {};
-                document.getElementById('webdavEndpoint').value = dav.endpoint || '';
-                document.getElementById('webdavUser').value = dav.username || '';
-                const davPass = document.getElementById('webdavPass');
-                davPass.value = '';
-                davPass.placeholder = dav.hasPassword ? '已保存，留空则保持不变' : '可选';
-            } catch(e) {}
-
-            // [新增] 加载 Telegram 配置
-            try {
-                const res = await axios.get('/api/admin/telegram');
-                const tg = res.data || {};
-                const tgToken = document.getElementById('tgBotToken');
-                tgToken.value = '';
-                tgToken.dataset.hasValue = tg.hasBotToken ? '1' : '0';
-                tgToken.placeholder = tg.hasBotToken ? '已保存，留空则保持不变' : '';
-                document.getElementById('tgChatId').value = tg.chatId || '';
-            } catch(e) {}
+            // 存储源列表（唯一的存储配置入口，见 admin-tier2.js）
+            if (typeof loadStorageSources === 'function') loadStorageSources();
 
             // 加载用户列表
             await loadUsers();
 
             // 第二梯队功能
-            if (typeof loadStorageSources === 'function') { loadStorageSources(); loadStorageModeSummary(); }
             if (typeof loadRecordingSwitches === 'function') loadRecordingSwitches();
             if (typeof loadRegistrationSwitch === 'function') loadRegistrationSwitch();
             loadInvites();
@@ -120,63 +42,6 @@
         } catch (e) {
             console.error(e);
             showMsg('加载部分配置失败，请检查控制台', 'error');
-        }
-    }
-
-    async function saveStorageMode() {
-        const mode = storageSelect.value;
-        if (!mode) return showMsg('请选择一个存储模式', 'error');
-        try {
-            await axios.post('/api/admin/storage-mode', { mode });
-            showMsg('存储模式已切换为: ' + mode);
-            
-            // 更新显示的标签
-            currentModeLabel.textContent = `(当前: ${getModeName(mode)})`;
-            updateUI();
-        } catch (e) { showMsg('保存失败', 'error'); }
-    }
-
-    async function saveWebDAV() {
-        const config = {
-            endpoint: document.getElementById('webdavEndpoint').value.trim(),
-            username: document.getElementById('webdavUser').value.trim(),
-            password: document.getElementById('webdavPass').value.trim()
-        };
-        if(!config.endpoint) return showMsg('Endpoint 必填', 'error');
-        try {
-            await axios.post('/api/admin/webdav', config);
-            showMsg('WebDAV 配置已保存');
-        } catch (e) { showMsg('保存失败', 'error'); }
-    }
-
-    async function saveS3() {
-        const config = {
-            endpoint: document.getElementById('s3Endpoint').value.trim(),
-            region: document.getElementById('s3Region').value.trim(),
-            bucketName: document.getElementById('s3Bucket').value.trim(),
-            accessKeyId: document.getElementById('s3AccessKey').value.trim(),
-            secretAccessKey: document.getElementById('s3SecretKey').value.trim(),
-            publicUrl: document.getElementById('s3PublicUrl').value.trim()
-        };
-        try {
-            await axios.post('/api/admin/s3', config);
-            showMsg('S3 配置已保存');
-        } catch (e) { showMsg('保存失败', 'error'); }
-    }
-
-    async function saveTelegram() {
-        const config = {
-            botToken: document.getElementById('tgBotToken').value.trim(),
-            chatId: document.getElementById('tgChatId').value.trim()
-        };
-        const hasSavedToken = document.getElementById('tgBotToken').dataset.hasValue === '1';
-        if((!config.botToken && !hasSavedToken) || !config.chatId) return showMsg('Bot Token 和 Chat ID 必填', 'error');
-        
-        try {
-            await axios.post('/api/admin/telegram', config);
-            showMsg('Telegram 配置已保存');
-        } catch (e) { 
-            showMsg('保存失败: ' + (e.response?.data?.message || e.message), 'error'); 
         }
     }
 

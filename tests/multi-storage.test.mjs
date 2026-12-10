@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createTestApp, startFakeWebDAV } from './helpers/test-app.mjs';
+import { startFakeS3 } from './helpers/fake-s3.mjs';
 import { listStorages, defaultStorageId, resolveStorageIdForFolder, STORAGE_MODES } from '../src/storage/index.js';
 
 // 多存储源：同时挂载多个存储后端，并按目录挂载。
@@ -329,4 +330,178 @@ test('单源（老配置）下移动完全不受影响', async (t) => {
 
     const res = await move(app, { files: [fileId], targetFolderId: app.encryptId(target), conflictMode: 'rename' });
     assert.equal(res.success, true, JSON.stringify(res));
+});
+
+// ---------------------------------------------------------------------------
+// 多种类型共存：同一份配置里可以同时有 S3 和 WebDAV 两个源，
+// 直传必须写到「目录所属的那个源」而不是默认源。
+// ---------------------------------------------------------------------------
+
+test('同时挂载 S3 和 WebDAV：各自的目录分别读写，互不干扰', async (t) => {
+    const dav = await startFakeWebDAV();
+    const s3 = await startFakeS3();
+    t.after(() => { dav.server.close(); s3.server.close(); });
+
+    const app = await createTestApp({ config: {
+        storages: [
+            { id: 'src-s3', type: 's3', name: '主 S3', enabled: true, config: { endpoint: s3.endpoint, bucketName: 'bucket', region: 'auto', accessKeyId: 'AK', secretAccessKey: 'SK' } },
+            { id: 'src-dav', type: 'webdav', name: '家里 NAS', enabled: true, config: { endpoint: dav.endpoint } }
+        ],
+        defaultStorageId: 'src-s3'
+    } });
+    t.after(() => app.d1.close());
+    const rootId = app.accounts.tester.rootId;
+
+    // 两个不同类型的目录
+    const onDav = (await mkFolder(app, '在DAV', rootId, 'src-dav')).folder.id;
+    const onS3 = (await mkFolder(app, '在S3', rootId, 'src-s3')).folder.id;
+
+    // 小文件（代理上传）分别落到各自的源
+    const upTo = (folderId, name, content) => app.request(
+        `/upload?folderId=${encodeURIComponent(app.encryptId(folderId))}&conflictMode=rename`,
+        { method: 'POST', body: (() => { const f = new FormData(); f.append('files', new File([content], name), name); return f; })() }
+    );
+    assert.equal((await upTo(onDav, 'dav.txt', 'to dav')).status, 200);
+    assert.equal((await upTo(onS3, 's3.txt', 'to s3')).status, 200);
+    assert.equal((await upTo(rootId, 'root.txt', 'to default')).status, 200);
+
+    const rows = app.d1.query(`SELECT fileName, storage_id, storage_type FROM files ORDER BY fileName`);
+    const byName = Object.fromEntries(rows.map(r => [r.fileName, r]));
+    assert.equal(byName['dav.txt'].storage_id, 'src-dav');
+    assert.equal(byName['dav.txt'].storage_type, 'webdav');
+    assert.equal(byName['s3.txt'].storage_id, 'src-s3');
+    assert.equal(byName['s3.txt'].storage_type, 's3');
+    assert.equal(byName['root.txt'].storage_id, 'src-s3', '根目录没指定源时用默认源');
+
+    // 对象确实在对应的后端上
+    assert.equal(dav.objects.size, 1, 'WebDAV 上应有 1 个对象');
+    assert.equal(s3.objects.size, 2, 'S3 上应有 2 个对象（s3.txt + root.txt）');
+
+    // 两个文件都能读回来
+    const davId = app.d1.query(`SELECT CAST(message_id AS TEXT) AS id FROM files WHERE fileName = 'dav.txt'`)[0].id;
+    const s3Id = app.d1.query(`SELECT CAST(message_id AS TEXT) AS id FROM files WHERE fileName = 's3.txt'`)[0].id;
+    assert.equal(await (await app.request(`/download/proxy/${davId}`)).text(), 'to dav');
+    assert.equal(await (await app.request(`/download/proxy/${s3Id}`)).text(), 'to s3');
+
+    // 用量按源分开统计
+    const list = await (await app.request('/api/admin/storages')).json();
+    const usage = Object.fromEntries(list.storages.map(s => [s.id, s.usage]));
+    assert.equal(usage['src-dav'].files, 1);
+    assert.equal(usage['src-dav'].bytes, 'to dav'.length);
+    assert.equal(usage['src-s3'].files, 2);
+});
+
+test('直传跟随目录所属的源，而不是默认源', async (t) => {
+    const s3 = await startFakeS3();
+    const dav = await startFakeWebDAV();
+    t.after(() => { s3.server.close(); dav.server.close(); });
+
+    const app = await createTestApp({ config: {
+        storages: [
+            { id: 'src-s3', type: 's3', name: '主 S3', enabled: true, config: { endpoint: s3.endpoint, bucketName: 'bucket', region: 'auto', accessKeyId: 'AK', secretAccessKey: 'SK' } },
+            { id: 'src-dav', type: 'webdav', name: 'NAS', enabled: true, config: { endpoint: dav.endpoint } }
+        ],
+        defaultStorageId: 'src-dav'   // 默认源是 WebDAV
+    } });
+    t.after(() => app.d1.close());
+    const rootId = app.accounts.tester.rootId;
+
+    // 目录属于 S3，但默认源是 WebDAV
+    const onS3 = (await mkFolder(app, '在S3', rootId, 'src-s3')).folder.id;
+    const presign = await app.json('/api/upload/presign', {
+        folderId: app.encryptId(onS3),
+        fileName: 'big.bin',
+        size: 11,
+        contentType: 'application/octet-stream'
+    });
+    assert.equal(presign.status, 200, JSON.stringify(await presign.clone().json().catch(() => ({}))));
+    const ticket = await presign.json();
+    assert.equal(ticket.supported, true);
+
+    // 浏览器直传，然后完成登记
+    assert.equal((await fetch(ticket.url, { method: 'PUT', body: 'hello world' })).status, 200);
+    assert.ok(s3.objects.has(ticket.key), '对象必须落在目录所属的 S3 源，而不是默认的 WebDAV 源');
+    assert.equal(dav.objects.size, 0, '默认源上不应出现对象');
+
+    const complete = await app.json('/api/upload/complete', {
+        folderId: app.encryptId(onS3),
+        key: ticket.key,
+        ticket: ticket.ticket,
+        name: ticket.name,
+        contentType: 'application/octet-stream'
+    });
+    assert.equal(complete.status, 200);
+
+    // 记录必须指向真正的源，否则换默认源后就再也读不到了
+    const row = app.d1.query(`SELECT storage_id, storage_type FROM files WHERE fileName = 'big.bin'`)[0];
+    assert.equal(row.storage_id, 'src-s3');
+    assert.equal(row.storage_type, 's3');
+
+    const id = app.d1.query(`SELECT CAST(message_id AS TEXT) AS id FROM files WHERE fileName = 'big.bin'`)[0].id;
+    assert.equal(await (await app.request(`/download/proxy/${id}`)).text(), 'hello world');
+});
+
+test('目录所在源不支持直传时明确告知，让前端回退到代理上传', async (t) => {
+    const s3 = await startFakeS3();
+    const dav = await startFakeWebDAV();
+    t.after(() => { s3.server.close(); dav.server.close(); });
+
+    const app = await createTestApp({ config: {
+        storages: [
+            { id: 'src-s3', type: 's3', name: '主 S3', enabled: true, config: { endpoint: s3.endpoint, bucketName: 'bucket', region: 'auto', accessKeyId: 'AK', secretAccessKey: 'SK' } },
+            { id: 'src-dav', type: 'webdav', name: 'NAS', enabled: true, config: { endpoint: dav.endpoint } }
+        ],
+        defaultStorageId: 'src-s3'   // 默认源是 S3，但目录属于 WebDAV
+    } });
+    t.after(() => app.d1.close());
+
+    const onDav = (await mkFolder(app, '在DAV', app.accounts.tester.rootId, 'src-dav')).folder.id;
+    const res = await app.json('/api/upload/presign', {
+        folderId: app.encryptId(onDav),
+        fileName: 'big.bin',
+        size: 11
+    });
+    assert.equal(res.status, 400);
+    const body = await res.json();
+    assert.equal(body.supported, false, '必须明确标记不支持直传，前端才会回退');
+    assert.match(body.message, /不支持直传/);
+    assert.equal(s3.objects.size, 0, '不能把对象悄悄写到默认源');
+});
+
+test('存储源连接测试：按类型测试尚未保存的配置，也支持测试已保存的源', async (t) => {
+    const s3 = await startFakeS3();
+    const dav = await startFakeWebDAV();
+    t.after(() => { s3.server.close(); dav.server.close(); });
+
+    const app = await createTestApp({ config: {
+        storages: [
+            { id: 'src-s3', type: 's3', name: '主 S3', enabled: true, config: { endpoint: s3.endpoint, bucketName: 'bucket', region: 'auto', accessKeyId: 'AK', secretAccessKey: 'SK' } },
+            { id: 'src-dav', type: 'webdav', name: 'NAS', enabled: true, config: { endpoint: dav.endpoint } }
+        ],
+        defaultStorageId: 'src-s3'
+    } });
+    t.after(() => app.d1.close());
+
+    // 测已保存的源
+    const byId = await app.json('/api/admin/storage-test', { id: 'src-dav' });
+    assert.equal(byId.status, 200);
+    assert.match((await byId.json()).message, /WebDAV/);
+
+    // 测表单里还没保存的内容
+    const byType = await app.json('/api/admin/storage-test', {
+        type: 'webdav',
+        config: { endpoint: dav.endpoint }
+    });
+    assert.equal(byType.status, 200);
+
+    // 同一个后台里，另一个类型也能测（这正是「同时挂多种类型」的关键）
+    const s3Test = await app.json('/api/admin/storage-test', {
+        type: 's3',
+        config: { endpoint: s3.endpoint, bucketName: 'bucket', region: 'auto', accessKeyId: 'AK', secretAccessKey: 'SK' }
+    });
+    assert.equal(s3Test.status, 200);
+
+    // 填错地址要报错，而不是假装成功
+    const bad = await app.json('/api/admin/storage-test', { type: 'webdav', config: { endpoint: 'http://127.0.0.1:1/' } });
+    assert.equal(bad.status, 400);
 });

@@ -156,9 +156,21 @@
                     .join('');
             }
             if (!tbody) return;
+            const addDetails = document.getElementById('addStorageDetails');
             if (storageSources.length === 0) {
-                tbody.innerHTML = '<tr><td colspan="4" style="color:#999;">还没有配置多存储源。当前使用上面的「存储模式设置」单后端模式。</td></tr>';
+                // 一个源都没有时，直接把添加表单展开，别让人在空表里找入口
+                if (addDetails) addDetails.open = true;
+                tbody.innerHTML = '<tr><td colspan="5" style="color:#999;">还没有存储源。点下面的「+ 添加存储源」，选一个类型（S3 / WebDAV / Telegram / R2）并填参数。</td></tr>';
                 return;
+            }
+            const byId = new Map(storageSources.map(s => [s.id, s]));
+            const orphans = (res.data.orphanUsage || [])
+                .map(o => `<div style="color:#856404;">· ${esc(byId.get(o.id) ? byId.get(o.id).name : o.id)}（已删除的源）：${formatSize(o.bytes)} / ${o.files} 个文件</div>`)
+                .join('');
+            if (orphans) {
+                tbody.dataset.orphans = '1';
+                const hint = document.getElementById('storageOrphanHint');
+                if (hint) hint.innerHTML = orphans;
             }
             tbody.innerHTML = storageSources.map(s => `
                 <tr>
@@ -169,15 +181,38 @@
                         ? '<span style="color:#28a745;">启用</span>'
                         : '<span style="color:#999;">停用</span>'}
                         ${s.hasSecret ? '' : '<br><span style="font-size:0.75rem;color:#dc3545;">缺少密钥</span>'}</td>
+                    <td style="font-size:0.85rem; min-width:180px;">${renderSourceUsage(s)}</td>
                     <td style="font-size:0.85rem; white-space:nowrap;">
                         ${s.id === defaultId ? '' : `<button class="btn btn-sm" data-storage-default="${esc(s.id)}">设为默认</button> `}
+                        <button class="btn btn-sm" data-storage-edit="${esc(s.id)}">编辑</button>
+                        <button class="btn btn-sm" data-storage-test="${esc(s.id)}">测试</button>
                         <button class="btn btn-sm" data-storage-toggle="${esc(s.id)}" data-enabled="${s.enabled ? '0' : '1'}">${s.enabled ? '停用' : '启用'}</button>
                         <button class="btn btn-sm danger-btn" data-storage-delete="${esc(s.id)}">删除</button>
                     </td>
                 </tr>`).join('');
         } catch (e) {
-            if (tbody) tbody.innerHTML = `<tr><td colspan="4" style="color:#dc3545;">加载失败：${esc(e.response?.data?.message || e.message)}</td></tr>`;
+            if (tbody) tbody.innerHTML = `<tr><td colspan="5" style="color:#dc3545;">加载失败：${esc(e.response?.data?.message || e.message)}</td></tr>`;
         }
+    }
+
+    // 每个源的「记录占用」：实时统计，只算未删除且不在回收站的文件
+    // （版本历史与回收站不计入，所以这里不叫「已用空间」）
+    function renderSourceUsage(s) {
+        const usage = s.usage || { bytes: 0, files: 0, percent: null };
+        const used = formatSize(usage.bytes || 0);
+        if (!s.quotaBytes) {
+            return `<div>${used}</div>
+                <div style="font-size:0.75rem;color:#999;">${usage.files || 0} 个文件 · 不限容量</div>`;
+        }
+        const percent = usage.percent == null ? 0 : usage.percent;
+        const shown = Math.min(100, Math.max(0, percent));
+        const color = percent > 95 ? '#dc3545' : (percent > 80 ? '#ffc107' : '#28a745');
+        return `<div>${used} / ${formatSize(s.quotaBytes)}</div>
+            <div style="height:7px;background:#eee;border-radius:4px;overflow:hidden;margin:3px 0;">
+                <div style="height:100%;width:${shown.toFixed(1)}%;background:${color};"></div>
+            </div>
+            <div style="font-size:0.75rem;color:${percent > 95 ? '#dc3545' : '#999'};">
+                ${percent.toFixed(1)}% · ${usage.files || 0} 个文件</div>`;
     }
 
     function onNewStorageTypeChange() {
@@ -209,17 +244,122 @@
         return {};
     }
 
+    // ---------------------------------------------------------------------
+    // 添加 / 编辑共用一个表单。editingStorageId 为空 = 新增，否则是编辑该源。
+    // ---------------------------------------------------------------------
+    let editingStorageId = '';
+
+    function setStorageField(id, value) {
+        const el = document.getElementById(id);
+        if (el) el.value = value ?? '';
+    }
+
+    function fillNewStorageForm(source) {
+        // 类型 + 参数
+        setStorageField('newStorageType', source ? source.type : 'webdav');
+        setStorageField('newStorageName', source ? source.name : '');
+        setStorageField('newStorageQuota', source && source.quotaBytes ? String(source.quotaBytes) : '');
+        const cfg = (source && source.config) || {};
+        setStorageField('newStorageWebdavEndpoint', cfg.endpoint);
+        setStorageField('newStorageWebdavUser', cfg.username);
+        setStorageField('newStorageWebdavPass', '');
+        setStorageField('newStorageS3Endpoint', cfg.endpoint);
+        setStorageField('newStorageS3Bucket', cfg.bucketName);
+        setStorageField('newStorageS3Region', cfg.region);
+        setStorageField('newStorageS3Key', cfg.accessKeyId);
+        setStorageField('newStorageS3Secret', '');
+        setStorageField('newStorageTgToken', '');
+        setStorageField('newStorageTgChat', cfg.chatId);
+
+        // 密码留空 = 保持原值，用 placeholder 说明
+        const pass = document.getElementById('newStorageWebdavPass');
+        if (pass) pass.placeholder = source && source.hasSecret ? '已保存，留空则保持不变' : '';
+        const secret = document.getElementById('newStorageS3Secret');
+        if (secret) secret.placeholder = source && source.hasSecret ? '已保存，留空则保持不变' : '';
+        const token = document.getElementById('newStorageTgToken');
+        if (token) token.placeholder = source && source.hasSecret ? '已保存，留空则保持不变' : '';
+
+        onNewStorageTypeChange();
+    }
+
+    function resetNewStorageForm() {
+        editingStorageId = '';
+        fillNewStorageForm(null);
+        const btn = document.getElementById('submitStorageSourceBtn');
+        if (btn) btn.innerHTML = '<i class="fas fa-plus"></i> 添加存储源';
+        const cancel = document.getElementById('cancelStorageEditBtn');
+        if (cancel) cancel.style.display = 'none';
+    }
+
+    function editStorageSource(id) {
+        const source = storageSources.find(s => s.id === id);
+        if (!source) return;
+        editingStorageId = id;
+        fillNewStorageForm(source);
+        const btn = document.getElementById('submitStorageSourceBtn');
+        if (btn) btn.innerHTML = '<i class="fas fa-save"></i> 保存修改';
+        const cancel = document.getElementById('cancelStorageEditBtn');
+        if (cancel) cancel.style.display = '';
+        const details = document.getElementById('addStorageDetails');
+        if (details) details.open = true;
+        const nameInput = document.getElementById('newStorageName');
+        if (nameInput) nameInput.focus();
+    }
+
     async function addStorageSource() {
         const type = document.getElementById('newStorageType')?.value;
         const name = document.getElementById('newStorageName')?.value?.trim();
+        const quotaRaw = document.getElementById('newStorageQuota')?.value?.trim() || '';
+        const payload = { type, name, config: collectNewStorageConfig(type), quotaBytes: quotaRaw };
+        if (editingStorageId) payload.id = editingStorageId;
+
         try {
-            const res = await axios.post('/api/admin/storages', { type, name, config: collectNewStorageConfig(type) });
-            showMsg(`已添加存储源${name ? '「' + name + '」' : ''}`);
+            const res = await axios.post('/api/admin/storages', payload);
+            const isEdit = !!editingStorageId;
+            showMsg(isEdit
+                ? `已保存${name ? '「' + name + '」' : ''}`
+                : `已添加存储源${name ? '「' + name + '」' : ''}`);
+            resetNewStorageForm();
             await loadStorageSources();
-            await loadStorageModeSummary();
+            const details = document.getElementById('addStorageDetails');
+            if (details && !isEdit) details.open = false;
             return res.data;
         } catch (e) {
-            showMsg('添加失败: ' + (e.response?.data?.message || e.message), 'error');
+            showMsg((editingStorageId ? '保存失败: ' : '添加失败: ') + (e.response?.data?.message || e.message), 'error');
+        }
+    }
+
+    // 测试表单里当前填的内容（还没保存也可以测）
+    async function testNewStorageSource() {
+        const type = document.getElementById('newStorageType')?.value;
+        const config = collectNewStorageConfig(type);
+        // 编辑时密钥留空表示「保持原值」，让后端用已保存的那个去测
+        const payload = { type, config };
+        if (editingStorageId) {
+            payload.id = editingStorageId;
+            payload.config = config;
+        }
+        showMsg('正在测试连接…');
+        try {
+            const res = await axios.post('/api/admin/storage-test', payload);
+            showMsg(`${res.data.message}（${res.data.latencyMs} ms）`);
+        } catch (e) {
+            showMsg('连接失败: ' + (e.response?.data?.message || e.message), 'error');
+        }
+    }
+
+    function cancelStorageEdit() {
+        resetNewStorageForm();
+        showMsg('已取消编辑');
+    }
+
+    async function testStorageSource(id) {
+        showMsg('正在测试连接…');
+        try {
+            const res = await axios.post('/api/admin/storage-test', { id });
+            showMsg(`${res.data.message}（${res.data.latencyMs} ms）`);
+        } catch (e) {
+            showMsg('连接失败: ' + (e.response?.data?.message || e.message), 'error');
         }
     }
 
@@ -238,7 +378,6 @@
             await axios.post('/api/admin/storages/update', { setDefault: id });
             showMsg('已设为默认存储源');
             await loadStorageSources();
-            await loadStorageModeSummary();
         } catch (e) {
             showMsg(e.response?.data?.message || e.message, 'error');
         }
@@ -255,22 +394,15 @@
         }
     }
 
-    // 让上面的「存储模式设置」显示多源时的实际默认源
-    async function loadStorageModeSummary() {
-        try {
-            const res = await axios.get('/api/admin/storage-mode');
-            const label = document.getElementById('currentModeLabel');
-            if (label && res.data.activeStorageName) {
-                label.textContent = `(当前默认源: ${res.data.activeStorageName})`;
-            }
-        } catch (e) { /* 忽略 */ }
-    }
-
     // 点击源列表里的操作按钮（表格是动态渲染的，用委托）
     document.addEventListener('click', (e) => {
-        const target = e.target instanceof Element ? e.target.closest('[data-storage-default],[data-storage-toggle],[data-storage-delete]') : null;
+        const target = e.target instanceof Element
+            ? e.target.closest('[data-storage-default],[data-storage-toggle],[data-storage-delete],[data-storage-edit],[data-storage-test]')
+            : null;
         if (!target) return;
         if (target.dataset.storageDefault) return setDefaultStorageSource(target.dataset.storageDefault);
+        if (target.dataset.storageEdit) return editStorageSource(target.dataset.storageEdit);
+        if (target.dataset.storageTest) return testStorageSource(target.dataset.storageTest);
         if (target.dataset.storageToggle) return toggleStorageSource(target.dataset.storageToggle, target.dataset.enabled === '1');
         if (target.dataset.storageDelete) return deleteStorageSource(target.dataset.storageDelete);
     });
