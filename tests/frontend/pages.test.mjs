@@ -154,7 +154,8 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
             defaultStorageId: 'src-a',
             storages: [
                 { id: 'src-a', name: '源A', type: 'webdav', enabled: true, hasSecret: true, quotaBytes: 1000, usage: { bytes: 900, files: 3, percent: 90 } },
-                { id: 'src-b', name: '源B', type: 's3', enabled: true, hasSecret: true, quotaBytes: 0, usage: { bytes: 2048, files: 1, percent: null } }
+                { id: 'src-b', name: '源B', type: 's3', enabled: true, hasSecret: true, quotaBytes: 0, usage: { bytes: 2048, files: 1, percent: null } },
+                { id: 'src-disabled', name: '停用源', type: 'r2', enabled: false, hasSecret: true, quotaBytes: 0, usage: { bytes: 0, files: 0, percent: null } }
             ],
             orphanUsage: [{ id: 'gone', bytes: 4096, files: 2 }]
         } },
@@ -187,6 +188,10 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
     assert.ok(mountRow, '高级挂载字段应有独立行样式');
     assert.equal(mountRow.querySelectorAll('.form-group label').length, 3);
     assert.equal(window.getComputedStyle(mountRow.querySelector('.form-group label')).minHeight, '2.6em', '三列标签统一高度，保证输入框水平对齐');
+    const mountSourceSelect = document.getElementById('mountSourceId');
+    assert.equal(mountSourceSelect.tagName, 'SELECT', '高级挂载应通过列表选择存储源');
+    assert.deepEqual([...mountSourceSelect.options].map(option => option.value), ['', 'src-a', 'src-b'], '列表仅提供已启用的源，不要求手动输入 ID');
+    assert.equal(mountSourceSelect.disabled, false);
     assert.equal(document.querySelectorAll('#userList .user-list-item').length, 2);
     assert.equal(document.getElementById('reconcileUserSelect').options.length, 2);
     assert.equal(document.getElementById('metricsUserSelect').options.length, 3);
@@ -197,7 +202,7 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
 
     // 多存储源：按源展示「记录占用」+ 上限进度条（>80% 黄、>95% 红）
     const rows = [...document.querySelectorAll('#storageSourceList tr')];
-    assert.equal(rows.length, 2);
+    assert.equal(rows.length, 3, '停用源仍保留在源列表中便于管理');
     const rowA = rows.find(r => r.textContent.includes('源A'));
     assert.match(rowA.textContent, /900 B \/ 1000 B/, '有上限时显示 已用 / 上限');
     assert.match(rowA.textContent, /90\.0%/, '显示百分比');
@@ -210,9 +215,9 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
     assert.ok(!/NaN|undefined|null/.test(document.getElementById('storageSourceList').textContent), '不能出现 NaN/undefined/null');
     assert.match(document.getElementById('storageOrphanHint').textContent, /已删除的源/, '提示已删除源上的残留占用');
     // 每个源都要能单独「编辑」「测试」——这是多类型共存的关键入口
-    assert.equal(document.querySelectorAll('[data-storage-edit]').length, 2);
-    assert.equal(document.querySelectorAll('[data-storage-test]').length, 2);
-    assert.equal(document.querySelectorAll('[data-storage-toggle]').length, 2);
+    assert.equal(document.querySelectorAll('[data-storage-edit]').length, 3);
+    assert.equal(document.querySelectorAll('[data-storage-test]').length, 3);
+    assert.equal(document.querySelectorAll('[data-storage-toggle]').length, 3);
     assert.equal(document.querySelectorAll('[data-storage-quota]').length, 0, '上限已并入编辑表单，不再单列按钮');
     const editStyle = window.getComputedStyle(rowA.querySelector('[data-storage-edit]'));
     assert.equal(editStyle.color, 'rgb(55, 65, 81)', '编辑按钮不能白字白底');
