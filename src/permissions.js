@@ -6,13 +6,13 @@ export const USER_PERMISSION_DEFINITIONS = Object.freeze([
     { key: 'move', label: '移动', description: '移动文件和文件夹。' },
     { key: 'copy', label: '复制', description: '允许通过 WebDAV COPY 方法复制文件。' },
     { key: 'delete', label: '删除', description: '移入回收站、永久删除及清空回收站。' },
-    { key: 'webdavRead', label: 'WebDAV 读取', description: '通过 WebDAV 列出和读取文件。' },
-    { key: 'webdavManage', label: 'WebDAV 管理', description: '通过 WebDAV 上传、创建、移动、复制和删除。' },
+    { key: 'storageRead', label: '存储源读取', description: '允许通过网页、API 或 WebDAV 客户端读取所有类型存储源中的文件。' },
+    { key: 'storageManage', label: '存储源管理', description: '允许管理所有类型的存储源配置并执行文件写操作；具体操作仍受对应细分权限限制。' },
     { key: 'share', label: '分享', description: '创建分享链接。' }
 ]);
 
 export const DEFAULT_USER_PERMISSIONS = Object.freeze(
-    Object.fromEntries(USER_PERMISSION_DEFINITIONS.map(({ key }) => [key, true]))
+    Object.fromEntries(USER_PERMISSION_DEFINITIONS.map(({ key }) => [key, key !== 'storageManage']))
 );
 
 export function normalizeUserPermissions(value) {

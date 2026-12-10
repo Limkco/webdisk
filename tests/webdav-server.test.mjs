@@ -138,7 +138,7 @@ test('加密目录无法通过 WebDAV 访问；配额超限时 PUT 返回 507', 
 
     await app.db.run(
         'UPDATE users SET permissions = ? WHERE username = ?',
-        [JSON.stringify({ viewHidden: true, passwordBypass: false, write: true, rename: true, move: true, copy: true, delete: true, webdavRead: true, webdavManage: true, share: true }), 'tester']
+        [JSON.stringify({ viewHidden: true, passwordBypass: false, write: true, rename: true, move: true, copy: true, delete: true, storageRead: true, storageManage: true, share: true }), 'tester']
     );
     await app.json('/api/folder/create', { name: 'secret', parentId: app.encryptedRootId });
     const secretId = app.d1.query(`SELECT id FROM folders WHERE name = 'secret'`)[0].id;

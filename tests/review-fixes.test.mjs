@@ -82,7 +82,7 @@ test('管理员配额列表在用户很多时也分块查询用量', async (t) =
 test('标签列表不泄露加密目录中的标签名', async (t) => {
     const { app, idOf, userId } = await setup(t);
     await app.db.run('UPDATE users SET is_admin = 0, permissions = ? WHERE id = ?', [
-        JSON.stringify({ ...DEFAULT_USER_PERMISSIONS, passwordBypass: false }), userId
+        JSON.stringify({ ...DEFAULT_USER_PERMISSIONS, storageManage: true, passwordBypass: false }), userId
     ]);
     await app.upload([{ name: 'open.txt', content: 'o' }]);
 

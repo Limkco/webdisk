@@ -7,6 +7,7 @@ import worker from '../../src/worker.js';
 import { DEPLOY_VERSION } from '../../src/version.js';
 import { initCrypto, encrypt } from '../../src/crypto.js';
 import { invalidateConfigCache } from '../../src/config.js';
+import { DEFAULT_USER_PERMISSIONS } from '../../src/permissions.js';
 import { createSqliteD1 } from './sqlite-d1.mjs';
 
 export const SECRET = 'test-secret-0123456789';
@@ -251,9 +252,12 @@ export async function createTestApp({ config = {}, env = {}, users = null } = {}
     const accounts = {};
     for (const spec of seedUsers) {
         const hash = bcrypt.hashSync(spec.password || 'password123', 4);
+        // Most legacy integration fixtures exercise write paths, so they retain a writable role;
+        // pass DEFAULT_USER_PERMISSIONS explicitly when a test targets production defaults.
+        const testPermissions = spec.permissions ?? { ...DEFAULT_USER_PERMISSIONS, storageManage: true };
         await db.run(
-            `INSERT INTO users (username, password, is_admin, max_storage_bytes) VALUES (?, ?, ?, ?)`,
-            [spec.username, hash, spec.isAdmin ? 1 : 0, spec.quota ?? 1073741824]
+            `INSERT INTO users (username, password, is_admin, max_storage_bytes, permissions) VALUES (?, ?, ?, ?, ?)`,
+            [spec.username, hash, spec.isAdmin ? 1 : 0, spec.quota ?? 1073741824, JSON.stringify(testPermissions)]
         );
         const row = await db.get(`SELECT id FROM users WHERE username = ?`, [spec.username]);
         await db.run(`INSERT INTO folders (name, parent_id, user_id, is_deleted) VALUES ('/', NULL, ?, 0)`, [row.id]);

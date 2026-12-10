@@ -146,9 +146,10 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
     let bobIsDisabled = false;
     const bobPermissions = {
         viewHidden: true, passwordBypass: true, write: true, rename: true, move: true,
-        copy: true, delete: true, webdavRead: true, webdavManage: true, share: true
+        copy: true, delete: true, storageRead: true, storageManage: false, share: true
     };
     stubAxios(window, {
+        'GET /api/user/me': { data: { id: 1, username: 'admin', isAdmin: true, permissions: { storageRead: true, storageManage: true } } },
         'GET /api/admin/storage-mode': { data: { mode: 'webdav', available: ['s3', 'webdav', 'telegram', 'r2'], r2Bound: false, presignSupported: false } },
         'GET /api/admin/s3': { data: { s3: { endpoint: 'https://s3.example.com', region: 'auto', bucketName: 'b', accessKeyId: 'AK', hasSecretAccessKey: true } } },
         'GET /api/admin/webdav': { data: [{ endpoint: 'https://dav.example.com', username: 'u', hasPassword: true }] },
@@ -243,16 +244,19 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
     assert.match(document.getElementById('userPermissionPath').textContent, /路径：\/.*全局生效/);
     const permissionInputs = [...permissionModal.querySelectorAll('[data-user-permission]')];
     assert.equal(permissionInputs.length, 10, '仅展示当前已实现且可校验的权限项');
-    assert.ok(permissionInputs.every(input => input.checked), '未配置的旧用户权限默认勾选');
+    assert.ok(permissionInputs.filter(input => input.dataset.userPermission !== 'storageManage').every(input => input.checked),
+        '未配置的旧用户权限默认开放（读取默认开启）');
+    assert.equal(permissionModal.querySelector('[data-user-permission="storageManage"]').checked, false,
+        '存储源管理默认关闭，避免普通用户意外修改全局存储配置');
     permissionModal.querySelector('[data-user-permission="write"]').checked = false;
-    permissionModal.querySelector('[data-user-permission="webdavRead"]').checked = false;
+    permissionModal.querySelector('[data-user-permission="storageRead"]').checked = false;
     document.getElementById('userPermissionDisabled').checked = true;
     click(window, document.getElementById('saveUserPermissionsBtn'));
     await tick(30);
     const permissionCall = calls.find(call => call[0] === 'POST' && call[1] === '/api/admin/user-permissions');
     assert.equal(permissionCall[2].userId, '2');
     assert.equal(permissionCall[2].permissions.write, false);
-    assert.equal(permissionCall[2].permissions.webdavRead, false);
+    assert.equal(permissionCall[2].permissions.storageRead, false);
     assert.equal(permissionCall[2].permissions.delete, true);
     assert.equal(permissionCall[2].isDisabled, true);
     assert.ok(!permissionModal.classList.contains('open'), '保存后应关闭权限窗口');
@@ -468,11 +472,50 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
     assert.deepEqual(errors, []);
 });
 
+test('admin.html：存储源管理权限只开放存储区域，普通用户无权时拒绝进入', async () => {
+    const manager = boot('admin.html');
+    const managerCalls = [];
+    stubAxios(manager.window, {
+        'GET /api/user/me': { data: { id: 9, username: 'operator', isAdmin: false, permissions: { storageRead: true, storageManage: true } } },
+        'GET /api/admin/mount-folders': { data: { folders: [] } },
+        'GET /api/admin/storages': { data: { defaultStorageId: null, storages: [], orphanUsage: [] } }
+    }, managerCalls);
+    await tick(100);
+    manager.inline.forEach(code => manager.window.eval(code));
+    manager.document.dispatchEvent(new manager.window.Event('DOMContentLoaded'));
+    await tick(60);
+
+    const storageSection = manager.document.getElementById('multiStorageSection');
+    assert.equal(storageSection.hidden, false, '有存储源管理权限的普通用户可访问存储管理区');
+    assert.ok([...manager.document.querySelectorAll('.section')]
+        .filter(section => section !== storageSection).every(section => section.hidden),
+    '存储源管理者不能看到其他管理员功能');
+    assert.match(manager.document.querySelector('.admin-container h2').textContent, /存储源管理/);
+    assert.ok(!managerCalls.some(call => call[1].includes('/api/admin/users-with-quota')));
+    assert.deepEqual(manager.errors, []);
+
+    const viewer = boot('admin.html');
+    const viewerCalls = [];
+    stubAxios(viewer.window, {
+        'GET /api/user/me': { data: { id: 10, username: 'viewer', isAdmin: false, permissions: { storageRead: true, storageManage: false } } }
+    }, viewerCalls);
+    await tick(100);
+    viewer.inline.forEach(code => viewer.window.eval(code));
+    viewer.document.dispatchEvent(new viewer.window.Event('DOMContentLoaded'));
+    await tick(30);
+    assert.ok([...viewer.document.querySelectorAll('.section')].every(section => section.hidden),
+        '无存储源管理权限的普通用户看不到管理区');
+    assert.equal(viewer.document.querySelector('.admin-container h2').textContent, '权限不足');
+    assert.deepEqual(viewerCalls.map(call => call[1]), ['/api/user/me']);
+    assert.deepEqual(viewer.errors, []);
+});
+
 test('admin.html：添加存储源时能选不同类型，两种类型可以共存', async () => {
     const { window, document, inline, errors } = boot('admin.html');
     const calls = [];
     let created = [];
     stubAxios(window, {
+        'GET /api/user/me': { data: { id: 1, username: 'admin', isAdmin: true, permissions: { storageRead: true, storageManage: true } } },
         'GET /api/admin/storage-mode': { data: { mode: 'webdav', available: ['s3', 'webdav', 'telegram', 'r2'], r2Bound: false } },
         'GET /api/admin/storages': () => ({ data: { defaultStorageId: 'webdav-1', storages: created, orphanUsage: [] } }),
         'POST /api/admin/storages': (url) => ({ data: { success: true, id: 'new' } }),
@@ -555,6 +598,7 @@ test('admin.html：添加存储源失败时显示后端原因，且不清空已�
     const { window, document, inline, errors } = boot('admin.html');
     const calls = [];
     stubAxios(window, {
+        'GET /api/user/me': { data: { id: 1, username: 'admin', isAdmin: true, permissions: { storageRead: true, storageManage: true } } },
         'GET /api/admin/storage-mode': { data: { mode: 'webdav', available: ['s3', 'webdav', 'telegram', 'r2'], r2Bound: false } },
         'GET /api/admin/storages': { data: { defaultStorageId: null, storages: [], orphanUsage: [] } },
         // 后端 400：桩没有 status 概念，直接抛一个 axios 形状的错误

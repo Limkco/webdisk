@@ -27,8 +27,26 @@
 
     async function loadSettings() {
         try {
+            const me = (await axios.get('/api/user/me')).data || {};
+            if (!me.isAdmin) {
+                if (me.permissions?.storageManage !== true) {
+                    document.querySelectorAll('.section').forEach(section => { section.hidden = true; });
+                    const title = document.querySelector('.admin-container h2');
+                    if (title) title.textContent = '权限不足';
+                    showMsg('需要“存储源管理”权限才能打开此页面', 'error');
+                    return;
+                }
+
+                document.body.dataset.storageManagerOnly = 'true';
+                document.querySelectorAll('.section:not(#multiStorageSection)').forEach(section => { section.hidden = true; });
+                const title = document.querySelector('.admin-container h2');
+                if (title) title.innerHTML = '<i class="fas fa-server"></i> 存储源管理';
+                if (typeof loadStorageSources === 'function') await loadStorageSources();
+                return;
+            }
+
             // 存储源列表（唯一的存储配置入口，见 admin-tier2.js）
-            if (typeof loadStorageSources === 'function') loadStorageSources();
+            if (typeof loadStorageSources === 'function') await loadStorageSources();
 
             // 加载用户列表
             await loadUsers();

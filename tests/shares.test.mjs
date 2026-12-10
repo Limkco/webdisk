@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
+import { DEFAULT_USER_PERMISSIONS } from '../src/permissions.js';
 import { createTestApp, startFakeWebDAV } from './helpers/test-app.mjs';
 
 // 第一梯队 ④：分享增强（多条链接、子目录浏览、访问/下载统计、下载次数上限、密码）
@@ -85,6 +86,29 @@ test('同一文件可以创建多条分享链接，各自独立统计与撤销',
     assert.deepEqual(await revokedAll.json(), { success: true, removed: 1 });
     assert.equal((await app.request('/api/shares')).status, 200);
     assert.deepEqual(await (await app.request('/api/shares')).json(), []);
+});
+
+test('撤销存储源读取权限后，已有公开分享链接也停止提供文件', async (t) => {
+    const { app, fileId } = await setup(t);
+    const permissions = { ...DEFAULT_USER_PERMISSIONS, storageManage: true };
+    await app.db.run('UPDATE users SET is_admin = 0, permissions = ? WHERE id = ?', [
+        JSON.stringify(permissions), app.accounts.tester.id
+    ]);
+    const share = await createShare(app, { itemType: 'file', itemId: fileId('root.txt') });
+
+    assert.equal((await app.anonymous(`/api/public/share/${share.token}`)).status, 200);
+    assert.equal((await app.anonymous(`/share/download/${share.token}`)).status, 200);
+
+    permissions.storageRead = false;
+    await app.db.run('UPDATE users SET permissions = ? WHERE id = ?', [
+        JSON.stringify(permissions), app.accounts.tester.id
+    ]);
+    assert.equal((await app.anonymous(`/api/public/share/${share.token}`)).status, 404,
+        'storageRead 关闭后不能通过分享 API 读取元数据');
+    assert.equal((await app.anonymous(`/share/preview/${share.token}`)).status, 404,
+        'storageRead 关闭后不能通过公开链接预览文件');
+    assert.equal((await app.anonymous(`/share/download/${share.token}`)).status, 404,
+        'storageRead 关闭后不能通过公开链接下载文件');
 });
 
 test('过期链接、已删除内容、加密目录都不可访问', async (t) => {

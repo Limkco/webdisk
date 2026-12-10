@@ -924,6 +924,34 @@ app.get('/share/view/:token', (c) => servePage(c, 'share.html'));
 // =================================================================================
 // 5. 认证中间件
 // =================================================================================
+const STORAGE_READ_API_ROUTES = Object.freeze([
+    ['GET', /^\/api\/folder\/[^/]+$/],
+    ['POST', /^\/api\/folder\/auth$/],
+    ['GET', /^\/api\/folders$/],
+    ['POST', /^\/api\/file\/check$/],
+    ['GET', /^\/download\/proxy\/[^/]+$/],
+    ['GET', /^\/api\/file\/preview\/[^/]+$/],
+    ['GET', /^\/api\/thumbnail\/[^/]+$/],
+    ['GET', /^\/api\/trash$/],
+    ['POST', /^\/api\/trash\/check$/],
+    ['GET', /^\/api\/search$/],
+    ['GET', /^\/api\/shares$/],
+    ['POST', /^\/api\/share\/create$/],
+    ['POST', /^\/api\/item\/meta$/],
+    ['GET', /^\/api\/items\/(?:starred|recent|tag)$/],
+    ['GET', /^\/api\/tags$/],
+    ['GET', /^\/api\/file\/versions$/],
+    ['GET', /^\/api\/file\/version\/download$/],
+    ['GET', /^\/api\/file\/presign\/[^/]+$/]
+]);
+
+const requiresStorageRead = (method, path) => {
+    const requestMethod = method.toUpperCase();
+    return STORAGE_READ_API_ROUTES.some(([routeMethod, pattern]) =>
+        (requestMethod === routeMethod || (requestMethod === 'HEAD' && routeMethod === 'GET')) && pattern.test(path)
+    );
+};
+
 const authMiddleware = async (c, next) => {
     const url = new URL(c.req.url);
     const path = url.pathname;
@@ -962,6 +990,9 @@ const authMiddleware = async (c, next) => {
         sessionId: session.id,
         sessionToken: token
     });
+    if (requiresStorageRead(c.req.method, path) && !hasUserPermission(c.get('user'), 'storageRead')) {
+        return c.json({ success: false, message: '当前账号没有存储源读取权限' }, 403);
+    }
     await next();
 };
 app.use('*', authMiddleware);
@@ -982,14 +1013,23 @@ const USER_PERMISSION_DENIAL_MESSAGES = Object.freeze({
     move: '当前账号没有移动权限',
     copy: '当前账号没有复制权限',
     delete: '当前账号没有删除权限',
-    webdavRead: '当前账号没有 WebDAV 读取权限',
-    webdavManage: '当前账号没有 WebDAV 管理权限',
+    storageRead: '当前账号没有存储源读取权限',
+    storageManage: '当前账号没有存储源管理权限',
     share: '当前账号没有创建分享的权限'
 });
+
+const STORAGE_MUTATION_PERMISSIONS = new Set(['write', 'rename', 'move', 'copy', 'delete']);
 
 function userHasPermission(c, permission) {
     return hasUserPermission(c.get('user'), permission);
 }
+
+const storageSourceManageMiddleware = async (c, next) => {
+    if (!userHasPermission(c, 'storageManage')) {
+        return c.json({ success: false, message: USER_PERMISSION_DENIAL_MESSAGES.storageManage }, 403);
+    }
+    await next();
+};
 
 function userFolderOptions(c) {
     return {
@@ -999,6 +1039,9 @@ function userFolderOptions(c) {
 }
 
 function requireUserPermission(c, permission) {
+    if (STORAGE_MUTATION_PERMISSIONS.has(permission) && !userHasPermission(c, 'storageManage')) {
+        return c.json({ success: false, message: USER_PERMISSION_DENIAL_MESSAGES.storageManage }, 403);
+    }
     if (userHasPermission(c, permission)) return null;
     return c.json({ success: false, message: USER_PERMISSION_DENIAL_MESSAGES[permission] || '权限不足' }, 403);
 }
@@ -1030,11 +1073,19 @@ function shareSummary(share) {
     };
 }
 
+async function shareOwnerCanRead(db, share) {
+    const owner = await db.get('SELECT is_admin, permissions FROM users WHERE id = ?', [share.user_id]);
+    return hasUserPermission(owner, 'storageRead');
+}
+
 // 解析 token → { db, share, item }；失效时返回 { error: Response }
 async function resolveShare(c, token) {
     const db = c.get('db');
     const share = await shares.getShare(db, token);
     if (!share) return { error: c.json({ success: false, message: '分享不存在或已过期' }, 404) };
+    if (!(await shareOwnerCanRead(db, share))) {
+        return { error: c.json({ success: false, message: '分享不存在或已过期' }, 404) };
+    }
     const item = await shares.getShareItem(db, share);
     if (!item) return { error: c.json({ success: false, message: '分享内容已被删除' }, 404) };
     return { db, share, item };
@@ -1142,6 +1193,7 @@ app.post('/api/public/share/:token/auth', async (c) => {
 
     const share = await shares.getShare(db, token);
     if (!share) return c.json({ success: false, message: '分享不存在或已过期' }, 404);
+    if (!(await shareOwnerCanRead(db, share))) return c.json({ success: false, message: '分享不存在或已过期' }, 404);
     if (!share.password) return c.json({ success: false, message: '该分享无需密码' }, 400);
 
     if (bcrypt.compareSync(password, share.password)) {
@@ -4542,7 +4594,7 @@ function publicStorageSource(source) {
     };
 }
 
-app.get('/api/admin/storages', adminMiddleware, async (c) => {
+app.get('/api/admin/storages', storageSourceManageMiddleware, async (c) => {
     const config = c.get('config') || {};
     const list = listStorages(config);
     const fallbackId = defaultStorageId(config);
@@ -4788,7 +4840,7 @@ async function releaseStorageMountReservation(db, sourceId, folderId, token) {
 }
 
 // 新增或修改一个源。id 不传即新建；传了就是修改（密文字段留空表示保持原值）。
-app.post('/api/admin/storages', adminMiddleware, async (c) => {
+app.post('/api/admin/storages', storageSourceManageMiddleware, async (c) => {
     const body = await c.req.json().catch(() => ({}));
     const config = c.get('config') || {};
     const manager = c.get('configManager');
@@ -4989,7 +5041,7 @@ async function countStorageUsageOutsideMounts(db, source, config) {
 }
 
 // 启用 / 停用 / 设为默认。停用前检查独立记录与全局挂载内容；force 仅跳过阻止，不改动数据。
-app.post('/api/admin/storages/update', adminMiddleware, async (c) => {
+app.post('/api/admin/storages/update', storageSourceManageMiddleware, async (c) => {
     const body = await c.req.json().catch(() => ({}));
     const config = c.get('config') || {};
     const manager = c.get('configManager');
@@ -5056,7 +5108,7 @@ app.post('/api/admin/storages/update', adminMiddleware, async (c) => {
     }
 });
 
-app.delete('/api/admin/storages/:id', adminMiddleware, async (c) => {
+app.delete('/api/admin/storages/:id', storageSourceManageMiddleware, async (c) => {
     const id = c.req.param('id');
     const config = c.get('config') || {};
     const manager = c.get('configManager');
@@ -5310,7 +5362,7 @@ app.get('/api/admin/mount-browser/:userId/:folderId', adminMiddleware, async (c)
 });
 
 // 高级挂载的目录选择器：列出当前用户的空目录，以及现有挂载点（供解除挂载）。
-app.get('/api/admin/mount-folders', adminMiddleware, async (c) => {
+app.get('/api/admin/mount-folders', storageSourceManageMiddleware, async (c) => {
     const db = c.get('db');
     const userId = c.get('user').id;
     const rows = await db.all(
@@ -5355,7 +5407,7 @@ app.get('/api/admin/mount-folders', adminMiddleware, async (c) => {
 });
 
 // 修改全局挂载入口在各用户目录树中的显示名称，不改变远端路径或对象。
-app.post('/api/admin/mount/rename', adminMiddleware, async (c) => {
+app.post('/api/admin/mount/rename', storageSourceManageMiddleware, async (c) => {
     const body = await c.req.json().catch(() => ({}));
     const folderId = parseInt(body.folderId, 10);
     const name = data.sanitizeName(body.name);
@@ -5390,7 +5442,7 @@ app.post('/api/admin/mount/rename', adminMiddleware, async (c) => {
 });
 
 // 目录级挂载：把这个目录变成某个源上某个路径的映射
-app.post('/api/admin/mount', adminMiddleware, async (c) => {
+app.post('/api/admin/mount', storageSourceManageMiddleware, async (c) => {
     const body = await c.req.json().catch(() => ({}));
     const db = c.get('db');
     const config = c.get('config') || {};
@@ -5545,7 +5597,7 @@ app.post('/api/admin/mount', adminMiddleware, async (c) => {
 });
 
 // 浏览某个源上的路径（用于挂载时挑目录）
-app.get('/api/admin/storages/:id/browse', adminMiddleware, async (c) => {
+app.get('/api/admin/storages/:id/browse', storageSourceManageMiddleware, async (c) => {
     const config = c.get('config') || {};
     const source = findStorage(config, c.req.param('id'));
     if (!source) return c.json({ success: false, message: '存储源不存在' }, 404);
@@ -5568,7 +5620,7 @@ app.get('/api/admin/storages/:id/browse', adminMiddleware, async (c) => {
 
 // 存储概览：只读。管理面板不再有「存储模式」这个概念（见 OpenList：只维护源列表），
 // 但旧部署的 storageMode / s3 / webdav / telegram 配置仍然会被识别成一个源，所以这里只报告状态。
-app.get('/api/admin/storage-mode', adminMiddleware, async (c) => {
+app.get('/api/admin/storage-mode', storageSourceManageMiddleware, async (c) => {
     const config = c.get('config') || {};
     const activeId = defaultStorageId(config);
     const active = activeId ? findStorage(config, activeId) : null;
@@ -5689,7 +5741,7 @@ app.post('/api/admin/registration', adminMiddleware, async (c) => {
     return c.json({ success: true, allowRegistration: body.allowRegistration });
 });
 
-app.post('/api/admin/storage-mode', adminMiddleware, async (c) => {
+app.post('/api/admin/storage-mode', storageSourceManageMiddleware, async (c) => {
     const body = await c.req.json().catch(() => ({}));
     const allowed = ['', ...STORAGE_MODES];
     if (!allowed.includes(body.mode)) {
@@ -5709,7 +5761,7 @@ app.post('/api/admin/storage-mode', adminMiddleware, async (c) => {
 //   3. { mode, s3/webdav/telegram } 旧调用方式，内部转成 2
 // 不依赖 listStorages 的「旧配置合成」逻辑：直接按类型构造临时源来测，
 // 这样即使 storageMode 为空、只有 s3/webdav 段，也能正常测试。
-app.post('/api/admin/storage-test', adminMiddleware, async (c) => {
+app.post('/api/admin/storage-test', storageSourceManageMiddleware, async (c) => {
     const body = await c.req.json().catch(() => ({}));
     const config = c.get('config') || {};
 
@@ -5806,7 +5858,7 @@ app.post('/api/admin/reconcile', adminMiddleware, async (c) => {
     }
 });
 
-app.get('/api/admin/webdav', adminMiddleware, async (c) => {
+app.get('/api/admin/webdav', storageSourceManageMiddleware, async (c) => {
     const config = await c.get('configManager').load();
     const webdav = config.webdav || {};
     return c.json([{
@@ -5816,7 +5868,7 @@ app.get('/api/admin/webdav', adminMiddleware, async (c) => {
     }]);
 });
 
-app.post('/api/admin/webdav', adminMiddleware, async (c) => {
+app.post('/api/admin/webdav', storageSourceManageMiddleware, async (c) => {
     let webdavConfig = await c.req.json().catch(() => ({}));
     if (Array.isArray(webdavConfig)) webdavConfig = webdavConfig[0] || {};
     if (typeof webdavConfig !== 'object' || webdavConfig === null) {
@@ -5829,7 +5881,7 @@ app.post('/api/admin/webdav', adminMiddleware, async (c) => {
     return c.json({ success: true });
 });
 
-app.get('/api/admin/s3', adminMiddleware, async (c) => {
+app.get('/api/admin/s3', storageSourceManageMiddleware, async (c) => {
     const config = await c.get('configManager').load();
     const s3 = config.s3 || {};
     return c.json({
@@ -5841,7 +5893,7 @@ app.get('/api/admin/s3', adminMiddleware, async (c) => {
     });
 });
 
-app.post('/api/admin/s3', adminMiddleware, async (c) => {
+app.post('/api/admin/s3', storageSourceManageMiddleware, async (c) => {
     const s3Config = await c.req.json().catch(() => ({}));
     if (typeof s3Config !== 'object' || s3Config === null) {
         return c.json({ success: false, message: '配置格式错误' }, 400);
@@ -5853,7 +5905,7 @@ app.post('/api/admin/s3', adminMiddleware, async (c) => {
     return c.json({ success: true });
 });
 
-app.get('/api/admin/telegram', adminMiddleware, async (c) => {
+app.get('/api/admin/telegram', storageSourceManageMiddleware, async (c) => {
     const config = await c.get('configManager').load();
     const telegram = config.telegram || {};
     return c.json({
@@ -5863,7 +5915,7 @@ app.get('/api/admin/telegram', adminMiddleware, async (c) => {
     });
 });
 
-app.post('/api/admin/telegram', adminMiddleware, async (c) => {
+app.post('/api/admin/telegram', storageSourceManageMiddleware, async (c) => {
     const telegramConfig = await c.req.json().catch(() => ({}));
     if (typeof telegramConfig !== 'object' || telegramConfig === null) {
         return c.json({ success: false, message: '配置格式错误' }, 400);
