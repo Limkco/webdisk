@@ -231,7 +231,7 @@ export async function listAllUsers(db) {
 }
 
 export async function deleteUser(db, userId) {
-    const sql = `DELETE FROM users WHERE id = ? AND is_admin = 0`;
+    const sql = `DELETE FROM users WHERE id = ? AND LOWER(username) != 'admin'`;
     const result = await db.run(sql, [userId]);
     return { success: true, changes: result.meta.changes };
 }
@@ -272,7 +272,6 @@ export async function deleteUserWithData(db, storage, userId, resolveStorage = n
     const user = await findUserById(db, userId);
     if (!user) throw new Error('用户不存在');
     if (String(user.username).toLowerCase() === 'admin') throw new Error('不能删除默认管理员账号');
-    if (user.is_admin) throw new Error('不能删除管理员账号');
 
     const ownedMountRoots = await db.all(`
         SELECT f.id FROM folders f
