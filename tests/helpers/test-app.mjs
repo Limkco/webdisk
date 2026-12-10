@@ -22,10 +22,15 @@ export function startFakeWebDAV() {
     const directories = new Set(['/']);
     const objectTypes = new Map();
     const requests = [];
+    const failures = new Map();
 
     const normalizePath = (value) => {
         const pathname = String(value || '/').split('?')[0].replace(/\/+$/, '') || '/';
         return pathname.startsWith('/') ? pathname : `/${pathname}`;
+    };
+    const failNext = (method, path, status = 503, body = '') => {
+        const key = `${String(method).toUpperCase()} ${normalizePath(path)}`;
+        failures.set(key, [...(failures.get(key) || []), { status, body }]);
     };
     const parentPath = (value) => {
         const path = normalizePath(value);
@@ -65,6 +70,16 @@ export function startFakeWebDAV() {
             const body = Buffer.concat(chunks);
             requests.push({ method: req.method, url: req.url, headers: req.headers, body });
             const path = normalizePath(req.url);
+            const failureKey = `${req.method} ${path}`;
+            const pendingFailures = failures.get(failureKey) || [];
+            if (pendingFailures.length) {
+                const failure = pendingFailures.shift();
+                if (pendingFailures.length) failures.set(failureKey, pendingFailures);
+                else failures.delete(failureKey);
+                res.writeHead(failure.status, failure.body ? { 'Content-Type': 'application/xml; charset=utf-8' } : {});
+                res.end(failure.body);
+                return;
+            }
 
             switch (req.method) {
                 case 'PROPFIND': {
@@ -205,7 +220,7 @@ export function startFakeWebDAV() {
     return new Promise((resolve) => {
         server.listen(0, '127.0.0.1', () => {
             const { port } = server.address();
-            resolve({ server, objects, directories, requests, endpoint: `http://127.0.0.1:${port}` });
+            resolve({ server, objects, directories, requests, failNext, endpoint: `http://127.0.0.1:${port}` });
         });
     });
 }

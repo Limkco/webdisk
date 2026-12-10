@@ -1,4 +1,5 @@
 import { encrypt, decrypt } from './crypto.js';
+import { normalizeMountPath, toSafeStorageKey } from './storage/keys.js';
 
 // [修复] 增加 tg_message_id 字段
 // storage_id：多存储源下对象实际所属的源（老数据为 NULL，读取时回落到 storage_type）
@@ -251,46 +252,61 @@ export async function collectFolderSubtreeIds(db, userId, rootFolderIds = []) {
     return collected;
 }
 
-// 删除用户及其全部数据（先清理存储对象，再删除数据库行）
+// 删除用户及其全部数据（先清理个人存储对象，再删除数据库行）。
+// 全局挂载中的镜像记录只删元数据，不能因此删除其他用户仍在使用的远端内容。
 export async function deleteUserWithData(db, storage, userId, resolveStorage = null) {
     const user = await findUserById(db, userId);
     if (!user) throw new Error('用户不存在');
     if (String(user.username).toLowerCase() === 'admin') throw new Error('不能删除默认管理员账号');
     if (user.is_admin) throw new Error('不能删除管理员账号');
 
+    const ownedMountRoots = await db.all(`
+        SELECT f.id FROM folders f
+        WHERE f.user_id = ? AND f.mount_source_id IS NOT NULL
+          AND NOT EXISTS (
+              SELECT 1 FROM mount_aliases ma
+              WHERE ma.alias_folder_id = f.id AND ma.user_id = f.user_id AND ma.mount_folder_id != f.id
+          )
+    `, [userId]);
+    const mappedMountRoots = await db.all(
+        `SELECT alias_folder_id AS id FROM mount_aliases WHERE user_id = ?
+         UNION SELECT id FROM folders WHERE user_id = ? AND mount_source_id IS NOT NULL`,
+        [userId, userId]
+    );
+    const globalFolderIds = await collectFolderSubtreeIds(db, userId, mappedMountRoots.map(row => row.id));
+
+    // 删除挂载拥有者账号会移除其他用户的挂载入口和镜像元数据，但保留远端对象。
+    // 先读取并清理该账号的私有对象；若存储删除失败，保留其挂载与数据库记录供重试。
     const files = await db.all(
         `SELECT ${SAFE_SELECT_MESSAGE_ID}, file_id, tg_message_id, thumb_file_id, storage_type, storage_id, folder_id FROM files WHERE user_id = ?`,
         [userId]
     );
     const folders = await db.all(`SELECT id FROM folders WHERE user_id = ?`, [userId]);
-    const receivedShares = await db.all('SELECT * FROM mount_shares WHERE shared_user_id = ?', [userId]);
-    const ownedShares = await db.all('SELECT * FROM mount_shares WHERE owner_user_id = ?', [userId]);
-    const sharedFolderIds = await collectFolderSubtreeIds(db, userId, receivedShares.map(row => row.shared_folder_id));
-    // 每位接收者的挂载目录只是同一远端内容的镜像记录，删账号时不能把共享源上的文件删掉。
-    const ownedFiles = files.filter(file => !sharedFolderIds.has(String(file.folder_id)));
-    const ownedFolders = folders.filter(folder => !sharedFolderIds.has(String(folder.id)));
+    const ownedFiles = files.filter(file => !globalFolderIds.has(String(file.folder_id)));
+    const ownedFolders = folders.filter(folder => !globalFolderIds.has(String(folder.id)));
     const { getVersionsForFiles, deleteVersionsForUser } = await import('./versions.js');
-    // 历史版本可能存放在 WebDAV 挂载源本身；接收者账号清理时不能删除共享内容的远端版本对象。
     const versions = ownedFiles.length > 0
         ? await getVersionsForFiles(db, ownedFiles.map(f => f.message_id), userId)
         : [];
+    const mountedFiles = files.filter(file => globalFolderIds.has(String(file.folder_id)));
+    const mountedVersions = mountedFiles.length > 0
+        ? await getVersionsForFiles(db, mountedFiles.map(file => file.message_id), userId)
+        : [];
 
-    // 删除账号时同步撤销其收到或发出的挂载共享，并清除其他接收者的镜像行；
-    // 该步骤只删数据库元数据，不会触碰接收者共享源上的版本对象。
-    for (const share of [...receivedShares, ...ownedShares]) {
-        await removeMountShareAlias(db, share);
-    }
+    await removeStoredObjects(storage, ownedFiles, ownedFolders, userId, resolveStorage);
+    await removeStoredObjects(storage, versions, [], userId, resolveStorage);
+    // Version objects are private to this account even when their source file is mounted.
+    // Remove them without touching the shared live objects.
+    await removeStoredObjects(storage, mountedVersions, [], userId, resolveStorage);
 
-    try {
-        await removeStoredObjects(storage, ownedFiles, ownedFolders, userId, resolveStorage);
-        await removeStoredObjects(storage, versions, [], userId, resolveStorage);
-    } catch (e) {
-        // 存储清理失败不阻断数据库清理，但记录日志
-        console.error('删除用户时清理存储失败:', e);
+    for (const mount of ownedMountRoots) {
+        await removeGlobalMountAliases(db, mount.id, { storage, resolveStorage });
     }
 
     await deleteVersionsForUser(db, userId);
-    await db.run(`DELETE FROM mount_shares WHERE shared_user_id = ? OR owner_user_id = ?`, [userId, userId]);
+    // A deleted administrator's historic hide decisions remain in effect; hidden_by is audit metadata, not access state.
+    await db.run('DELETE FROM mount_folder_hides WHERE user_id = ?', [userId]);
+    await db.run('DELETE FROM mount_aliases WHERE user_id = ? OR owner_user_id = ?', [userId, userId]);
     await db.run(`DELETE FROM shares WHERE user_id = ?`, [userId]);
     await db.run(`DELETE FROM audit_logs WHERE user_id = ?`, [userId]);
     await db.run(`DELETE FROM metrics_daily WHERE user_id = ?`, [userId]);
@@ -309,18 +325,22 @@ export async function deleteUserWithData(db, storage, userId, resolveStorage = n
 
 export async function getUserQuota(db, userId) {
     const user = await db.get("SELECT max_storage_bytes FROM users WHERE id = ?", [userId]);
-    // 被共享的挂载内容计入源级配额，不重复占用每个接收者的个人配额。
+    // 全局挂载内容按存储源计量，不重复占用每个用户的个人配额。
     const usage = await db.get(`
-        WITH RECURSIVE shared_folders(id) AS (
-            SELECT shared_folder_id FROM mount_shares WHERE shared_user_id = ?
+        WITH RECURSIVE global_mount_folders(id) AS (
+            SELECT alias_folder_id FROM mount_aliases WHERE user_id = ?
             UNION
-            SELECT f.id FROM folders f JOIN shared_folders sf ON f.parent_id = sf.id WHERE f.user_id = ?
+            SELECT id FROM folders WHERE user_id = ? AND mount_source_id IS NOT NULL
+            UNION
+            SELECT f.id FROM folders f
+            JOIN global_mount_folders gm ON f.parent_id = gm.id
+            WHERE f.user_id = ?
         )
         SELECT SUM(fi.size) AS total_size
         FROM files fi
         WHERE fi.user_id = ? AND fi.deleted_at IS NULL
-          AND NOT EXISTS (SELECT 1 FROM shared_folders sf WHERE sf.id = fi.folder_id)
-    `, [userId, userId, userId]);
+          AND NOT EXISTS (SELECT 1 FROM global_mount_folders gm WHERE gm.id = fi.folder_id)
+    `, [userId, userId, userId, userId]);
     
     let maxStorage = 1073741824; 
     if (user && user.max_storage_bytes !== null && user.max_storage_bytes !== undefined) {
@@ -446,17 +466,19 @@ export async function listAllUsersWithQuota(db) {
     for (const chunk of chunkArray(userIds)) {
         const placeholders = chunk.map(() => '?').join(',');
         const usageSql = `
-            WITH RECURSIVE shared_folders(user_id, id) AS (
-                SELECT shared_user_id, shared_folder_id FROM mount_shares
+            WITH RECURSIVE global_mount_folders(user_id, id) AS (
+                SELECT user_id, alias_folder_id FROM mount_aliases
+                UNION
+                SELECT user_id, id FROM folders WHERE mount_source_id IS NOT NULL
                 UNION
                 SELECT f.user_id, f.id FROM folders f
-                JOIN shared_folders sf ON f.parent_id = sf.id AND f.user_id = sf.user_id
+                JOIN global_mount_folders gm ON f.parent_id = gm.id AND f.user_id = gm.user_id
             )
             SELECT fi.user_id, SUM(fi.size) AS total_size
             FROM files fi
             WHERE fi.user_id IN (${placeholders}) AND fi.deleted_at IS NULL
               AND NOT EXISTS (
-                  SELECT 1 FROM shared_folders sf WHERE sf.user_id = fi.user_id AND sf.id = fi.folder_id
+                  SELECT 1 FROM global_mount_folders gm WHERE gm.user_id = fi.user_id AND gm.id = fi.folder_id
               )
             GROUP BY fi.user_id`;
         const usageData = await db.all(usageSql, chunk);
@@ -546,13 +568,21 @@ export async function updateFile(db, fileId, updates, userId) {
     return { success: true, changes: result.meta.changes };
 }
 
-export async function getFilesByIds(db, messageIds, userId) {
+export async function getFilesByIds(db, messageIds, userId, { includeDeleted = false, allowHiddenMounts = false } = {}) {
     if (!messageIds || messageIds.length === 0) return [];
     const results = [];
+    const deletedFilter = includeDeleted
+        ? '1 = 1'
+        : 'fi.is_deleted = 0 AND fi.deleted_at IS NULL AND fs.is_path_deleted = 0';
+    const hiddenFilter = allowHiddenMounts ? '1 = 1' : 'fs.is_path_hidden = 0';
     for (const chunk of chunkArray(messageIds)) {
         const placeholders = chunk.map(() => '?').join(',');
-        const sql = `SELECT ${SAFE_SELECT_MESSAGE_ID}, ${ALL_FILE_COLUMNS} FROM files WHERE message_id IN (${placeholders}) AND user_id = ?`;
-        results.push(...await db.all(sql, [...chunk, userId]));
+        const sql = VISIBLE_FOLDER_CTE + `
+            SELECT ${SAFE_SELECT_MESSAGE_ID}, ${ALL_FILE_COLUMNS}
+            FROM files fi JOIN folder_status fs ON fs.id = fi.folder_id
+            WHERE fi.message_id IN (${placeholders}) AND fi.user_id = ?
+              AND ${deletedFilter} AND ${hiddenFilter}`;
+        results.push(...await db.all(sql, [userId, userId, ...chunk, userId]));
     }
     return results;
 }
@@ -610,52 +640,249 @@ export async function createFolder(db, name, parentId, userId, storageId = null)
     }
 }
 
-export async function getFolder(db, folderId, userId) {
-    return await db.get(
-        "SELECT * FROM folders WHERE id = ? AND user_id = ? AND is_deleted = 0 AND deleted_at IS NULL",
-        [folderId, userId]
+// 为用户根目录补齐所有全局挂载目录的本地映射。别名只承载该用户的目录树/镜像元数据，
+// 实际内容仍指向拥有者的同一存储源路径；是否隐藏由 mount_folder_hides 单独决定。
+export async function ensureGlobalMountAliasesForUser(db, userId) {
+    const root = await db.get(
+        'SELECT id FROM folders WHERE user_id = ? AND parent_id IS NULL AND is_deleted = 0 AND deleted_at IS NULL ORDER BY id LIMIT 1',
+        [userId]
+    );
+    if (!root) return 0;
+
+    const mounts = await db.all(`
+        SELECT f.id, f.name, f.user_id, f.mount_source_id, f.mount_path, u.username AS owner_name
+        FROM folders f JOIN users u ON u.id = f.user_id
+        WHERE f.mount_source_id IS NOT NULL AND f.is_deleted = 0 AND f.deleted_at IS NULL
+          AND NOT EXISTS (
+              SELECT 1 FROM mount_aliases existing_alias
+              WHERE existing_alias.alias_folder_id = f.id
+                AND existing_alias.user_id = f.user_id
+                AND existing_alias.mount_folder_id != f.id
+          )
+        ORDER BY f.id
+    `);
+    let createdCount = 0;
+
+    for (const mount of mounts) {
+        let mapping = await db.get(
+            'SELECT alias_folder_id FROM mount_aliases WHERE mount_folder_id = ? AND user_id = ?',
+            [mount.id, userId]
+        );
+        if (mapping) {
+            const alias = await db.get(
+                'SELECT id, mount_source_id, mount_path, is_deleted, deleted_at FROM folders WHERE id = ? AND user_id = ?',
+                [mapping.alias_folder_id, userId]
+            );
+            if (alias && !alias.is_deleted && !alias.deleted_at) {
+                if (Number(mount.user_id) !== Number(userId)
+                    && (alias.mount_source_id !== mount.mount_source_id || alias.mount_path !== mount.mount_path)) {
+                    await db.run(
+                        `UPDATE folders SET mount_source_id = ?, mount_path = ?, storage_id = NULL
+                         WHERE id = ? AND user_id = ?`,
+                        [mount.mount_source_id, mount.mount_path || '/', alias.id, userId]
+                    );
+                }
+                continue;
+            }
+            await db.run(
+                'DELETE FROM mount_aliases WHERE mount_folder_id = ? AND user_id = ?',
+                [mount.id, userId]
+            );
+            mapping = null;
+        }
+
+        if (Number(mount.user_id) === Number(userId)) {
+            await db.run(
+                `INSERT OR IGNORE INTO mount_aliases
+                 (mount_folder_id, owner_user_id, user_id, alias_folder_id, created_at)
+                 VALUES (?, ?, ?, ?, ?)`,
+                [mount.id, mount.user_id, userId, mount.id, Date.now()]
+            );
+            continue;
+        }
+
+        const baseName = sanitizeName(mount.name) || '挂载目录';
+        const ownerName = sanitizeName(mount.owner_name) || '用户';
+        let aliasName = baseName;
+        const exists = async (name) => !!(await db.get(
+            `SELECT 1 FROM folders
+             WHERE parent_id = ? AND user_id = ? AND name = ? AND is_deleted = 0 AND deleted_at IS NULL
+             LIMIT 1`,
+            [root.id, userId, name]
+        ));
+        if (await exists(aliasName)) {
+            aliasName = sanitizeName(`${baseName} - ${ownerName}`) || baseName;
+            let suffix = 2;
+            while (await exists(aliasName)) {
+                aliasName = sanitizeName(`${baseName} - ${ownerName} (${suffix++})`) || `${baseName} (${suffix})`;
+                if (suffix > 1002) throw new Error('无法为全局挂载目录生成唯一名称');
+            }
+        }
+
+        let aliasId = null;
+        try {
+            const created = await createFolder(db, aliasName, root.id, userId, null);
+            aliasId = created?.id;
+            if (!aliasId) throw new Error('创建全局挂载目录别名失败');
+            await db.run(
+                `UPDATE folders SET mount_source_id = ?, mount_path = ?, storage_id = NULL,
+                                    mount_auto_created = 0
+                 WHERE id = ? AND user_id = ?`,
+                [mount.mount_source_id, mount.mount_path || '/', aliasId, userId]
+            );
+            await db.run(
+                `INSERT OR IGNORE INTO mount_aliases
+                 (mount_folder_id, owner_user_id, user_id, alias_folder_id, created_at)
+                 VALUES (?, ?, ?, ?, ?)`,
+                [mount.id, mount.user_id, userId, aliasId, Date.now()]
+            );
+            mapping = await db.get(
+                'SELECT alias_folder_id FROM mount_aliases WHERE mount_folder_id = ? AND user_id = ?',
+                [mount.id, userId]
+            );
+            if (!mapping || String(mapping.alias_folder_id) !== String(aliasId)) {
+                await db.run('DELETE FROM folders WHERE id = ? AND user_id = ?', [aliasId, userId]);
+                if (!mapping) throw new Error('创建全局挂载目录别名时映射未能写入');
+            } else {
+                createdCount++;
+            }
+        } catch (error) {
+            if (aliasId) {
+                try { await db.run('DELETE FROM folders WHERE id = ? AND user_id = ?', [aliasId, userId]); }
+                catch (cleanupError) { /* best-effort rollback of an orphan alias */ }
+            }
+            const concurrentMapping = await db.get(
+                'SELECT alias_folder_id FROM mount_aliases WHERE mount_folder_id = ? AND user_id = ?',
+                [mount.id, userId]
+            );
+            if (!concurrentMapping) throw error;
+        }
+    }
+    return createdCount;
+}
+
+export async function ensureGlobalMountAliasesForAllUsers(db) {
+    const users = await db.all('SELECT id FROM users ORDER BY id');
+    let created = 0;
+    for (const user of users) created += await ensureGlobalMountAliasesForUser(db, user.id);
+    return created;
+}
+
+// 找到当前用户目录树中最近的挂载根。全局别名只暴露挂载入口；
+// 外部挂载的内容仍归挂载拥有者，调用方可据此拒绝跨用户访问。
+export async function getMountContext(db, folderId, userId) {
+    if (!folderId || !userId) return null;
+    const row = await db.get(`
+        WITH RECURSIVE ancestors(id, parent_id, depth) AS (
+            SELECT id, parent_id, 0 FROM folders WHERE id = ? AND user_id = ?
+            UNION ALL
+            SELECT parent.id, parent.parent_id, ancestors.depth + 1
+            FROM folders parent JOIN ancestors ON parent.id = ancestors.parent_id
+            WHERE parent.user_id = ? AND ancestors.depth < 100
+        )
+        SELECT ma.mount_folder_id, ma.owner_user_id, ma.user_id, ma.alias_folder_id,
+               source.name AS mount_name, source.mount_source_id, source.mount_path,
+               EXISTS(
+                   SELECT 1 FROM mount_folder_hides mh
+                   WHERE mh.mount_folder_id = ma.mount_folder_id AND mh.user_id = ma.user_id
+               ) AS is_hidden
+        FROM ancestors
+        JOIN mount_aliases ma ON ma.alias_folder_id = ancestors.id AND ma.user_id = ?
+        LEFT JOIN folders source ON source.id = ma.mount_folder_id AND source.user_id = ma.owner_user_id
+        ORDER BY ancestors.depth ASC
+        LIMIT 1`,
+        [folderId, userId, userId, userId]
+    );
+    if (!row) return null;
+    return {
+        mountFolderId: Number(row.mount_folder_id),
+        ownerUserId: Number(row.owner_user_id),
+        userId: Number(row.user_id),
+        aliasFolderId: Number(row.alias_folder_id),
+        name: row.mount_name || null,
+        sourceId: row.mount_source_id || null,
+        mountPath: row.mount_path || null,
+        isHidden: !!row.is_hidden,
+        isOwner: Number(row.owner_user_id) === Number(userId)
+    };
+}
+
+export async function getFolder(db, folderId, userId, { allowHiddenMounts = false } = {}) {
+    const hiddenFilter = allowHiddenMounts ? '1 = 1' : 'fs.is_path_hidden = 0';
+    return await db.get(VISIBLE_FOLDER_CTE + `
+        SELECT f.*, fs.is_path_foreign_mount AS is_foreign_mount,
+               COALESCE(ma.owner_user_id, f.user_id) AS mount_owner_user_id,
+               mount_owner.username AS mount_owner_name
+        FROM folders f
+        JOIN folder_status fs ON fs.id = f.id
+        LEFT JOIN mount_aliases ma ON ma.alias_folder_id = f.id AND ma.user_id = f.user_id
+        LEFT JOIN users mount_owner ON mount_owner.id = ma.owner_user_id
+        WHERE f.id = ? AND f.user_id = ? AND f.is_deleted = 0 AND f.deleted_at IS NULL
+          AND ${hiddenFilter} AND fs.is_path_deleted = 0
+        LIMIT 1`,
+        [userId, userId, folderId, userId]
     );
 }
 
-export async function getFolderContents(db, folderId, userId) {
-    // mount_source_id 非空表示这是一个挂载点（内容是另一个存储源上的目录映射）。
-    // 被分享给当前用户的挂载别名由「共享给我」虚拟视图单独展示，避免重复出现在个人目录树。
-    const sqlFolders = `SELECT id, name, parent_id, storage_id, starred, 'folder' as type, (password IS NOT NULL AND password != '') as is_locked, mount_source_id, mount_path FROM folders WHERE parent_id = ? AND user_id = ? AND is_deleted = 0 AND deleted_at IS NULL AND id NOT IN (SELECT shared_folder_id FROM mount_shares WHERE shared_user_id = ?) ORDER BY name ASC`;
-    const sqlFiles = `SELECT ${SAFE_SELECT_MESSAGE_ID}, ${ALL_FILE_COLUMNS}, ${SAFE_SELECT_ID_AS_TEXT}, fileName as name, 'file' as type FROM files WHERE folder_id = ? AND user_id = ? AND is_deleted = 0 AND deleted_at IS NULL ORDER BY fileName ASC`;
-    
-    const folders = await db.all(sqlFolders, [folderId, userId, userId]);
-    const files = await db.all(sqlFiles, [folderId, userId]);
+export async function getFolderContents(db, folderId, userId, { allowHiddenMounts = false } = {}) {
+    const visibilityFilter = `fs.is_path_deleted = 0 AND ${allowHiddenMounts ? '1 = 1' : 'fs.is_path_hidden = 0'}`;
+    const sqlFolders = VISIBLE_FOLDER_CTE + `
+        SELECT f.id, f.name, f.parent_id, f.storage_id, f.starred, 'folder' as type,
+               (f.password IS NOT NULL AND f.password != '') as is_locked,
+               f.mount_source_id, f.mount_path,
+               CASE WHEN ma.owner_user_id IS NOT NULL AND ma.owner_user_id != f.user_id THEN 1 ELSE 0 END AS is_foreign_mount,
+               COALESCE(ma.owner_user_id, f.user_id) AS mount_owner_user_id,
+               mount_owner.username AS mount_owner_name
+        FROM folders f JOIN folder_status fs ON fs.id = f.id
+        LEFT JOIN mount_aliases ma ON ma.alias_folder_id = f.id AND ma.user_id = f.user_id
+        LEFT JOIN users mount_owner ON mount_owner.id = ma.owner_user_id
+        WHERE f.parent_id = ? AND f.user_id = ? AND f.is_deleted = 0 AND f.deleted_at IS NULL
+          AND ${visibilityFilter}
+        ORDER BY f.name ASC`;
+    const sqlFiles = VISIBLE_FOLDER_CTE + `
+        SELECT ${SAFE_SELECT_MESSAGE_ID}, ${ALL_FILE_COLUMNS}, ${SAFE_SELECT_ID_AS_TEXT},
+               f.fileName as name, 'file' as type
+        FROM files f JOIN folder_status fs ON fs.id = f.folder_id
+        WHERE f.folder_id = ? AND f.user_id = ? AND f.is_deleted = 0 AND f.deleted_at IS NULL
+          AND ${visibilityFilter}
+        ORDER BY f.fileName ASC`;
 
+    const [folders, files] = await Promise.all([
+        db.all(sqlFolders, [userId, userId, folderId, userId]),
+        db.all(sqlFiles, [userId, userId, folderId, userId])
+    ]);
     return {
-        folders: folders.map(f => ({ ...f, encrypted_id: encrypt ? encrypt(f.id) : f.id })), 
-        files: files
+        folders: folders.map(f => ({ ...f, encrypted_id: encrypt ? encrypt(f.id) : f.id })),
+        files
     };
 }
 
 // 公开分享使用的字段白名单（绝不返回 user_id / file_id / tg_message_id 等内部字段）
 export async function getPublicFolderContents(db, folderId, userId) {
-    const sqlFolders = `
-        SELECT id, name, 'folder' as type
-        FROM folders
-        WHERE parent_id = ? AND user_id = ? AND deleted_at IS NULL AND is_deleted = 0
-          AND (password IS NULL OR password = '')
-        ORDER BY name ASC
+    const sqlFolders = VISIBLE_FOLDER_CTE + `
+        SELECT f.id, f.name, 'folder' as type
+        FROM folders f JOIN folder_status fs ON fs.id = f.id
+        WHERE f.parent_id = ? AND f.user_id = ? AND f.deleted_at IS NULL AND f.is_deleted = 0
+          AND fs.is_path_deleted = 0 AND fs.is_path_hidden = 0
+          AND (f.password IS NULL OR f.password = '')
+        ORDER BY f.name ASC
     `;
-    const sqlFiles = `
-        SELECT CAST(message_id AS TEXT) AS id,
-               fileName,
-               fileName AS name,
-               mimetype,
-               size,
-               date,
+    const sqlFiles = VISIBLE_FOLDER_CTE + `
+        SELECT CAST(f.message_id AS TEXT) AS id,
+               f.fileName,
+               f.fileName AS name,
+               f.mimetype,
+               f.size,
+               f.date,
                'file' as type
-        FROM files
-        WHERE folder_id = ? AND user_id = ? AND deleted_at IS NULL AND is_deleted = 0
-        ORDER BY fileName ASC
+        FROM files f JOIN folder_status fs ON fs.id = f.folder_id
+        WHERE f.folder_id = ? AND f.user_id = ? AND f.deleted_at IS NULL AND f.is_deleted = 0
+          AND fs.is_path_deleted = 0 AND fs.is_path_hidden = 0
+        ORDER BY f.fileName ASC
     `;
     const [folders, files] = await Promise.all([
-        db.all(sqlFolders, [folderId, userId]),
-        db.all(sqlFiles, [folderId, userId])
+        db.all(sqlFolders, [userId, userId, folderId, userId]),
+        db.all(sqlFiles, [userId, userId, folderId, userId])
     ]);
     return { folders, files };
 }
@@ -726,8 +953,19 @@ export async function isItemLocked(db, itemId, itemType, userId) {
 }
 
 export async function getAllFolders(db, userId) {
-    const sql = "SELECT id, name, parent_id FROM folders WHERE user_id = ? AND deleted_at IS NULL ORDER BY parent_id, name ASC";
-    const rows = await db.all(sql, [userId]);
+    const sql = VISIBLE_FOLDER_CTE + `
+        SELECT f.id, f.name, f.parent_id,
+               CASE WHEN ma.owner_user_id IS NOT NULL AND ma.owner_user_id != f.user_id THEN 1 ELSE 0 END AS is_foreign_mount,
+               COALESCE(ma.owner_user_id, f.user_id) AS mount_owner_user_id,
+               mount_owner.username AS mount_owner_name
+        FROM folders f
+        JOIN folder_status fs ON fs.id = f.id
+        LEFT JOIN mount_aliases ma ON ma.alias_folder_id = f.id AND ma.user_id = f.user_id
+        LEFT JOIN users mount_owner ON mount_owner.id = ma.owner_user_id
+        WHERE f.user_id = ? AND f.deleted_at IS NULL AND f.is_deleted = 0
+          AND fs.is_path_deleted = 0 AND fs.is_path_hidden = 0
+        ORDER BY f.parent_id, f.name ASC`;
+    const rows = await db.all(sql, [userId, userId, userId]);
     return rows.map(folder => ({ ...folder, encrypted_id: encrypt ? encrypt(folder.id) : folder.id }));
 }
 
@@ -737,31 +975,21 @@ export async function getAllFolders(db, userId) {
 
 export async function searchItems(db, query, userId) {
     const searchQuery = `%${query}%`;
-    const baseQuery = `
-        WITH RECURSIVE folder_ancestry(id, parent_id, is_locked, is_deleted, depth) AS (
-            SELECT id, parent_id, (password IS NOT NULL AND password != '') as is_locked, is_deleted, 0
-            FROM folders WHERE user_id = ?
-            UNION ALL
-            SELECT fa.id, f.parent_id, (fa.is_locked OR (f.password IS NOT NULL AND f.password != '')), (fa.is_deleted OR f.is_deleted), fa.depth + 1
-            FROM folders f JOIN folder_ancestry fa ON f.id = fa.parent_id WHERE f.user_id = ? AND fa.depth < 100
-        ),
-        folder_status AS ( SELECT id, MAX(is_locked) as is_path_locked, MAX(is_deleted) as is_path_deleted FROM folder_ancestry GROUP BY id )
-    `;
-    const sqlFiles = baseQuery + `
+    const sqlFiles = VISIBLE_FOLDER_CTE + `
         SELECT ${SAFE_SELECT_MESSAGE_ID}, ${ALL_FILE_COLUMNS}, ${SAFE_SELECT_ID_AS_TEXT}, f.fileName as name, 'file' as type
         FROM files f JOIN folder_status fs ON f.folder_id = fs.id
         WHERE f.fileName LIKE ? AND f.user_id = ? AND fs.is_path_locked = 0
-        AND fs.is_path_deleted = 0
-        AND f.deleted_at IS NULL
+          AND fs.is_path_deleted = 0 AND fs.is_path_hidden = 0
+          AND f.deleted_at IS NULL AND f.is_deleted = 0
         ORDER BY f.date DESC;
     `;
-    const sqlFolders = baseQuery + `
-        SELECT f.id, f.name, f.parent_id, f.starred, 'folder' as type, (f.password IS NOT NULL AND f.password != '') as is_locked
+    const sqlFolders = VISIBLE_FOLDER_CTE + `
+        SELECT f.id, f.name, f.parent_id, f.starred, 'folder' as type,
+               (f.password IS NOT NULL AND f.password != '') as is_locked
         FROM folders f JOIN folder_status fs ON f.id = fs.id
         WHERE f.name LIKE ? AND f.user_id = ? AND fs.is_path_locked = 0
-        AND fs.is_path_deleted = 0
-        AND f.deleted_at IS NULL
-        AND f.parent_id IS NOT NULL
+          AND fs.is_path_deleted = 0 AND fs.is_path_hidden = 0
+          AND f.deleted_at IS NULL AND f.is_deleted = 0 AND f.parent_id IS NOT NULL
         ORDER BY f.name ASC;
     `;
     const folders = await db.all(sqlFolders, [userId, userId, searchQuery, userId]);
@@ -778,7 +1006,7 @@ export async function searchItems(db, query, userId) {
 export async function removeStoredObjects(storage, rows, folders, userId, resolveStorage = null) {
     const files = rows || [];
     const dirs = folders || [];
-    if (!storage || !storage.remove || (files.length === 0 && dirs.length === 0)) return;
+    if (files.length === 0 && dirs.length === 0) return;
 
     const groups = new Map();
     const ensureGroup = (target) => {
@@ -786,12 +1014,17 @@ export async function removeStoredObjects(storage, rows, folders, userId, resolv
         return groups.get(target);
     };
     const resolveTarget = (row) => {
-        if (!resolveStorage) return storage;
-        try { return resolveStorage(row) || storage; }
-        catch (e) {
-            console.warn('解析存储后端失败，改用当前后端:', e.message);
-            return storage;
+        let target = storage;
+        if (resolveStorage) {
+            try { target = resolveStorage(row) || storage; }
+            catch (e) {
+                throw new Error(`解析存储后端失败，未删除本地记录: ${e.message || '未知错误'}`, { cause: e });
+            }
         }
+        if (!target || typeof target.remove !== 'function') {
+            throw new Error('存储后端不支持删除，未删除本地记录');
+        }
+        return target;
     };
 
     for (const row of files) {
@@ -812,15 +1045,32 @@ export async function removeStoredObjects(storage, rows, folders, userId, resolv
     }
 
     for (const [target, group] of groups) {
-        try {
-            await target.remove(group.files, group.folders, userId);
-        } catch (err) {
-            console.error('实体删除失败:', err);
-        }
+        await target.remove(group.files, group.folders, userId);
     }
 }
 
 export async function unifiedDelete(db, storage, itemId, itemType, userId, explicitFileIds = null, explicitFolderIds = null, resolveStorage = null) {
+    const requestedFiles = [...new Set((explicitFileIds || (itemType === 'file' && itemId ? [itemId] : [])).map(String))];
+    if (requestedFiles.length) {
+        const visibleFiles = await getFilesByIds(db, requestedFiles, userId, { includeDeleted: true });
+        if (visibleFiles.length !== requestedFiles.length) throw new Error('文件不存在或无权永久删除');
+    }
+
+    const requestedFolders = [...new Set((explicitFolderIds || (itemType === 'folder' && itemId ? [itemId] : []))
+        .map(id => parseInt(id, 10)).filter(Number.isInteger))];
+    for (const folderId of requestedFolders) {
+        const folder = await db.get('SELECT id FROM folders WHERE id = ? AND user_id = ?', [folderId, userId]);
+        if (!folder) throw new Error('目录不存在或无权永久删除');
+        const mountContext = await getMountContext(db, folderId, userId);
+        if (mountContext?.isHidden) {
+            throw new Error('目录不存在或无权永久删除');
+        }
+        const deletionData = await getFolderDeletionData(db, folderId, userId);
+        if (deletionData.folders.some(item => item.mount_source_id)) {
+            throw new Error('目录中包含挂载点，请先解除挂载后再永久删除');
+        }
+    }
+
     let checkIds = [];
     if (explicitFolderIds && explicitFolderIds.length > 0) {
         checkIds = explicitFolderIds;
@@ -858,7 +1108,7 @@ export async function unifiedDelete(db, storage, itemId, itemType, userId, expli
 
     let filesForStorage = []; let foldersForStorage = [];
     if (explicitFileIds || explicitFolderIds) {
-        if (explicitFileIds && explicitFileIds.length > 0) filesForStorage.push(...await getFilesByIds(db, explicitFileIds, userId));
+        if (explicitFileIds && explicitFileIds.length > 0) filesForStorage.push(...await getFilesByIds(db, explicitFileIds, userId, { includeDeleted: true }));
         if (explicitFolderIds && explicitFolderIds.length > 0) {
              for(const fid of explicitFolderIds) {
                  const deletionData = await getFolderDeletionData(db, fid, userId);
@@ -872,7 +1122,7 @@ export async function unifiedDelete(db, storage, itemId, itemType, userId, expli
             filesForStorage.push(...deletionData.files);
             foldersForStorage.push(...deletionData.folders);
         } else {
-            filesForStorage.push(...await getFilesByIds(db, [itemId], userId));
+            filesForStorage.push(...await getFilesByIds(db, [itemId], userId, { includeDeleted: true }));
         }
     }
     await removeStoredObjects(storage, filesForStorage, foldersForStorage, userId, resolveStorage);
@@ -944,37 +1194,191 @@ export async function executeDeletion(db, fileIds, folderIds, userId) {
     return { success: true };
 }
 
-// 删除指定用户侧的共享挂载别名及镜像元数据，不删除任何 WebDAV 对象。
-// 授权撤销、主动退出和账号删除都走这条路径，避免留下一条失去授权记录的可访问挂载。
-export async function removeMountShareAlias(db, share) {
-    const alias = await db.get(
-        'SELECT id FROM folders WHERE id = ? AND user_id = ?',
-        [share.shared_folder_id, share.shared_user_id]
-    );
-    if (!alias) {
-        await db.run('DELETE FROM mount_shares WHERE id = ?', [share.id]);
-        return { success: true };
+// 删除已从共享 WebDAV 源移除的对象在所有用户目录树中的镜像记录。
+// fileKeys/folderPaths 必须来自已经校验过的远端操作，不能把此函数当作授权检查使用。
+export async function purgeWebDAVMirrorRecords(db, sourceId, fileKeys = [], folderPaths = [], {
+    storage = null,
+    resolveStorage = null
+} = {}) {
+    if (!sourceId) return { files: 0, folders: 0 };
+    const fileIdsByUser = new Map();
+    const folderIdsByUser = new Map();
+    const addIds = (map, userId, ids) => {
+        const key = String(userId);
+        if (!map.has(key)) map.set(key, new Set());
+        for (const id of ids) map.get(key).add(String(id));
+    };
+    const safeKeys = [...new Set(fileKeys.map(key => toSafeStorageKey(key || '')).filter(Boolean))];
+    const chunkSize = Math.max(1, Math.min(SQL_CHUNK_SIZE, 90));
+
+    const fileBelongsToSource = async (file) => {
+        if (String(file.storage_id || '') === String(sourceId)) return true;
+        if (file.storage_id || file.storage_type !== 'webdav') return false;
+        const inherited = await db.get(`
+            WITH RECURSIVE ancestors(id, parent_id, storage_id, mount_source_id, depth) AS (
+                SELECT id, parent_id, storage_id, mount_source_id, 0
+                FROM folders WHERE id = ? AND user_id = ?
+                UNION ALL
+                SELECT parent.id, parent.parent_id, parent.storage_id, parent.mount_source_id, ancestors.depth + 1
+                FROM folders parent JOIN ancestors ON parent.id = ancestors.parent_id
+                WHERE parent.user_id = ? AND ancestors.depth < 100
+            )
+            SELECT 1 AS found FROM ancestors
+            WHERE storage_id = ? OR mount_source_id = ? LIMIT 1`,
+            [file.folder_id, file.user_id, file.user_id, sourceId, sourceId]
+        );
+        return !!inherited;
+    };
+
+    for (let i = 0; i < safeKeys.length; i += chunkSize) {
+        const chunk = safeKeys.slice(i, i + chunkSize);
+        const placeholders = chunk.map(() => '?').join(',');
+        const rows = await db.all(
+            `SELECT ${SAFE_SELECT_MESSAGE_ID}, user_id, folder_id, storage_id, storage_type
+             FROM files WHERE file_id IN (${placeholders})
+               AND (storage_id = ? OR (storage_id IS NULL AND storage_type = 'webdav'))`,
+            [...chunk, sourceId]
+        );
+        for (const row of rows) {
+            if (await fileBelongsToSource(row)) addIds(fileIdsByUser, row.user_id, [row.message_id]);
+        }
     }
 
-    const deletion = await getFolderDeletionData(db, alias.id, share.shared_user_id);
-    const fileIds = deletion.files.map(file => String(file.message_id));
-    const folderIds = [...new Set(deletion.folders.map(folder => Number(folder.id)))];
-    if (fileIds.length) {
-        const { deleteVersionsForFiles } = await import('./versions.js');
-        const { deleteSharesForItems } = await import('./shares.js');
-        await deleteVersionsForFiles(db, fileIds, share.shared_user_id);
-        await deleteSharesForItems(db, 'file', fileIds, share.shared_user_id);
+    const paths = [...new Set(folderPaths.map(path => normalizeMountPath(path)).filter(path => path !== null))];
+    if (paths.length) {
+        const folders = await db.all(
+            `SELECT id, user_id, mount_path FROM folders
+             WHERE storage_id = ? AND mount_source_id IS NULL AND mount_path IS NOT NULL`,
+            [sourceId]
+        );
+        for (const folder of folders) {
+            const mountedPath = normalizeMountPath(folder.mount_path);
+            if (mountedPath === null) continue;
+            if (paths.some(path => path === '/' || mountedPath === path || mountedPath.startsWith(`${path}/`))) {
+                addIds(folderIdsByUser, folder.user_id, [folder.id]);
+            }
+        }
     }
-    if (folderIds.length) {
-        const { deleteSharesForItems } = await import('./shares.js');
-        await deleteSharesForItems(db, 'folder', folderIds, share.shared_user_id);
+
+    for (const [userId, folderIds] of folderIdsByUser) {
+        const ids = [...folderIds];
+        for (let i = 0; i < ids.length; i += chunkSize) {
+            const chunk = ids.slice(i, i + chunkSize);
+            const placeholders = chunk.map(() => '?').join(',');
+            const rows = await db.all(
+                `SELECT ${SAFE_SELECT_MESSAGE_ID}, user_id, folder_id, storage_id, storage_type
+                 FROM files WHERE user_id = ? AND folder_id IN (${placeholders})
+                   AND (storage_id = ? OR (storage_id IS NULL AND storage_type = 'webdav'))`,
+                [userId, ...chunk, sourceId]
+            );
+            for (const row of rows) {
+                if (await fileBelongsToSource(row)) addIds(fileIdsByUser, row.user_id, [row.message_id]);
+            }
+        }
     }
-    await executeDeletion(db, fileIds, folderIds, share.shared_user_id);
-    await db.run('DELETE FROM mount_shares WHERE id = ?', [share.id]);
-    return { success: true };
+
+    let removedFiles = 0;
+    let removedFolders = 0;
+    const { getVersionsForFiles, deleteVersionsForFiles } = await import('./versions.js');
+    const { deleteSharesForItems } = await import('./shares.js');
+    const mirrorFilesByUser = [...fileIdsByUser].map(([userId, ids]) => [userId, [...ids]]);
+
+    // Remove every alias's private version objects before deleting any mirror rows.
+    // If one upstream delete fails, all aliases remain addressable so the operation can be retried.
+    for (const [userId, ids] of mirrorFilesByUser) {
+        const versionRows = await getVersionsForFiles(db, ids, userId);
+        await removeStoredObjects(storage, versionRows, [], userId, resolveStorage);
+    }
+    for (const [userId, ids] of mirrorFilesByUser) {
+        await deleteVersionsForFiles(db, ids, userId);
+        await deleteSharesForItems(db, 'file', ids, userId);
+        for (let i = 0; i < ids.length; i += chunkSize) {
+            const chunk = ids.slice(i, i + chunkSize);
+            const placeholders = chunk.map(() => '?').join(',');
+            await db.run(`DELETE FROM files WHERE user_id = ? AND message_id IN (${placeholders})`, [userId, ...chunk]);
+        }
+        removedFiles += ids.length;
+    }
+    for (const [userId, ids] of folderIdsByUser) {
+        const list = [...ids].map(Number).filter(Number.isInteger);
+        await deleteSharesForItems(db, 'folder', list, userId);
+        for (let i = 0; i < list.length; i += chunkSize) {
+            const chunk = list.slice(i, i + chunkSize);
+            const placeholders = chunk.map(() => '?').join(',');
+            await db.run(`DELETE FROM folders WHERE user_id = ? AND id IN (${placeholders})`, [userId, ...chunk]);
+        }
+        removedFolders += list.length;
+    }
+    return { files: removedFiles, folders: removedFolders };
+}
+
+// 移除某个全局挂载的用户别名及镜像元数据，不删除远端对象。
+// 解除挂载、删除源或删除挂载拥有者账号都会走这条路径。
+export async function removeGlobalMountAliases(db, mountFolderId, { storage = null, resolveStorage = null } = {}) {
+    const aliases = await db.all(
+        `SELECT user_id, alias_folder_id FROM mount_aliases
+         WHERE mount_folder_id = ? AND alias_folder_id != ?`,
+        [mountFolderId, mountFolderId]
+    );
+    const { getVersionsForFiles, deleteVersionsForFiles } = await import('./versions.js');
+    const { deleteSharesForItems } = await import('./shares.js');
+    const plans = [];
+
+    for (const alias of aliases) {
+        const aliasFolder = await db.get(
+            'SELECT id FROM folders WHERE id = ? AND user_id = ?',
+            [alias.alias_folder_id, alias.user_id]
+        );
+        if (!aliasFolder) {
+            plans.push({ alias, fileIds: [], folderIds: [], versions: [] });
+            continue;
+        }
+        const deletion = await getFolderDeletionData(db, aliasFolder.id, alias.user_id);
+        const fileIds = [...new Set(deletion.files.map(file => String(file.message_id)))];
+        const folderIds = [...new Set(deletion.folders.map(folder => Number(folder.id)))];
+        const versions = fileIds.length ? await getVersionsForFiles(db, fileIds, alias.user_id) : [];
+        plans.push({ alias, fileIds, folderIds, versions });
+    }
+
+    // Alias rows can be safely removed only after all per-user version objects are gone.
+    // If a remote cleanup fails, every alias and its version metadata remains available for retry.
+    for (const plan of plans) {
+        if (plan.versions.length) {
+            await removeStoredObjects(storage, plan.versions, [], plan.alias.user_id, resolveStorage);
+        }
+    }
+    for (const plan of plans) {
+        const { alias, fileIds, folderIds } = plan;
+        if (fileIds.length) {
+            await deleteVersionsForFiles(db, fileIds, alias.user_id);
+            await deleteSharesForItems(db, 'file', fileIds, alias.user_id);
+        }
+        if (folderIds.length) await deleteSharesForItems(db, 'folder', folderIds, alias.user_id);
+        if (fileIds.length || folderIds.length) await executeDeletion(db, fileIds, folderIds, alias.user_id);
+        await db.run(
+            'DELETE FROM mount_aliases WHERE mount_folder_id = ? AND user_id = ?',
+            [mountFolderId, alias.user_id]
+        );
+    }
+
+    await db.run('DELETE FROM mount_aliases WHERE mount_folder_id = ?', [mountFolderId]);
+    await db.run('DELETE FROM mount_folder_hides WHERE mount_folder_id = ?', [mountFolderId]);
+    return { success: true, removedAliases: aliases.length };
 }
 
 export async function softDeleteItems(db, fileIds = [], folderIds = [], userId) {
+    fileIds = [...new Set((fileIds || []).map(String))];
+    folderIds = [...new Set((folderIds || []).map(id => parseInt(id, 10)).filter(Number.isInteger))];
+    const visibleFiles = await getFilesByIds(db, fileIds, userId);
+    if (visibleFiles.length !== fileIds.length) throw new Error('文件不存在或无权删除');
+    for (const folderId of folderIds) {
+        if (!await getFolder(db, folderId, userId)) throw new Error('目录不存在或无权删除');
+        const subtree = await getFolderDeletionData(db, folderId, userId);
+        if (subtree.folders.some(folder => folder.mount_source_id)) {
+            throw new Error('目录中包含挂载点，请先解除挂载后再删除');
+        }
+    }
+
     if (folderIds && folderIds.length > 0) {
         // 祖先目录被锁定 → 不允许删除（避免删除加密目录内的内容）
         for (const folderId of folderIds) {
@@ -1188,11 +1592,16 @@ export async function moveItems(db, storage, fileIds = [], folderIds = [], targe
     const targetId = parseInt(targetFolderId, 10);
     if (!Number.isInteger(targetId)) throw new Error('无效的目标文件夹');
 
-    const target = await db.get(
-        "SELECT id FROM folders WHERE id = ? AND user_id = ? AND is_deleted = 0 AND deleted_at IS NULL",
-        [targetId, userId]
-    );
-    if (!target) throw new Error('目标文件夹不存在');
+    const target = await getFolder(db, targetId, userId);
+    if (!target) throw new Error('目标文件夹不存在或无权访问');
+
+    fileIds = [...new Set((fileIds || []).map(String))];
+    folderIds = [...new Set((folderIds || []).map(id => parseInt(id, 10)).filter(Number.isInteger))];
+    const visibleFiles = await getFilesByIds(db, fileIds, userId);
+    if (visibleFiles.length !== fileIds.length) throw new Error('文件不存在或无权访问');
+    for (const folderId of folderIds) {
+        if (!await getFolder(db, folderId, userId)) throw new Error('文件夹不存在或无权访问');
+    }
 
     // 禁止跨存储源移动：移动只改元数据（folder_id / parent_id），对象仍留在原源上。
     // 若目标目录属于另一个源，数据库记录与实际对象位置会分离（读得到但位置错乱），
@@ -1516,27 +1925,29 @@ export async function restoreItems(db, storage, fileIds = [], folderIds = [], us
 // =================================================================================
 
 export async function getTrashContents(db, userId) {
-    const sqlFolders = `
-        SELECT f.id, f.name, f.deleted_at, 'folder' as type 
+    const sqlFolders = VISIBLE_FOLDER_CTE + `
+        SELECT f.id, f.name, f.deleted_at, 'folder' as type
         FROM folders f
-        LEFT JOIN folders p ON f.parent_id = p.id
-        WHERE f.user_id = ? 
-          AND f.is_deleted = 1
+        JOIN folder_status fs ON fs.id = f.id
+        LEFT JOIN folders p ON f.parent_id = p.id AND p.user_id = f.user_id
+        WHERE f.user_id = ? AND f.is_deleted = 1
           AND (f.parent_id IS NULL OR p.is_deleted = 0 OR p.is_deleted IS NULL)
+          AND fs.is_path_hidden = 0
         ORDER BY f.deleted_at DESC
     `;
-    const sqlFiles = `
-        SELECT CAST(f.message_id AS TEXT) AS message_id, CAST(f.message_id AS TEXT) AS id, 
-               f.fileName as name, f.size, f.deleted_at, 'file' as type 
+    const sqlFiles = VISIBLE_FOLDER_CTE + `
+        SELECT CAST(f.message_id AS TEXT) AS message_id, CAST(f.message_id AS TEXT) AS id,
+               f.fileName as name, f.size, f.deleted_at, 'file' as type
         FROM files f
-        LEFT JOIN folders p ON f.folder_id = p.id
-        WHERE f.user_id = ? 
-          AND f.is_deleted = 1
+        JOIN folder_status fs ON fs.id = f.folder_id
+        LEFT JOIN folders p ON f.folder_id = p.id AND p.user_id = f.user_id
+        WHERE f.user_id = ? AND f.is_deleted = 1
           AND (p.is_deleted = 0 OR p.is_deleted IS NULL)
+          AND fs.is_path_hidden = 0
         ORDER BY f.deleted_at DESC
     `;
-    const folders = await db.all(sqlFolders, [userId]);
-    const files = await db.all(sqlFiles, [userId]);
+    const folders = await db.all(sqlFolders, [userId, userId, userId]);
+    const files = await db.all(sqlFiles, [userId, userId, userId]);
     
     return { 
         folders: folders.map(f => ({ ...f, encrypted_id: encrypt ? encrypt(f.id) : f.id })), 
@@ -1544,13 +1955,55 @@ export async function getTrashContents(db, userId) {
     };
 }
 
+async function permanentlyDeleteMountMetadata(db, storage, mountFolderId, userId, resolveStorage = null) {
+    const deletion = await getFolderDeletionData(db, mountFolderId, userId);
+    const fileIds = [...new Set(deletion.files.map(file => String(file.message_id)))];
+    const folderIds = [...new Set(deletion.folders.map(folder => Number(folder.id)))];
+    const { getVersionsForFiles, deleteVersionsForFiles } = await import('./versions.js');
+    const { deleteSharesForItems } = await import('./shares.js');
+
+    if (fileIds.length) {
+        const versionRows = await getVersionsForFiles(db, fileIds, userId);
+        await removeStoredObjects(storage, versionRows, [], userId, resolveStorage);
+        await deleteVersionsForFiles(db, fileIds, userId);
+        await deleteSharesForItems(db, 'file', fileIds, userId);
+    }
+    if (folderIds.length) await deleteSharesForItems(db, 'folder', folderIds, userId);
+
+    // The mounted objects belong to the external storage source; deleting the local mount
+    // must remove only this user's mirror rows and aliases, never the remote source content.
+    await removeGlobalMountAliases(db, mountFolderId, { storage, resolveStorage });
+    await executeDeletion(db, fileIds, folderIds, userId);
+}
+
 export async function emptyTrash(db, storage, userId, resolveStorage = null) {
-    const files = await db.all(`SELECT ${SAFE_SELECT_MESSAGE_ID}, file_id FROM files WHERE is_deleted = 1 AND user_id = ?`, [userId]);
-    const folders = await db.all(`SELECT id FROM folders WHERE is_deleted = 1 AND user_id = ?`, [userId]);
-    const fileIds = files.map(f => f.message_id);
-    const folderIds = folders.map(f => f.id);
-    if (fileIds.length === 0 && folderIds.length === 0) return { success: true };
-    await unifiedDelete(db, storage, null, null, userId, fileIds, folderIds, resolveStorage);
+    const files = await db.all(VISIBLE_FOLDER_CTE + `
+        SELECT ${SAFE_SELECT_MESSAGE_ID}, f.file_id
+        FROM files f JOIN folder_status fs ON fs.id = f.folder_id
+        LEFT JOIN folders p ON p.id = f.folder_id AND p.user_id = f.user_id
+        WHERE f.user_id = ? AND f.is_deleted = 1
+          AND (p.is_deleted = 0 OR p.is_deleted IS NULL)
+          AND fs.is_path_hidden = 0
+    `, [userId, userId, userId]);
+    const folders = await db.all(VISIBLE_FOLDER_CTE + `
+        SELECT f.id, f.mount_source_id
+        FROM folders f JOIN folder_status fs ON fs.id = f.id
+        LEFT JOIN folders p ON p.id = f.parent_id AND p.user_id = f.user_id
+        WHERE f.user_id = ? AND f.is_deleted = 1
+          AND (f.parent_id IS NULL OR p.is_deleted = 0 OR p.is_deleted IS NULL)
+          AND fs.is_path_hidden = 0
+    `, [userId, userId, userId]);
+    const fileIds = files.map(file => String(file.message_id));
+    const mountRoots = folders.filter(folder => folder.mount_source_id);
+    const folderIds = folders.filter(folder => !folder.mount_source_id).map(folder => folder.id);
+    if (fileIds.length === 0 && folderIds.length === 0 && mountRoots.length === 0) return { success: true };
+
+    for (const folder of mountRoots) {
+        await permanentlyDeleteMountMetadata(db, storage, folder.id, userId, resolveStorage);
+    }
+    if (fileIds.length || folderIds.length) {
+        await unifiedDelete(db, storage, null, null, userId, fileIds, folderIds, resolveStorage);
+    }
     return { success: true };
 }
 
@@ -1680,6 +2133,8 @@ export async function getShareFolderAllFiles(db, folderId, userId) {
     async function recurse(currentId, currentPath, depth = 0) {
         if (!currentId || visited.has(currentId) || depth > 100) return;
         visited.add(currentId);
+        const mountContext = await getMountContext(db, currentId, userId);
+        if (mountContext?.isHidden) return;
         const sqlFiles = `SELECT CAST(message_id AS TEXT) AS message_id, fileName, size, date, file_id, storage_type, storage_id, thumb_file_id FROM files WHERE folder_id = ? AND user_id = ? AND deleted_at IS NULL AND is_deleted = 0`;
         const files = await db.all(sqlFiles, [currentId, userId]);
         for (const f of files) {
@@ -1721,34 +2176,61 @@ export async function cleanupExpiredTokens(db) {
 
 export async function cleanupTrash(db, storage, retentionDays = 30, resolveStorage = null) {
     const cutoff = Date.now() - (retentionDays * 24 * 60 * 60 * 1000);
+    const users = await db.all('SELECT id FROM users ORDER BY id');
 
-    const files = await db.all(`SELECT ${SAFE_SELECT_MESSAGE_ID}, user_id FROM files WHERE is_deleted = 1 AND deleted_at < ?`, [cutoff]);
-    const folders = await db.all(`SELECT id, user_id FROM folders WHERE is_deleted = 1 AND deleted_at < ?`, [cutoff]);
-
-    if (files.length === 0 && folders.length === 0) return;
-
-    const operations = new Map();
-
-    for (const f of files) {
-        if (!operations.has(f.user_id)) operations.set(f.user_id, { files: [], folders: [] });
-        operations.get(f.user_id).files.push(f.message_id);
-    }
-
-    for (const f of folders) {
-        if (!operations.has(f.user_id)) operations.set(f.user_id, { files: [], folders: [] });
-        operations.get(f.user_id).folders.push(f.id);
-    }
-
-    for (const [userId, ops] of operations) {
+    for (const { id: userId } of users) {
         try {
-            // 若子树中存在加密目录，跳过该用户的本次清理（不能以“自动清理”为名绕过密码）
-            const lockedName = await findLockedDescendantName(db, ops.folders, userId);
+            const files = await db.all(VISIBLE_FOLDER_CTE + `
+                SELECT ${SAFE_SELECT_MESSAGE_ID}
+                FROM files fi JOIN folder_status fs ON fs.id = fi.folder_id
+                LEFT JOIN folders parent ON parent.id = fi.folder_id AND parent.user_id = fi.user_id
+                WHERE fi.user_id = ? AND fi.is_deleted = 1 AND fi.deleted_at < ?
+                  AND (parent.is_deleted = 0 OR parent.is_deleted IS NULL)
+                  AND fs.is_path_hidden = 0`,
+                [userId, userId, userId, cutoff]
+            );
+            const folders = await db.all(VISIBLE_FOLDER_CTE + `
+                SELECT f.id, f.mount_source_id
+                FROM folders f JOIN folder_status fs ON fs.id = f.id
+                LEFT JOIN folders parent ON parent.id = f.parent_id AND parent.user_id = f.user_id
+                WHERE f.user_id = ? AND f.is_deleted = 1 AND f.deleted_at < ?
+                  AND (f.parent_id IS NULL OR parent.is_deleted = 0 OR parent.is_deleted IS NULL)
+                  AND fs.is_path_hidden = 0`,
+                [userId, userId, userId, cutoff]
+            );
+            if (files.length === 0 && folders.length === 0) continue;
+
+            const folderIds = [];
+            const mountRoots = [];
+            for (const folder of folders) {
+                if (folder.mount_source_id) {
+                    const context = await getMountContext(db, folder.id, userId);
+                    if (context?.isOwner && !context.isHidden) mountRoots.push(folder.id);
+                    continue;
+                }
+                const subtree = await getFolderDeletionData(db, folder.id, userId);
+                if (subtree.folders.some(item => item.mount_source_id)) {
+                    console.warn(`[AutoCleanup] User ${userId}: skipped folder ${folder.id}, a mounted root is inside its subtree.`);
+                    continue;
+                }
+                folderIds.push(folder.id);
+            }
+
+            // 若子树中存在加密目录，跳过本次清理（不能以“自动清理”为名绕过密码）。
+            const lockedName = await findLockedDescendantName(db, [...folderIds, ...mountRoots], userId);
             if (lockedName) {
                 console.warn(`[AutoCleanup] User ${userId}: skipped, locked folder "${lockedName}" is in trash.`);
                 continue;
             }
-            await unifiedDelete(db, storage, null, null, userId, ops.files, ops.folders, resolveStorage);
-            console.log(`[AutoCleanup] User ${userId}: Cleaned ${ops.files.length} files, ${ops.folders.length} folders.`);
+
+            // 删除挂载入口只删除本地镜像和全局别名，不能借回收站清理远端源内容。
+            for (const mountFolderId of mountRoots) {
+                await permanentlyDeleteMountMetadata(db, storage, mountFolderId, userId, resolveStorage);
+            }
+            if (files.length || folderIds.length) {
+                await unifiedDelete(db, storage, null, null, userId, files.map(file => file.message_id), folderIds, resolveStorage);
+            }
+            console.log(`[AutoCleanup] User ${userId}: Cleaned ${files.length} files, ${folderIds.length + mountRoots.length} folders.`);
         } catch (e) {
             console.error(`[AutoCleanup] Failed for user ${userId}:`, e);
         }
@@ -1813,17 +2295,59 @@ export async function markFileOpened(db, messageId, userId) {
     return { updated: !!(result && result.meta && result.meta.changes > 0) };
 }
 
-// 计算“每个目录的整条路径是否被加密 / 是否已删除”的公共 CTE。
+// 计算“每个目录的整条路径是否被加密 / 删除 / 管理员隐藏”的公共 CTE。
 // 占位符顺序：两个 userId（递归起点与递归步），外层查询再自行绑定 userId。
 const VISIBLE_FOLDER_CTE = `
-    WITH RECURSIVE folder_ancestry(id, parent_id, is_locked, is_deleted, depth) AS (
-        SELECT id, parent_id, (password IS NOT NULL AND password != ''), is_deleted, 0
-        FROM folders WHERE user_id = ?
+    WITH RECURSIVE folder_ancestry(id, parent_id, is_locked, is_deleted, is_hidden, is_foreign_mount, depth) AS (
+        SELECT f.id, f.parent_id,
+               (f.password IS NOT NULL AND f.password != '') AS is_locked,
+               (f.is_deleted OR EXISTS(
+                   SELECT 1 FROM mount_aliases ma
+                   JOIN folders source_mount
+                     ON source_mount.id = ma.mount_folder_id AND source_mount.user_id = ma.owner_user_id
+                   WHERE ma.alias_folder_id = f.id AND ma.user_id = f.user_id
+                     AND (source_mount.is_deleted = 1 OR source_mount.deleted_at IS NOT NULL)
+               )) AS is_deleted,
+               EXISTS(
+                   SELECT 1 FROM mount_aliases ma
+                   JOIN mount_folder_hides mh
+                     ON mh.mount_folder_id = ma.mount_folder_id AND mh.user_id = ma.user_id
+                   WHERE ma.alias_folder_id = f.id AND ma.user_id = f.user_id
+               ),
+               EXISTS(
+                   SELECT 1 FROM mount_aliases ma
+                   WHERE ma.alias_folder_id = f.id AND ma.user_id = f.user_id
+                     AND ma.owner_user_id != f.user_id
+               ),
+               0
+        FROM folders f WHERE f.user_id = ?
         UNION ALL
-        SELECT fa.id, f.parent_id, (fa.is_locked OR (f.password IS NOT NULL AND f.password != '')), (fa.is_deleted OR f.is_deleted), fa.depth + 1
-        FROM folders f JOIN folder_ancestry fa ON f.id = fa.parent_id WHERE f.user_id = ? AND fa.depth < 100
+        SELECT fa.id, parent.parent_id,
+               (fa.is_locked OR (parent.password IS NOT NULL AND parent.password != '')),
+               (fa.is_deleted OR parent.is_deleted),
+               (fa.is_hidden OR EXISTS(
+                   SELECT 1 FROM mount_aliases ma
+                   JOIN mount_folder_hides mh
+                     ON mh.mount_folder_id = ma.mount_folder_id AND mh.user_id = ma.user_id
+                   WHERE ma.alias_folder_id = parent.id AND ma.user_id = parent.user_id
+               )),
+               (fa.is_foreign_mount OR EXISTS(
+                   SELECT 1 FROM mount_aliases ma
+                   WHERE ma.alias_folder_id = parent.id AND ma.user_id = parent.user_id
+                     AND ma.owner_user_id != parent.user_id
+               )),
+               fa.depth + 1
+        FROM folders parent JOIN folder_ancestry fa ON parent.id = fa.parent_id
+        WHERE parent.user_id = ? AND fa.depth < 100
     ),
-    folder_status AS ( SELECT id, MAX(is_locked) as is_path_locked, MAX(is_deleted) as is_path_deleted FROM folder_ancestry GROUP BY id )
+    folder_status AS (
+        SELECT id,
+               MAX(is_locked) AS is_path_locked,
+               MAX(is_deleted) AS is_path_deleted,
+               MAX(is_hidden) AS is_path_hidden,
+               MAX(is_foreign_mount) AS is_path_foreign_mount
+        FROM folder_ancestry GROUP BY id
+    )
 `;
 
 // 收藏 / 最近访问 / 标签视图：与搜索一致，只返回未删除且不在加密路径下的项目
@@ -1835,7 +2359,8 @@ async function queryVisibleItems(db, userId, { fileWhere = '1=1', folderWhere = 
         SELECT ${SAFE_SELECT_MESSAGE_ID}, ${ALL_FILE_COLUMNS}, ${SAFE_SELECT_ID_AS_TEXT}, f.fileName as name, 'file' as type
         FROM files f JOIN folder_status fs ON f.folder_id = fs.id
         WHERE f.user_id = ? AND f.is_deleted = 0 AND f.deleted_at IS NULL
-          AND fs.is_path_locked = 0 AND fs.is_path_deleted = 0 AND (${fileWhere})
+          AND fs.is_path_locked = 0 AND fs.is_path_deleted = 0 AND fs.is_path_hidden = 0
+          AND (${fileWhere})
         ORDER BY ${fileOrder} LIMIT ?`,
         [userId, userId, userId, ...fileParams, safeLimit]
     );
@@ -1843,7 +2368,8 @@ async function queryVisibleItems(db, userId, { fileWhere = '1=1', folderWhere = 
         SELECT f.id, f.name, f.parent_id, f.starred, 'folder' as type, (f.password IS NOT NULL AND f.password != '') as is_locked
         FROM folders f JOIN folder_status fs ON f.id = fs.id
         WHERE f.user_id = ? AND f.is_deleted = 0 AND f.deleted_at IS NULL
-          AND fs.is_path_locked = 0 AND fs.is_path_deleted = 0 AND (${folderWhere})
+          AND fs.is_path_locked = 0 AND fs.is_path_deleted = 0 AND fs.is_path_hidden = 0
+          AND (${folderWhere})
         ORDER BY ${folderOrder} LIMIT ?`,
         [userId, userId, userId, ...folderParams, safeLimit]
     );
@@ -1887,7 +2413,7 @@ export async function listTags(db, userId) {
         VISIBLE_FOLDER_CTE + `
         SELECT f.tags FROM files f JOIN folder_status fs ON f.folder_id = fs.id
         WHERE f.user_id = ? AND f.is_deleted = 0 AND f.deleted_at IS NULL
-          AND fs.is_path_locked = 0 AND fs.is_path_deleted = 0
+          AND fs.is_path_locked = 0 AND fs.is_path_deleted = 0 AND fs.is_path_hidden = 0
           AND f.tags IS NOT NULL AND f.tags != ''`,
         [userId, userId, userId]
     );

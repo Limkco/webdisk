@@ -59,7 +59,6 @@
             <button id="starredViewBtn" class="btn" title="查看收藏"><i class="fas fa-star"></i> 收藏</button>
             <button id="recentViewBtn" class="btn" title="最近访问的文件"><i class="fas fa-clock"></i> 最近</button>
             <button id="tagsViewBtn" class="btn" title="按标签筛选"><i class="fas fa-tags"></i> 标签</button>
-            <button id="sharedMountsViewBtn" class="btn" title="查看共享给我的挂载目录"><i class="fas fa-users"></i> 共享给我</button>
         </div>
         <div class="right-tools">
             <button id="multiSelectToggleBtn" class="icon-btn" title="多选模式"><i class="fas fa-check-square"></i></button>
@@ -129,8 +128,6 @@
         <div class="menu-item normal-mode-btn item-action" id="downloadBtn"><i class="fas fa-download"></i> 下载</div>
         <div class="menu-separator normal-mode-btn item-action"></div>
         <div class="menu-item normal-mode-btn item-action" id="shareBtn"><i class="fas fa-share-alt"></i> 分享</div>
-        <div class="menu-item normal-mode-btn item-action" id="mountShareBtn"><i class="fas fa-user-plus"></i> 共享挂载目录</div>
-        <div class="menu-item normal-mode-btn item-action" id="leaveMountShareBtn"><i class="fas fa-sign-out-alt"></i> 退出共享</div>
         <div class="menu-item normal-mode-btn item-action" id="moveBtn"><i class="fas fa-arrows-alt"></i> 移动</div>
         <div class="menu-item normal-mode-btn item-action" id="renameBtn"><i class="fas fa-signature"></i> 重命名</div>
         <div class="menu-item normal-mode-btn item-action" id="batchRenameBtn"><i class="fas fa-pen"></i> 批量重命名</div>
@@ -235,26 +232,6 @@
                 <button id="copyLinkBtn" class="btn primary-btn" style="margin-top:10px;">复制链接</button>
                 <div id="shareQrContainer" class="qr-box"></div>
                 <p style="margin-top:12px; font-size:0.85rem;"><a href="/shares">管理全部分享链接 →</a></p>
-            </div>
-        </div>
-    </div>
-
-    <!-- 指定用户共享挂载目录 -->
-    <div id="mountShareModal" class="modal">
-        <div class="modal-content" style="width:560px; max-width:95vw; max-height:88vh; overflow:auto;">
-            <span class="close-button" id="closeMountShareBtn">&times;</span>
-            <h3><i class="fas fa-users"></i> 共享挂载目录</h3>
-            <p id="mountShareTargetName" style="color:#666;"></p>
-            <p style="font-size:0.9rem;color:#666;">被授权用户拥有完全读写权限。改动会作用于同一份 WebDAV 内容；撤销访问不会删除远端文件。</p>
-            <div id="mountShareStatus" role="status" style="margin:8px 0;color:#dc3545;"></div>
-            <div class="form-group" style="display:flex;gap:8px;align-items:center;">
-                <select id="mountShareUserSelect" class="form-control" style="flex:1;"></select>
-                <button type="button" id="grantMountShareBtn" class="btn primary-btn">授权</button>
-            </div>
-            <h4>当前授权</h4>
-            <div id="mountShareCurrentList" style="max-height:260px;overflow:auto;">加载中...</div>
-            <div class="modal-actions">
-                <button type="button" id="cancelMountShareBtn" class="btn">关闭</button>
             </div>
         </div>
     </div>

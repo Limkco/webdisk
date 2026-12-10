@@ -150,7 +150,7 @@ export class WebDAVStorage {
         return { fileId: safe, thumbId: null };
     }
 
-    async moveObject(sourceKey, targetKey) {
+    async moveObject(sourceKey, targetKey, { overwrite = false } = {}) {
         const source = toSafeStorageKey(sourceKey);
         const target = toSafeStorageKey(targetKey);
         if (!source || !target) throw new Error('WebDAV 移动路径无效');
@@ -158,7 +158,7 @@ export class WebDAVStorage {
         if (slash >= 0) await this.ensureDir(target.slice(0, slash));
         const res = await fetch(this.urlFor(source), {
             method: 'MOVE',
-            headers: this.authHeaders({ Destination: this.urlFor(target), Overwrite: 'F' })
+            headers: this.authHeaders({ Destination: this.urlFor(target), Overwrite: overwrite ? 'T' : 'F' })
         });
         if (res.status === 412 || res.status === 409) throw new Error('远端已存在同名项目');
         if (res.status === 405 || res.status === 501) throw new Error('此 WebDAV 服务不支持 MOVE，无法执行重命名或移动');
@@ -166,7 +166,7 @@ export class WebDAVStorage {
         return { fileId: target };
     }
 
-    async moveDirectory(sourceKey, targetKey) {
+    async moveDirectory(sourceKey, targetKey, { overwrite = false } = {}) {
         const source = toSafeStorageKey(sourceKey);
         const target = toSafeStorageKey(targetKey);
         if (!source || !target) throw new Error('WebDAV 移动目录路径无效');
@@ -174,7 +174,7 @@ export class WebDAVStorage {
         if (slash >= 0) await this.ensureDir(target.slice(0, slash));
         const res = await fetch(this.dirUrl(source), {
             method: 'MOVE',
-            headers: this.authHeaders({ Destination: this.dirUrl(target), Overwrite: 'F' })
+            headers: this.authHeaders({ Destination: this.dirUrl(target), Overwrite: overwrite ? 'T' : 'F' })
         });
         if (res.status === 412 || res.status === 409) throw new Error('远端已存在同名项目');
         if (res.status === 405 || res.status === 501) throw new Error('此 WebDAV 服务不支持 MOVE，无法执行重命名或移动');
@@ -276,46 +276,83 @@ export class WebDAVStorage {
         return { fileId: target, thumbId: null };
     }
 
+    async deleteObject(key) {
+        const safe = toSafeStorageKey(key || '');
+        if (!safe) throw new Error('WebDAV 对象路径无效');
+        const res = await fetch(this.urlFor(safe), { method: 'DELETE', headers: this.authHeaders() });
+        if (res.status === 207) throw new Error('WebDAV 删除对象返回未完全成功的多状态响应');
+        if (!res.ok && res.status !== 404) {
+            throw new Error(`WebDAV 删除对象失败: ${res.status} ${res.statusText}`);
+        }
+        return { removed: res.status !== 404 };
+    }
+
+    async deleteDirectory(dirPath) {
+        const safe = toSafeStorageKey(dirPath || '');
+        if (!safe || isInternalKey(safe)) throw new Error('WebDAV 目录路径无效');
+        const res = await fetch(this.dirUrl(safe), { method: 'DELETE', headers: this.authHeaders() });
+        if (res.status === 404) return { removed: false };
+        if (res.status === 207) {
+            const body = await res.text();
+            const statuses = [...body.matchAll(/<(?:[A-Za-z0-9]+:)?status>\s*HTTP\/\d(?:\.\d)?\s+(\d{3})/gi)]
+                .map(match => Number(match[1]));
+            if (!statuses.length || statuses.some(status => (status < 200 || status >= 300) && status !== 404)) {
+                throw new Error('WebDAV 删除目录返回未完全成功的多状态响应');
+            }
+            return { removed: true };
+        }
+        if (!res.ok) throw new Error(`WebDAV 删除目录失败: ${res.status} ${res.statusText}`);
+        return { removed: true };
+    }
+
     async remove(files, folders, userId) {
-        const requestedFolders = (folders || [])
-            .map(folder => toSafeStorageKey(folder.mount_path || folder.remotePath || ''))
-            .filter(Boolean);
+        const requestedFolders = [];
+        for (const folder of folders || []) {
+            const rawPath = folder.mount_path || folder.remotePath || '';
+            if (!rawPath) continue; // 普通 WebDAV 目录没有远端路径映射。
+            const safePath = toSafeStorageKey(rawPath);
+            if (!safePath || isInternalKey(safePath)) throw new Error('WebDAV 目录路径无效');
+            requestedFolders.push(safePath);
+        }
         // 删除最上层目录即可；WebDAV DELETE collection 会递归删除其内容。
         const folderPaths = requestedFolders
             .filter(path => !requestedFolders.some(parent => parent !== path && path.startsWith(`${parent}/`)))
             .sort((a, b) => a.localeCompare(b));
 
+        const targets = [];
+        for (const file of files || []) {
+            if (!file?.file_id) continue;
+            const safeKey = toSafeStorageKey(file.file_id);
+            if (!safeKey) throw new Error('WebDAV 对象路径无效');
+            targets.push(safeKey);
+        }
+
+        const failures = [];
         const removedPrefixes = [];
         for (const path of folderPaths) {
             try {
-                const res = await fetch(this.dirUrl(path), { method: 'DELETE', headers: this.authHeaders() });
-                if (!res.ok && res.status !== 404) {
-                    console.error(`WebDAV directory delete failed (${path}): ${res.status}`);
-                } else {
-                    removedPrefixes.push(path);
-                }
+                await this.deleteDirectory(path);
+                removedPrefixes.push(path);
             } catch (e) {
-                console.error(`WebDAV directory delete error (${path}):`, e);
+                failures.push(`目录删除失败（${path}）：${e.message}`);
             }
         }
 
-        const targets = (files || []).map(f => toSafeStorageKey(f.file_id || '')).filter(Boolean)
-            .filter(key => !removedPrefixes.some(prefix => key === prefix || key.startsWith(`${prefix}/`)));
+        const standaloneTargets = targets.filter(key =>
+            !removedPrefixes.some(prefix => key === prefix || key.startsWith(`${prefix}/`))
+        );
         const CONCURRENT_LIMIT = 5;
-        for (let i = 0; i < targets.length; i += CONCURRENT_LIMIT) {
-            const chunk = targets.slice(i, i + CONCURRENT_LIMIT);
-            await Promise.all(chunk.map(async (path) => {
-                try {
-                    await fetch(this.urlFor(path), {
-                        method: 'DELETE',
-                        headers: this.authHeaders()
-                    });
-                } catch (e) {
-                    console.error(`WebDAV Delete Error (${path}):`, e);
+        for (let i = 0; i < standaloneTargets.length; i += CONCURRENT_LIMIT) {
+            const chunk = standaloneTargets.slice(i, i + CONCURRENT_LIMIT);
+            const results = await Promise.allSettled(chunk.map(path => this.deleteObject(path)));
+            for (let index = 0; index < results.length; index++) {
+                if (results[index].status === 'rejected') {
+                    failures.push(`对象删除失败（${chunk[index]}）：${results[index].reason?.message || '未知错误'}`);
                 }
-            }));
+            }
         }
         // 不自动清理空父目录：挂载路径可能本身就是该目录，删单个文件不能连带删挂载点。
+        if (failures.length) throw new Error(`WebDAV 删除失败：${failures.join('；')}`);
     }
 
     async deleteDirIfEmpty(dirPath) {

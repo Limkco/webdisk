@@ -768,11 +768,67 @@
 
     let adminMountBrowserMounts = [];
 
+    async function loadAdminMountHides() {
+        const select = document.getElementById('adminMountBrowserSelect');
+        const status = document.getElementById('adminMountHideStatus');
+        const list = document.getElementById('adminMountHideList');
+        if (!select || !status || !list) return;
+        const value = select.value;
+        const [, rawMountFolderId] = String(value || '').split(':');
+        const mountFolderId = Number.parseInt(rawMountFolderId, 10);
+        if (!Number.isInteger(mountFolderId) || mountFolderId <= 0) {
+            status.textContent = '请选择挂载目录以管理可见性。';
+            list.replaceChildren();
+            return;
+        }
+        status.textContent = '正在读取用户可见性…';
+        list.textContent = '加载中…';
+        try {
+            const res = await axios.get(`/api/admin/mount-hides?mountFolderId=${encodeURIComponent(mountFolderId)}`);
+            const users = res.data.users || [];
+            list.replaceChildren();
+            if (users.length === 0) {
+                list.textContent = '没有其他用户；挂载所属用户始终可见。';
+            }
+            for (const user of users) {
+                const row = document.createElement('div');
+                row.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:12px;padding:7px 0;border-bottom:1px solid #eee;';
+                const label = document.createElement('span');
+                label.textContent = `${user.username} · ${user.hidden ? '已隐藏' : '默认可见（完整读写）'}`;
+                const toggle = document.createElement('button');
+                toggle.type = 'button';
+                toggle.className = user.hidden ? 'btn success-btn' : 'btn';
+                toggle.textContent = user.hidden ? '重新开放' : '隐藏';
+                toggle.addEventListener('click', async () => {
+                    const hidden = !user.hidden;
+                    if (hidden && !window.confirm(`对用户「${user.username}」隐藏此挂载目录？其将立即失去读写访问。`)) return;
+                    toggle.disabled = true;
+                    try {
+                        await axios.post('/api/admin/mount-hides', { mountFolderId, userId: user.id, hidden });
+                        await loadAdminMountHides();
+                    } catch (e) {
+                        status.textContent = e.response?.data?.message || e.message || '更新可见性失败';
+                        toggle.disabled = false;
+                    }
+                });
+                row.append(label, toggle);
+                list.appendChild(row);
+            }
+            status.textContent = `挂载「${res.data.mount?.name || ''}」：默认开放给所有用户（所属用户除外，不可隐藏）。`;
+        } catch (e) {
+            list.textContent = '无法加载用户可见性。';
+            status.textContent = e.response?.data?.message || e.message || '加载隐藏例外失败';
+        }
+    }
+
+    document.getElementById('adminMountBrowserSelect')?.addEventListener('change', loadAdminMountHides);
+
     async function loadAdminMounts() {
         const select = document.getElementById('adminMountBrowserSelect');
         const status = document.getElementById('adminMountBrowserStatus');
         const contents = document.getElementById('adminMountBrowserContents');
         if (!select || !status || !contents) return;
+        const previousSelection = select.value;
         status.textContent = '正在加载全站挂载目录...';
         try {
             const res = await axios.get('/api/admin/mount-browser');
@@ -782,6 +838,7 @@
                 select.add(new Option('-- 没有挂载目录 --', ''));
                 status.textContent = '当前没有可浏览的挂载目录。';
                 contents.textContent = '没有挂载目录。';
+                await loadAdminMountHides();
                 return;
             }
             select.add(new Option('-- 选择挂载目录 --', ''));
@@ -791,8 +848,12 @@
                 const label = `${mount.ownerName} / ${mount.name} → ${mount.remotePath}（${mount.sourceName} · ${mount.sourceType}${alias}）`;
                 select.add(new Option(label, value));
             }
+            if (adminMountBrowserMounts.some(mount => `${mount.userId}:${mount.folderId}` === previousSelection)) {
+                select.value = previousSelection;
+            }
             status.textContent = `已加载 ${adminMountBrowserMounts.length} 个挂载目录。`;
             contents.textContent = '选择目录后点击“打开”查看文件与子目录。';
+            await loadAdminMountHides();
         } catch (e) {
             select.innerHTML = '';
             select.add(new Option('-- 加载失败 --', ''));

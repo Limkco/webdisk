@@ -163,17 +163,21 @@ export class S3Storage {
             if (lastSlash !== -1) dirsToCheck.add(key.substring(0, lastSlash));
         }
 
-        // 分批并发删除，避免触发 Worker 子请求限制
+        // 分批并发删除，避免触发 Worker 子请求限制。404 视为已删除，其他失败必须
+        // 向上抛出，避免调用方在对象仍存在时先清除数据库记录。
         const CONCURRENT_LIMIT = 10;
         for (let i = 0; i < keysToDelete.length; i += CONCURRENT_LIMIT) {
             const chunk = keysToDelete.slice(i, i + CONCURRENT_LIMIT);
-            await Promise.all(chunk.map(async (key) => {
-                try {
-                    await this.client.fetch(this.objectUrl(key), { method: 'DELETE' });
-                } catch (e) {
-                    console.error(`S3 delete failed (${key}):`, e);
+            const results = await Promise.allSettled(chunk.map(async (key) => {
+                const response = await this.client.fetch(this.objectUrl(key), { method: 'DELETE' });
+                if (!response.ok && response.status !== 404) {
+                    throw new Error(`HTTP ${response.status}`);
                 }
             }));
+            const failures = results.flatMap((result, index) => result.status === 'rejected'
+                ? [`${chunk[index]}: ${result.reason?.message || '未知错误'}`]
+                : []);
+            if (failures.length) throw new Error(`S3 删除失败：${failures.join('；')}`);
         }
 
         const dirsArray = Array.from(dirsToCheck);

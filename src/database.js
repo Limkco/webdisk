@@ -99,18 +99,27 @@ export default class Database {
             );
         `);
 
-        // 挂载目录授权：每位被授权用户有自己的虚拟挂载点，但映射到同一 WebDAV 路径。
+        // 全局挂载目录：每个用户目录树中的挂载别名映射到同一个源目录。
+        // 挂载默认对所有用户可见；mount_folder_hides 只记录管理员配置的隐藏例外。
         await this.run(`
-            CREATE TABLE IF NOT EXISTS mount_shares (
+            CREATE TABLE IF NOT EXISTS mount_aliases (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                owner_folder_id INTEGER NOT NULL,
+                mount_folder_id INTEGER NOT NULL,
                 owner_user_id INTEGER NOT NULL,
-                shared_user_id INTEGER NOT NULL,
-                shared_folder_id INTEGER NOT NULL,
-                permission TEXT NOT NULL DEFAULT 'full',
+                user_id INTEGER NOT NULL,
+                alias_folder_id INTEGER NOT NULL,
                 created_at INTEGER NOT NULL,
-                UNIQUE(owner_folder_id, shared_user_id),
-                UNIQUE(shared_folder_id)
+                UNIQUE(mount_folder_id, user_id),
+                UNIQUE(alias_folder_id)
+            );
+        `);
+        await this.run(`
+            CREATE TABLE IF NOT EXISTS mount_folder_hides (
+                mount_folder_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                hidden_by INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY(mount_folder_id, user_id)
             );
         `);
 
@@ -213,6 +222,44 @@ export default class Database {
         }
 
         // ---------------------------------------------------------------------
+        // 旧挂载目录逐用户授权 → 全局挂载别名映射。
+        // 原已授权用户保留现有根目录别名；新表不再表达授权，未配置隐藏例外的用户都可见。
+        // 迁移完成后移除旧授权表，避免旧数据继续影响访问判断。
+        // ---------------------------------------------------------------------
+        try {
+            const legacyMountShares = await this.get(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'mount_shares'"
+            );
+            if (legacyMountShares) {
+                const rows = await this.all(
+                    `SELECT owner_folder_id, owner_user_id, shared_user_id, shared_folder_id, created_at
+                     FROM mount_shares`
+                );
+                for (const row of rows) {
+                    const source = await this.get(
+                        'SELECT id FROM folders WHERE id = ? AND user_id = ? AND mount_source_id IS NOT NULL',
+                        [row.owner_folder_id, row.owner_user_id]
+                    );
+                    const alias = await this.get(
+                        'SELECT id FROM folders WHERE id = ? AND user_id = ?',
+                        [row.shared_folder_id, row.shared_user_id]
+                    );
+                    if (!source || !alias) continue;
+                    await this.run(
+                        `INSERT OR IGNORE INTO mount_aliases
+                         (mount_folder_id, owner_user_id, user_id, alias_folder_id, created_at)
+                         VALUES (?, ?, ?, ?, ?)`,
+                        [row.owner_folder_id, row.owner_user_id, row.shared_user_id, row.shared_folder_id, row.created_at || Date.now()]
+                    );
+                }
+                await this.run('DROP TABLE mount_shares');
+                log(`Migration: 已将 ${rows.length} 条旧挂载授权转换为全局挂载别名`);
+            }
+        } catch (e) {
+            console.warn('Migration Warning (legacy mount shares):', e.message);
+        }
+
+        // ---------------------------------------------------------------------
         // 旧版分享链接迁移：files/folders 上的 share_* 列 → shares 表（每个项目一条）
         // 迁移完成后清空旧列，保证重复执行不会把已撤销的链接“复活”。
         // ---------------------------------------------------------------------
@@ -269,8 +316,9 @@ export default class Database {
             'CREATE INDEX IF NOT EXISTS idx_versions_file ON file_versions(message_id)',
             'CREATE INDEX IF NOT EXISTS idx_shares_item ON shares(item_type, item_id)',
             'CREATE INDEX IF NOT EXISTS idx_shares_user ON shares(user_id)',
-            'CREATE INDEX IF NOT EXISTS idx_mount_shares_owner ON mount_shares(owner_user_id, owner_folder_id)',
-            'CREATE INDEX IF NOT EXISTS idx_mount_shares_recipient ON mount_shares(shared_user_id)',
+            'CREATE INDEX IF NOT EXISTS idx_mount_aliases_source ON mount_aliases(mount_folder_id, owner_user_id)',
+            'CREATE INDEX IF NOT EXISTS idx_mount_aliases_user ON mount_aliases(user_id, alias_folder_id)',
+            'CREATE INDEX IF NOT EXISTS idx_mount_folder_hides_user ON mount_folder_hides(user_id, mount_folder_id)',
             'CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at)',
             'CREATE INDEX IF NOT EXISTS idx_audit_user ON audit_logs(user_id, created_at)',
             'CREATE INDEX IF NOT EXISTS idx_metrics_day ON metrics_daily(day)'
