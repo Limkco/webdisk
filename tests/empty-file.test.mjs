@@ -240,6 +240,64 @@ test('Telegram 非 JSON 错误响应不向用户泄露原始响应内容', async
     await app.settle();
 });
 
+test('Telegram 图片上传跳过客户端缩略图，永久删除时清除原消息', async (t) => {
+    const originalFetch = globalThis.fetch;
+    const sentMessages = [];
+    const deletedMessages = [];
+    globalThis.fetch = async (input, init = {}) => {
+        const url = String(input);
+        if (url.endsWith('/sendDocument')) {
+            const body = init.body;
+            const document = body.get('document');
+            const thumbnail = body.get('thumbnail');
+            sentMessages.push({ documentName: document?.name, thumbnailName: thumbnail?.name || null });
+            const messageId = 100 + sentMessages.length;
+            return new Response(JSON.stringify({
+                ok: true,
+                result: {
+                    message_id: messageId,
+                    document: {
+                        file_id: `tg-file-${messageId}`,
+                        ...(thumbnail ? { thumbnail: { file_id: `tg-thumb-${messageId}` } } : {})
+                    }
+                }
+            }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (url.endsWith('/deleteMessages')) {
+            deletedMessages.push(JSON.parse(init.body));
+            return new Response(JSON.stringify({ ok: true, result: true }), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' }
+            });
+        }
+        throw new Error(`Unexpected Telegram request: ${url}`);
+    };
+    t.after(() => { globalThis.fetch = originalFetch; });
+
+    const app = await createTestApp({ config: {
+        storageMode: 'telegram',
+        telegram: { botToken: '123456:TEST', chatId: '789' }
+    } });
+    t.after(() => app.d1.close());
+
+    const uploaded = await app.upload([{
+        name: 'photo.jpg', content: 'original image', type: 'image/jpeg', thumb: 'small preview'
+    }]);
+    assert.equal(uploaded.status, 200);
+    assert.equal((await uploaded.json()).success, true);
+    assert.deepEqual(sentMessages, [{ documentName: 'photo.jpg', thumbnailName: null }],
+        'Telegram 频道只应收到原文件，不应发送客户端生成的缩略图');
+
+    const row = app.d1.query(`SELECT CAST(message_id AS TEXT) AS message_id FROM files WHERE fileName = 'photo.jpg'`)[0];
+    const deleted = await app.json('/api/delete', {
+        files: [row.message_id], folders: [], permanent: true
+    });
+    assert.equal(deleted.status, 200);
+    assert.deepEqual(deletedMessages, [{ chat_id: '789', message_ids: [101] }],
+        '删除时只需永久删除唯一的原文件消息');
+    await app.settle();
+});
+
 test('打包下载：空文件写入 0 字节条目，不请求存储后端', async () => {
     const downloaded = [];
     const storage = {
