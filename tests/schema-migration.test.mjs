@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
+import Database from '../src/database.js';
 import { createTestApp, startFakeWebDAV } from './helpers/test-app.mjs';
 
 // 回归：结构版本升级后必须真的补列。
@@ -32,6 +33,30 @@ test('KV 里的旧 schema 标记不会阻止新列迁移', async (t) => {
     // 标记也升级成带版本号的形式，避免每次请求都重跑迁移
     const marker = await app.env.CONFIG_KV.get('schema_ready_v1');
     assert.match(String(marker), /^v\d+:/, `标记应带版本号，实际是 ${marker}`);
+});
+
+test('并发首次请求共享 schema 迁移，不污染全局 console', async (t) => {
+    const app = await createTestApp({ config: {} });
+    t.after(() => app.d1.close());
+    await app.env.CONFIG_KV.delete('schema_ready_v1');
+
+    const originalInitDB = Database.prototype.initDB;
+    const originalLog = console.log;
+    let initCalls = 0;
+    Database.prototype.initDB = async function (options) {
+        initCalls++;
+        // 留出并发窗口，确保所有请求都撞上同一次冷启动迁移。
+        await new Promise(resolve => setTimeout(resolve, 10));
+        return originalInitDB.call(this, options);
+    };
+    t.after(() => { Database.prototype.initDB = originalInitDB; });
+
+    const path = `/api/folder/${encodeURIComponent(app.encryptedRootId)}`;
+    const responses = await Promise.all(Array.from({ length: 20 }, () => app.request(path)));
+    assert.ok(responses.every(response => response.status === 200), '并发请求都应等待迁移完成');
+    assert.equal(initCalls, 1, '同一 D1 绑定上的并发请求只执行一次迁移');
+    assert.equal(console.log, originalLog, '迁移过程不能改写 isolate 的全局 logger');
+    await app.settle();
 });
 
 test('迁移完成后，涉及新列的接口都能正常工作', async (t) => {
