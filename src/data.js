@@ -331,13 +331,13 @@ const FOLDER_SOURCE_CTE = `
 export async function getSourceUsage(db, fallbackStorageId = null) {
     const rows = await db.all(
         `${FOLDER_SOURCE_CTE}
-         SELECT COALESCE(r.source_id, ?) AS source_id,
+         SELECT COALESCE(fi.storage_id, r.source_id, ?) AS source_id,
                 COUNT(*) AS files,
                 COALESCE(SUM(fi.size), 0) AS bytes
          FROM files fi
          JOIN resolved r ON fi.folder_id = r.id
          WHERE fi.is_deleted = 0 AND fi.deleted_at IS NULL
-         GROUP BY COALESCE(r.source_id, ?)`,
+         GROUP BY COALESCE(fi.storage_id, r.source_id, ?)`,
         // 占位符顺序：CTE 1 个 + SELECT 1 个 + GROUP BY 1 个
         [fallbackStorageId, fallbackStorageId, fallbackStorageId]
     );
@@ -350,14 +350,15 @@ export async function getSourceUsage(db, fallbackStorageId = null) {
 
 /** 单个源的实际占用 */
 export async function getSingleSourceUsage(db, sourceId, fallbackStorageId = sourceId) {
-    // 占位符顺序：CTE 里 1 个（根目录回落默认源）+ WHERE 里 2 个
+    // 占位符顺序：CTE 里 1 个（根目录回落默认源）+ WHERE 里 3 个
+    // 归属优先级：文件自己记录的 storage_id > 所在目录解析出的源 > 默认源
     const row = await db.get(
         `${FOLDER_SOURCE_CTE}
          SELECT COUNT(*) AS files, COALESCE(SUM(fi.size), 0) AS bytes
          FROM files fi
          JOIN resolved r ON fi.folder_id = r.id
          WHERE fi.is_deleted = 0 AND fi.deleted_at IS NULL
-           AND COALESCE(r.source_id, ?) = ?`,
+           AND COALESCE(fi.storage_id, r.source_id, ?) = ?`,
         [fallbackStorageId, fallbackStorageId, sourceId]
     );
     return { bytes: Number(row?.bytes) || 0, files: Number(row?.files) || 0 };

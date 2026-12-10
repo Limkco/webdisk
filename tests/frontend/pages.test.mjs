@@ -147,6 +147,8 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
             { id: 2, username: 'bob', is_admin: 0, used_storage_bytes: 50, max_storage_bytes: 0 }
         ] } },
         'GET /api/admin/invites': { data: { invites: [{ code: 'ABCD-EFGH-JKLM', maxUses: 3, usedCount: 1, expiresAt: 1800000000000, createdAt: 1, createdBy: 'admin', expired: false, exhausted: false }] } },
+        'POST /api/admin/storages': { data: { success: true, id: 'src-b' } },
+        'POST /api/admin/storage-test': { data: { success: true, message: 'S3 连接成功（存储桶: b）', latencyMs: 9 } },
         'GET /api/admin/storages': { data: {
             defaultStorageId: 'src-a',
             storages: [
@@ -171,8 +173,13 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
     document.dispatchEvent(new window.Event('DOMContentLoaded'));
     await tick(50);
 
-    assert.equal(document.getElementById('r2Option').disabled, true, '未绑定 R2 时应禁用选项');
-    assert.match(document.getElementById('currentModeLabel').textContent, /WebDAV/);
+    // 存储配置收敛到「存储源」这一处：不再有全局存储模式切换与三个旧配置区块
+    assert.equal(document.getElementById('storageModeSelect'), null, '不应再有「存储模式设置」下拉');
+    assert.equal(document.getElementById('s3Section'), null, '不应再有独立的 S3 配置区块');
+    assert.equal(document.getElementById('webdavSection'), null, '不应再有独立的 WebDAV 配置区块');
+    assert.equal(document.getElementById('telegramSection'), null, '不应再有独立的 Telegram 配置区块');
+    assert.ok(document.getElementById('multiStorageSection'), '应有存储源区块');
+    assert.ok(document.getElementById('newStorageType'), '添加存储源时应能选类型');
     assert.equal(document.querySelectorAll('#userList .user-list-item').length, 2);
     assert.equal(document.getElementById('reconcileUserSelect').options.length, 2);
     assert.equal(document.getElementById('metricsUserSelect').options.length, 3);
@@ -195,13 +202,16 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
     assert.equal(rowB.querySelectorAll('div > div').length, 0, '无上限时没有进度条');
     assert.ok(!/NaN|undefined|null/.test(document.getElementById('storageSourceList').textContent), '不能出现 NaN/undefined/null');
     assert.match(document.getElementById('storageOrphanHint').textContent, /已删除的源/, '提示已删除源上的残留占用');
-    assert.equal(document.querySelectorAll('[data-storage-quota]').length, 2);
+    // 每个源都要能单独「编辑」「测试」——这是多类型共存的关键入口
+    assert.equal(document.querySelectorAll('[data-storage-edit]').length, 2);
+    assert.equal(document.querySelectorAll('[data-storage-test]').length, 2);
+    assert.equal(document.querySelectorAll('[data-storage-quota]').length, 0, '上限已并入编辑表单，不再单列按钮');
 
-    window.testStorage('webdav');
+    // 点「测试」→ 按源 id 测试（不再走全局 mode）
+    document.querySelector('[data-storage-test="src-b"]').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
     await tick(20);
-    const testCall = calls.find(c => c[0] === 'POST' && c[1] === '/api/admin/storage-test');
-    assert.equal(testCall[2].mode, 'webdav');
-    assert.equal(testCall[2].webdav.endpoint, 'https://dav.example.com');
+    let testCall = calls.find(c => c[0] === 'POST' && c[1] === '/api/admin/storage-test');
+    assert.equal(testCall[2].id, 'src-b');
 
     window.runReconcile();
     await tick(20);
@@ -212,16 +222,105 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
     await tick(20);
     assert.ok(calls.some(c => c[0] === 'POST' && c[1] === '/api/admin/invites'));
 
-    window.prompt = () => '2GB';
-    document.querySelector('[data-storage-quota="src-b"]').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+    // 点「编辑」→ 表单加载该源并切成「保存修改」态；保存时带上 id 和 quotaBytes
+    document.querySelector('[data-storage-edit="src-b"]').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
     await tick(20);
-    const quotaCall = calls.find(c => c[0] === 'POST' && c[1] === '/api/admin/storages/update' && c[2].id === 'src-b');
-    assert.ok(quotaCall, '点「设上限」应提交 quotaBytes');
-    assert.equal(quotaCall[2].quotaBytes, '2GB');
+    assert.equal(document.getElementById('newStorageType').value, 's3', '编辑时应带出该源的类型');
+    assert.equal(document.getElementById('newStorageName').value, '源B');
+    assert.match(document.getElementById('submitStorageSourceBtn').textContent, /保存修改/);
+    assert.notEqual(document.getElementById('cancelStorageEditBtn').style.display, 'none', '编辑时应出现取消按钮');
+
+    document.getElementById('newStorageQuota').value = '2GB';
+    document.getElementById('submitStorageSourceBtn').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+    await tick(20);
+    const saveCall = calls.find(c => c[0] === 'POST' && c[1] === '/api/admin/storages' && c[2].id === 'src-b');
+    assert.ok(saveCall, '编辑保存应提交到 /api/admin/storages 并带上 id');
+    assert.equal(saveCall[2].quotaBytes, '2GB');
+    assert.equal(saveCall[2].type, 's3');
+
+    // 保存后表单复位，避免下次新增沿用上一次的编辑目标
+    assert.match(document.getElementById('submitStorageSourceBtn').textContent, /添加存储源/);
+    assert.equal(document.getElementById('cancelStorageEditBtn').style.display, 'none');
 
     window.revokeSessions(2, 'bob');
     await tick(20);
     assert.ok(calls.some(c => c[0] === 'POST' && c[1] === '/api/admin/revoke-sessions' && c[2].userId === 2));
+    assert.deepEqual(errors, []);
+});
+
+test('admin.html：添加存储源时能选不同类型，两种类型可以共存', async () => {
+    const { window, document, inline, errors } = boot('admin.html');
+    const calls = [];
+    let created = [];
+    stubAxios(window, {
+        'GET /api/admin/storage-mode': { data: { mode: 'webdav', available: ['s3', 'webdav', 'telegram', 'r2'], r2Bound: false } },
+        'GET /api/admin/storages': () => ({ data: { defaultStorageId: 'webdav-1', storages: created, orphanUsage: [] } }),
+        'POST /api/admin/storages': (url) => ({ data: { success: true, id: 'new' } }),
+        'POST /api/admin/storage-test': { data: { success: true, message: '连接成功', latencyMs: 5 } },
+        'GET /api/admin/users-with-quota': { data: { users: [] } },
+        'GET /api/admin/invites': { data: { invites: [] } },
+        'GET /api/admin/metrics': { data: { series: [], users: [] } },
+        'GET /api/admin/audit': { data: { logs: [] } }
+    }, calls);
+
+    await tick(100);
+    inline.forEach(code => window.eval(code));
+    document.dispatchEvent(new window.Event('DOMContentLoaded'));
+    await tick(60);
+
+    const submit = () => document.getElementById('submitStorageSourceBtn')
+        .dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+    const changeType = (type) => {
+        const sel = document.getElementById('newStorageType');
+        sel.value = type;
+        sel.dispatchEvent(new window.Event('change', { bubbles: true }));
+    };
+
+    // 1) 空列表时自动展开添加表单，别让人在空表里找入口
+    assert.equal(document.getElementById('addStorageDetails').open, true, '没有任何源时应自动展开添加表单');
+
+    // 2) 加一个 WebDAV 源
+    changeType('webdav');
+    assert.notEqual(document.getElementById('newStorageWebdavFields').style.display, 'none');
+    assert.equal(document.getElementById('newStorageS3Fields').style.display, 'none', '选 WebDAV 时不应显示 S3 字段');
+    document.getElementById('newStorageName').value = '家里 NAS';
+    document.getElementById('newStorageWebdavEndpoint').value = 'http://127.0.0.1:9101';
+    document.getElementById('newStorageQuota').value = '500GB';
+    submit();
+    await tick(30);
+
+    let call = calls.filter(c => c[0] === 'POST' && c[1] === '/api/admin/storages').pop();
+    assert.equal(call[2].type, 'webdav');
+    assert.equal(call[2].name, '家里 NAS');
+    assert.equal(call[2].quotaBytes, '500GB');
+    assert.equal(call[2].config.endpoint, 'http://127.0.0.1:9101');
+    assert.equal(call[2].id, undefined, '新增时不应带 id');
+
+    // 3) 紧接着再加一个 S3 源——类型必须能真的切过去
+    changeType('s3');
+    assert.notEqual(document.getElementById('newStorageS3Fields').style.display, 'none');
+    assert.equal(document.getElementById('newStorageWebdavFields').style.display, 'none', '选 S3 时不应显示 WebDAV 字段');
+    document.getElementById('newStorageName').value = '主 S3';
+    document.getElementById('newStorageS3Endpoint').value = 'http://127.0.0.1:9301';
+    document.getElementById('newStorageS3Bucket').value = 'bucket';
+    submit();
+    await tick(30);
+
+    call = calls.filter(c => c[0] === 'POST' && c[1] === '/api/admin/storages').pop();
+    assert.equal(call[2].type, 's3', '第二次添加必须是 S3，而不是沿用上一次的 WebDAV');
+    assert.equal(call[2].config.bucketName, 'bucket');
+    assert.equal(call[2].config.endpoint, 'http://127.0.0.1:9301');
+    assert.equal(document.getElementById('newStorageQuota').value, '', '添加后表单应复位，避免把上限带错');
+
+    // 4) 「测试这个配置」按 type + config 提交，不走全局 mode
+    document.getElementById('newStorageType').value = 'webdav';
+    document.getElementById('newStorageWebdavEndpoint').value = 'http://dav.example';
+    window.testNewStorageSource();
+    await tick(30);
+    const testCall = calls.filter(c => c[0] === 'POST' && c[1] === '/api/admin/storage-test').pop();
+    assert.equal(testCall[2].type, 'webdav');
+    assert.equal(testCall[2].config.endpoint, 'http://dav.example');
+
     assert.deepEqual(errors, []);
 });
 

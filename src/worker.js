@@ -2647,16 +2647,34 @@ app.get('/api/file/presign/:messageId', async (c) => {
     }
 });
 
+// 解析目录实际所属的源 id：挂载点 > 目录自身 > 沿父链继承 > 默认源
+async function folderSourceId(c, db, folder) {
+    if (!folder) return c.get('storageId') || null;
+    if (folder.mount_source_id) return folder.mount_source_id;
+    try {
+        return await lookupFolderStorageId(db, folder.id, c.get('config') || {});
+    } catch (e) {
+        return folder.storage_id || c.get('storageId') || null;
+    }
+}
+
+// 目录所属的源对应的存储实例（找不到就返回 null，让调用方回退到默认源）
+function storageForSourceId(c, sourceId) {
+    if (!sourceId) return null;
+    try {
+        return getStorageById(sourceId, c.get('config') || {}, c.env);
+    } catch (e) {
+        console.warn(`存储源 ${sourceId} 不可用:`, e.message);
+        return null;
+    }
+}
+
 app.post('/api/upload/presign', async (c) => {
     const body = await c.req.json().catch(() => null);
     if (!body) return c.json({ success: false, message: '请求格式错误' }, 400);
 
     const user = c.get('user');
     const db = c.get('db');
-    const storage = c.get('storage');
-    if (!storage || typeof storage.presignUpload !== 'function') {
-        return c.json({ success: false, supported: false, message: '当前存储后端不支持直传（仅 S3 兼容后端支持）' }, 400);
-    }
 
     const folderId = parseInt(decrypt(body.folderId));
     if (isNaN(folderId)) return c.json({ success: false, message: '无效的目录 ID' }, 400);
@@ -2665,13 +2683,25 @@ app.post('/api/upload/presign', async (c) => {
     const access = await getFolderAccess(c, db, folderId, user.id);
     if (!access.allowed) return c.json({ success: false, message: '目标目录已加密且未解锁，禁止上传' }, 403);
 
+    // 直传必须follow目录所属的源，不能一律用默认源：
+    // 否则对象会被写进默认源，而记录要么指向别的源（读不到），要么 storage_id 为空（换默认源后读不到）。
+    const targetSourceId = await folderSourceId(c, db, folder);
+    const storage = storageForSourceId(c, targetSourceId);
+    if (!storage || typeof storage.presignUpload !== 'function') {
+        // 目标目录所在的源不支持直传：让前端回退到「经 Worker 代理上传」
+        return c.json({
+            success: false,
+            supported: false,
+            message: '目标目录所在的存储源不支持直传（仅 S3 兼容后端支持），请改用代理上传'
+        }, 400);
+    }
+
     const size = Number(body.size);
     if (!Number.isFinite(size) || size < 0) return c.json({ success: false, message: '文件大小无效' }, 400);
     if (size > 5 * 1024 * 1024 * 1024) return c.json({ success: false, message: '单个文件不能超过 5 GB' }, 400);
     if (!(await data.checkQuota(db, user.id, size))) return c.json({ success: false, message: '空间不足' }, 413);
     {
         // 源级配额（①）：直传目标目录所属的源
-        const targetSourceId = folder.mount_source_id || folder.storage_id || c.get('storageId') || null;
         const sourceQuotaMsg = await sourceQuotaError(c, targetSourceId, size);
         if (sourceQuotaMsg) return c.json({ success: false, message: sourceQuotaMsg }, 413);
     }
@@ -2700,9 +2730,6 @@ app.post('/api/upload/complete', async (c) => {
 
     const user = c.get('user');
     const db = c.get('db');
-    const config = c.get('config');
-    const storage = c.get('storage');
-    if (!storage) return c.json({ success: false, message: '存储服务未配置' }, 500);
 
     const key = typeof body.key === 'string' ? body.key : '';
     if (!key || !verifySignedToken(`upload:${user.id}:${key}`, body.ticket)) {
@@ -2715,6 +2742,15 @@ app.post('/api/upload/complete', async (c) => {
     if (!folder) return c.json({ success: false, message: '目标目录不存在' }, 404);
     const access = await getFolderAccess(c, db, folderId, user.id);
     if (!access.allowed) return c.json({ success: false, message: '目标目录已加密且未解锁' }, 403);
+
+    // 与 presign 用同一个源：head() 和入库的 storage_id/storage_type 都要指向对象真正所在的源
+    const targetSourceId = await folderSourceId(c, db, folder);
+    const storage = storageForSourceId(c, targetSourceId);
+    if (!storage) return c.json({ success: false, message: '目标目录所在的存储源不可用' }, 500);
+    const multiSource = Array.isArray(c.get('config')?.storages) && c.get('config').storages.length > 0;
+    const targetStorageType = multiSource
+        ? (findStorage(c.get('config') || {}, targetSourceId)?.type || findStorage(c.get('config') || {}, defaultStorageId(c.get('config')))?.type || null)
+        : (c.get('config')?.storageMode || null);
 
     const finalName = data.sanitizeName(body.name);
     if (!finalName) return c.json({ success: false, message: '文件名无效' }, 400);
@@ -2764,7 +2800,8 @@ app.post('/api/upload/complete', async (c) => {
                 mimetype: contentType,
                 thumb_file_id: null,
                 tg_message_id: null,
-                storage_type: config.storageMode || existing.storage_type || null
+                storage_type: targetStorageType || existing.storage_type || null,
+                storage_id: multiSource ? (targetSourceId || null) : null
             }, user.id);
             if (oldFile.file_id && oldFile.file_id !== key) await archiveOrRecycle(c, db, oldFile, user.id);
         } else {
@@ -2777,7 +2814,7 @@ app.post('/api/upload/complete', async (c) => {
                 thumb_file_id: null,
                 tg_message_id: null,
                 date: Date.now()
-            }, folderId, user.id, config.storageMode);
+            }, folderId, user.id, targetStorageType, multiSource ? (targetSourceId || null) : null);
         }
         recordUsage(c, user.id, 'upload', size);
         return c.json({ success: true, name: finalName, size });
@@ -3206,6 +3243,8 @@ app.get('/api/admin/storages/:id/browse', adminMiddleware, async (c) => {
     }
 });
 
+// 存储概览：只读。管理面板不再有「存储模式」这个概念（见 OpenList：只维护源列表），
+// 但旧部署的 storageMode / s3 / webdav / telegram 配置仍然会被识别成一个源，所以这里只报告状态。
 app.get('/api/admin/storage-mode', adminMiddleware, async (c) => {
     const config = c.get('config') || {};
     const activeId = defaultStorageId(config);
@@ -3217,7 +3256,7 @@ app.get('/api/admin/storage-mode', adminMiddleware, async (c) => {
         storages: listStorages(config).length,
         available: STORAGE_MODES,
         r2Bound: !!c.env.R2,
-        // 只有单源且是 S3 时才支持直链预签名（多源时按文件自己的源判断）
+        // 只有 S3 类型支持直链预签名（多源时按目标目录所属的源判断）
         presignSupported: (active ? active.type : config.storageMode) === 's3'
     });
 });
@@ -3341,28 +3380,61 @@ app.post('/api/admin/storage-mode', adminMiddleware, async (c) => {
     return c.json({ success: true });
 });
 
-// 连接测试：允许使用表单中尚未保存的配置；留空的密钥沿用已保存的值
+// 连接测试：按「存储源」测试。三种用法：
+//   1. { id }                       测已保存的源
+//   2. { type, config }             测表单里还没保存的内容
+//   3. { mode, s3/webdav/telegram } 旧调用方式，内部转成 2
+// 不依赖 listStorages 的「旧配置合成」逻辑：直接按类型构造临时源来测，
+// 这样即使 storageMode 为空、只有 s3/webdav 段，也能正常测试。
 app.post('/api/admin/storage-test', adminMiddleware, async (c) => {
     const body = await c.req.json().catch(() => ({}));
-    const mode = body.mode;
-    if (!STORAGE_MODES.includes(mode)) {
-        return c.json({ success: false, message: '不支持的存储模式' }, 400);
+    const config = c.get('config') || {};
+
+    let sourceId = typeof body.id === 'string' && body.id ? body.id : '';
+    let type = STORAGE_MODES.includes(body.type) ? body.type : '';
+    let sourceConfig = (body.config && typeof body.config === 'object') ? body.config : null;
+
+    // 旧调用方式：{ mode, webdav: {...} }
+    if (!type && STORAGE_MODES.includes(body.mode)) {
+        type = body.mode;
+        const legacySection = body[type];
+        if (legacySection && typeof legacySection === 'object') {
+            sourceConfig = { ...legacySection };
+        }
     }
 
-    const saved = await c.get('configManager').load();
-    const tempConfig = { ...saved, storageMode: mode };
-    for (const section of ['s3', 'webdav', 'telegram']) {
-        if (!body[section] || typeof body[section] !== 'object') continue;
-        const merged = { ...(saved[section] || {}) };
-        for (const [key, value] of Object.entries(body[section])) {
-            if (['password', 'secretAccessKey', 'botToken'].includes(key) && value === '') continue;
-            merged[key] = value;
-        }
-        tempConfig[section] = merged;
+    if (!sourceId && !type) {
+        return c.json({ success: false, message: '请指定要测试的存储源' }, 400);
     }
 
     try {
-        const storage = getStorage(mode, tempConfig, c.env);
+        let storage;
+        if (sourceId && !sourceConfig) {
+            // 测已保存的源（源不存在/已停用会在这里报错）
+            storage = getStorageById(sourceId, config, c.env);
+        } else {
+            const saved = sourceId ? findStorage(config, sourceId) : null;
+            type = type || saved?.type;
+            if (!STORAGE_MODES.includes(type)) {
+                return c.json({ success: false, message: `未知的存储类型：${type || '未指定'}` }, 400);
+            }
+            // 以同类型已保存源为底（旧配置也能取到 s3 / webdav / telegram 段），
+            // 再用表单里填的值覆盖；留空的密文字段保持原值。
+            const base = { ...(saved?.config || config[type] || {}) };
+            const merged = { ...base };
+            for (const [key, value] of Object.entries(sourceConfig || {})) {
+                if (SECRET_STORAGE_FIELDS.includes(key) && value === '') continue;
+                merged[key] = value;
+            }
+            // Telegram 未填时沿用环境变量的兜底凭据
+            if (type === 'telegram' && !merged.botToken && !merged.chatId) {
+                merged.botToken = c.env.TG_BOT_TOKEN;
+                merged.chatId = c.env.TG_CHAT_ID;
+            }
+            const tempSource = { id: sourceId || `__test-${type}`, type, name: 'test', config: merged, enabled: true };
+            storage = getStorageById(tempSource.id, { ...config, storages: [tempSource] }, c.env);
+        }
+
         if (typeof storage.test !== 'function') {
             return c.json({ success: false, message: '该后端不支持连接测试' }, 400);
         }
