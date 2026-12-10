@@ -51,6 +51,17 @@ test('旧配置（单一 storageMode）被识别为一个源，行为不变', as
     // 没有任何配置时为空
     assert.deepEqual(listStorages({}), []);
     assert.equal(defaultStorageId({}), null);
+
+    // 显式默认源已停用时，回退到仍启用的源；全部停用时不返回不可用源
+    const disabledDefault = {
+        storages: [
+            { id: 'off', type: 'webdav', enabled: false },
+            { id: 'on', type: 's3', enabled: true }
+        ],
+        defaultStorageId: 'off'
+    };
+    assert.equal(defaultStorageId(disabledDefault), 'on');
+    assert.equal(defaultStorageId({ storages: [disabledDefault.storages[0]], defaultStorageId: 'off' }), null);
 });
 
 test('目录继承父目录的存储源', async () => {
@@ -289,6 +300,35 @@ test('存储源 CRUD：新增、校验、默认源、占用保护、删除', asy
     assert.equal((await (await app.request('/api/admin/storages')).json()).storages.length, 0);
 });
 
+test('停用默认源后切换到启用源，且停用源不能再设为默认', async (t) => {
+    const davA = await startFakeWebDAV();
+    const davB = await startFakeWebDAV();
+    t.after(() => { davA.server.close(); davB.server.close(); });
+    const app = await createTestApp({ config: {
+        storages: [
+            { id: 'src-a', type: 'webdav', name: '默认 A', enabled: true, config: { endpoint: davA.endpoint } },
+            { id: 'src-b', type: 'webdav', name: '备用 B', enabled: true, config: { endpoint: davB.endpoint } }
+        ],
+        defaultStorageId: 'src-a'
+    } });
+    t.after(() => app.d1.close());
+
+    const disabled = await app.json('/api/admin/storages/update', { id: 'src-a', enabled: false });
+    assert.equal(disabled.status, 200);
+    assert.equal((await app.kv.get('config', { type: 'json' })).defaultStorageId, 'src-b');
+
+    const setDisabledDefault = await app.json('/api/admin/storages/update', { setDefault: 'src-a' });
+    assert.equal(setDisabledDefault.status, 409);
+    assert.match((await setDisabledDefault.json()).message, /停用的存储源不能设为默认/);
+
+    const upload = await app.upload([{ name: 'root-after-disable.txt', content: 'still available' }]);
+    assert.equal(upload.status, 200);
+    assert.equal((await upload.json()).success, true);
+    assert.equal(davA.objects.size, 0);
+    assert.equal(davB.objects.size, 1, '根目录应改用剩余启用的默认源');
+    assert.equal(app.d1.query(`SELECT storage_id FROM files WHERE fileName = 'root-after-disable.txt'`)[0].storage_id, 'src-b');
+});
+
 test('删除自动识别的旧版存储源后不会重新出现', async (t) => {
     const app = await createTestApp({
         config: { storageMode: 'webdav', webdav: { endpoint: 'https://legacy.example' } }
@@ -480,6 +520,76 @@ test('同时挂载 S3 和 WebDAV：各自的目录分别读写，互不干扰', 
     assert.equal(usage['src-dav'].files, 1);
     assert.equal(usage['src-dav'].bytes, 'to dav'.length);
     assert.equal(usage['src-s3'].files, 2);
+});
+
+test('默认源初始化失败时仍可上传到明确指定的源目录，根目录返回具体原因', async (t) => {
+    const dav = await startFakeWebDAV();
+    t.after(() => dav.server.close());
+    const app = await createTestApp({ config: {
+        storages: [
+            { id: 'src-bad', type: 's3', name: '配置错误的默认源', enabled: true, config: { endpoint: 'https://s3.example', region: 'auto', accessKeyId: 'AK', secretAccessKey: 'SK' } },
+            { id: 'src-dav', type: 'webdav', name: '可用 WebDAV', enabled: true, config: { endpoint: dav.endpoint } }
+        ],
+        defaultStorageId: 'src-bad'
+    } });
+    t.after(() => app.d1.close());
+    const rootId = app.accounts.tester.rootId;
+
+    const rootUpload = await app.upload([{ name: 'root.txt', content: 'root' }]);
+    assert.equal(rootUpload.status, 503);
+    assert.match((await rootUpload.json()).message, /S3 存储模式已启用，但配置不完整/);
+
+    const folder = (await mkFolder(app, 'WebDAV 目录', rootId, 'src-dav')).folder;
+    const folderUpload = await app.upload([{ name: 'dav.txt', content: 'ok' }], 'rename', { folderId: folder.id });
+    assert.equal(folderUpload.status, 200);
+    assert.equal((await folderUpload.json()).success, true);
+    assert.equal(dav.objects.size, 1, '显式分配 WebDAV 的目录应独立完成上传');
+    assert.equal(app.d1.query(`SELECT storage_id FROM files WHERE fileName = 'dav.txt'`)[0].storage_id, 'src-dav');
+
+    const nested = (await mkFolder(app, '继承目录', folder.id)).folder;
+    await app.db.run('UPDATE folders SET storage_id = NULL WHERE id = ?', [nested.id]);
+    const nestedUpload = await app.upload([{ name: 'inherited.txt', content: 'nested' }], 'rename', { folderId: nested.id });
+    assert.equal(nestedUpload.status, 200);
+    assert.equal((await nestedUpload.json()).success, true);
+    assert.equal(dav.objects.size, 2, '没有直接 storage_id 的子目录也应继承父目录的源');
+    assert.equal(app.d1.query(`SELECT storage_id FROM files WHERE fileName = 'inherited.txt'`)[0].storage_id, 'src-dav');
+});
+
+test('默认 WebDAV 上传在其重叠挂载目录中不重复收录', async (t) => {
+    const dav = await startFakeWebDAV();
+    t.after(() => dav.server.close());
+    const app = await createTestApp({ config: {
+        storages: [{ id: 'src-dav', type: 'webdav', name: '默认 NAS', enabled: true, config: { endpoint: dav.endpoint } }],
+        defaultStorageId: 'src-dav'
+    } });
+    t.after(() => app.d1.close());
+
+    const userId = app.accounts.tester.id;
+    const rootId = app.accounts.tester.rootId;
+    const mountPath = `/${userId}/${rootId}`;
+    dav.directories.add(mountPath);
+    const mount = await app.db.run(
+        'INSERT INTO folders (name, parent_id, user_id, mount_source_id, mount_path, is_deleted) VALUES (?, ?, ?, ?, ?, 0)',
+        ['同源挂载', rootId, userId, 'src-dav', mountPath]
+    );
+    const mountId = mount.meta.last_row_id;
+
+    const uploaded = await app.upload([{ name: 'root-only.txt', content: 'same physical object' }]);
+    assert.equal(uploaded.status, 200);
+    const originalRow = app.d1.query(`SELECT message_id, folder_id, fileName, file_id FROM files WHERE fileName = 'root-only.txt'`)[0];
+    assert.ok(originalRow);
+    assert.equal(originalRow.folder_id, rootId);
+
+    const mountedView = await app.request(`/api/folder/${encodeURIComponent(app.encryptId(mountId))}`);
+    assert.equal(mountedView.status, 200);
+    const mountedContents = (await mountedView.json()).contents;
+    assert.equal(mountedContents.files.length, 0, '挂载视图不应再把根目录同一物理对象作为另一条目显示');
+
+    const rows = app.d1.query('SELECT message_id, folder_id, fileName, file_id FROM files');
+    assert.equal(rows.length, 1, '同一 WebDAV 对象只保留一个本地记录');
+    assert.equal(rows[0].message_id, originalRow.message_id);
+    assert.equal(rows[0].folder_id, rootId, '同步挂载目录不能把原始根目录记录移走');
+    assert.equal(rows[0].fileName, 'root-only.txt');
 });
 
 test('直传跟随目录所属的源，而不是默认源', async (t) => {

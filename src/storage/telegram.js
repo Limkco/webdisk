@@ -33,14 +33,24 @@ export class TelegramStorage {
             body: formData
         });
 
-        if (!res.ok) {
-            const errText = await res.text();
-            throw new Error(`Telegram Upload Error: ${res.status} - ${errText}`);
-        }
-
-        const data = await res.json();
-        if (!data.ok) {
-            throw new Error(`Telegram API Error: ${data.description}`);
+        const responseText = await res.text();
+        let data = null;
+        try {
+            data = JSON.parse(responseText);
+        } catch (e) { /* 下方会使用不包含原始响应内容的安全提示 */ }
+        if (!res.ok || !data?.ok) {
+            let detail = typeof data?.description === 'string' ? data.description : '';
+            detail = detail.replace(/\s+/g, ' ').trim();
+            for (const secret of [this.botToken, this.chatId].filter(Boolean)) {
+                detail = detail.split(String(secret)).join('[已隐藏]');
+            }
+            detail = detail
+                .replace(/\b(bot\d+:)[A-Za-z0-9_-]+/gi, '$1[已隐藏]')
+                .replace(/https?:\/\/[^\s"'<>]+/gi, '[服务地址]')
+                .slice(0, 300);
+            if (!detail) detail = res.ok ? 'Telegram API 返回无效响应' : 'Telegram API 未提供具体原因';
+            const status = res.status ? `（HTTP ${res.status}）` : '';
+            throw new Error(`Telegram 上传失败${status}：${detail}`);
         }
 
         // 获取 file_id
