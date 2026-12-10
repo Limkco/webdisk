@@ -2054,7 +2054,9 @@ app.post('/api/move', async (c) => {
             }
         }
 
-        await data.moveItems(db, storage, parsedFileIds, parsedFolderIds, tid, userId, conflictMode);
+        await data.moveItems(db, storage, parsedFileIds, parsedFolderIds, tid, userId, conflictMode, {
+            config: c.get('config') || {}
+        });
         return c.json({ success: true });
     } catch (e) {
         console.error('Move failed:', e);

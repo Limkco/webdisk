@@ -908,7 +908,72 @@ async function mergeFolders(db, sourceId, targetId, userId, conflictMode, depth 
 // 10. 移动与重命名 (Exports)
 // =================================================================================
 
-export async function moveItems(db, storage, fileIds = [], folderIds = [], targetFolderId, userId, conflictMode = 'rename') {
+// 移动前的跨源检查：所有要移动的项目必须与目标目录属于同一个存储源。
+// 返回 true 表示“没有需要移动的项目”（调用方可直接返回成功）。
+async function assertSameStorageSource(db, config, targetId, fileIds, folderIds, userId) {
+    const { lookupFolderStorageId, listStorages, findStorage } = await import('./storage/index.js');
+    const sources = listStorages(config);
+    // 没有多源配置时不需要检查（单源部署行为完全不变）
+    if (sources.length === 0) return fileIds.length === 0 && folderIds.length === 0;
+
+    const targetSourceId = await lookupFolderStorageId(db, targetId, config);
+    const sourceName = (id) => {
+        const found = findStorage(config, id);
+        return found ? found.name : String(id || '默认源');
+    };
+
+    const describe = (id) => `「${sourceName(id)}」`;
+
+    // 文件：位置由它所在目录决定
+    for (const fileId of fileIds) {
+        const file = await db.get(
+            'SELECT fileName, folder_id FROM files WHERE message_id = ? AND user_id = ? AND is_deleted = 0',
+            [fileId, userId]
+        );
+        if (!file) continue; // 交给后续逻辑报“文件不存在”
+        if (String(file.folder_id) === String(targetId)) continue;
+        const fileSourceId = await lookupFolderStorageId(db, file.folder_id, config);
+        if (fileSourceId !== targetSourceId) {
+            throw new Error(`不能跨存储源移动：文件「${file.fileName}」在 ${describe(fileSourceId)}，目标是 ${describe(targetSourceId)}。请先在同一个源内移动。`);
+        }
+    }
+
+    // 目录：自身归属（或挂载点挂的源）决定；被移动的整个子树上不能有别的源
+    for (const rawId of folderIds) {
+        const fid = parseInt(rawId, 10);
+        if (!Number.isInteger(fid)) continue;
+        const folder = await db.get(
+            'SELECT id, name, parent_id, storage_id, mount_source_id FROM folders WHERE id = ? AND user_id = ? AND is_deleted = 0',
+            [fid, userId]
+        );
+        if (!folder) continue;
+        const folderSourceId = folder.mount_source_id || (await lookupFolderStorageId(db, fid, config));
+        if (folderSourceId !== targetSourceId) {
+            throw new Error(`不能跨存储源移动：文件夹「${folder.name}」在 ${describe(folderSourceId)}，目标是 ${describe(targetSourceId)}。`);
+        }
+        // 子树里如果有别的源（挂载点或后期指定的源），移动会导致归属错乱
+        const foreign = await db.get(
+            `WITH RECURSIVE subtree(id) AS (
+                 SELECT id FROM folders WHERE id = ? AND user_id = ?
+                 UNION ALL
+                 SELECT f.id FROM folders f JOIN subtree s ON f.parent_id = s.id WHERE f.user_id = ?
+             )
+             SELECT g.name, COALESCE(g.mount_source_id, g.storage_id) AS src
+             FROM folders g JOIN subtree s ON g.id = s.id
+             WHERE COALESCE(g.mount_source_id, g.storage_id) IS NOT NULL
+               AND COALESCE(g.mount_source_id, g.storage_id) != ?
+             LIMIT 1`,
+            [fid, userId, userId, targetSourceId]
+        );
+        if (foreign) {
+            throw new Error(`不能跨存储源移动：文件夹「${folder.name}」里包含属于 ${describe(foreign.src)} 的内容（${foreign.name}），请先处理。`);
+        }
+    }
+
+    return fileIds.length === 0 && folderIds.length === 0;
+}
+
+export async function moveItems(db, storage, fileIds = [], folderIds = [], targetFolderId, userId, conflictMode = 'rename', options = {}) {
     const targetId = parseInt(targetFolderId, 10);
     if (!Number.isInteger(targetId)) throw new Error('无效的目标文件夹');
 
@@ -917,6 +982,12 @@ export async function moveItems(db, storage, fileIds = [], folderIds = [], targe
         [targetId, userId]
     );
     if (!target) throw new Error('目标文件夹不存在');
+
+    // 禁止跨存储源移动：移动只改元数据（folder_id / parent_id），对象仍留在原源上。
+    // 若目标目录属于另一个源，数据库记录与实际对象位置会分离（读得到但位置错乱），
+    // 因此这里直接拒绝。真正搬运对象需要“读+写+删”，大文件会超时，单独做比较稳妥。
+    const config = options.config || {};
+    if (await assertSameStorageSource(db, config, targetId, fileIds, folderIds, userId)) return { success: true };
 
     // 1. 处理文件移动
     for (const fileId of fileIds) {

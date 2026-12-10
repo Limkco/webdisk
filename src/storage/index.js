@@ -226,6 +226,23 @@ export function resolveStorageIdForFolder(folder, config = {}) {
     return defaultStorageId(config);
 }
 
+/**
+ * 查一个目录实际所属的源 id（沿父链继承；挂载点取它挂的源）。
+ * 用在“禁止跨源移动”这类判定上：必须看真实归属，而不是只看这一行。
+ */
+export async function lookupFolderStorageId(db, folderId, config = {}) {
+    let current = folderId;
+    let guard = 0;
+    while (current != null && guard++ < 64) {
+        const row = await db.get('SELECT id, parent_id, storage_id, mount_source_id FROM folders WHERE id = ?', [current]);
+        if (!row) break;
+        if (row.mount_source_id) return row.mount_source_id;
+        if (row.storage_id) return row.storage_id;
+        current = row.parent_id;
+    }
+    return defaultStorageId(config);
+}
+
 export function clearStorageCache() {
     instanceCache.clear();
 }
