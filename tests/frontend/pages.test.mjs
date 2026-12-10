@@ -137,6 +137,7 @@ test('shares.js：链接列表、二维码、按 token 撤销', async () => {
 test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / 强制下线', async () => {
     const { window, document, inline, errors } = boot('admin.html');
     const calls = [];
+    let mountFolderLoads = 0;
     stubAxios(window, {
         'GET /api/admin/storage-mode': { data: { mode: 'webdav', available: ['s3', 'webdav', 'telegram', 'r2'], r2Bound: false, presignSupported: false } },
         'GET /api/admin/s3': { data: { s3: { endpoint: 'https://s3.example.com', region: 'auto', bucketName: 'b', accessKeyId: 'AK', hasSecretAccessKey: true } } },
@@ -150,6 +151,21 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
         'POST /api/admin/storages': { data: { success: true, id: 'src-b' } },
         'POST /api/admin/storages/update': { data: { success: true } },
         'POST /api/admin/storage-test': { data: { success: true, message: 'S3 连接成功（存储桶: b）', latencyMs: 9 } },
+        'GET /api/admin/mount-folders': () => {
+            const folderLists = [
+                [
+                    { id: 12, name: '照片', path: '/照片', mountable: true, mounted: false },
+                    { id: 18, name: '已挂载目录', path: '/网盘', mountable: false, mounted: true }
+                ],
+                [
+                    { id: 12, name: '照片', path: '/照片', mountable: false, mounted: true },
+                    { id: 18, name: '已挂载目录', path: '/网盘', mountable: false, mounted: true }
+                ],
+                []
+            ];
+            return { data: { folders: folderLists[Math.min(mountFolderLoads++, folderLists.length - 1)] } };
+        },
+        'POST /api/admin/mount': { data: { success: true, path: '/photos' } },
         'GET /api/admin/storages': { data: {
             defaultStorageId: 'src-a',
             storages: [
@@ -190,8 +206,32 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
     assert.equal(window.getComputedStyle(mountRow.querySelector('.form-group label')).minHeight, '2.6em', '三列标签统一高度，保证输入框水平对齐');
     const mountSourceSelect = document.getElementById('mountSourceId');
     assert.equal(mountSourceSelect.tagName, 'SELECT', '高级挂载应通过列表选择存储源');
-    assert.deepEqual([...mountSourceSelect.options].map(option => option.value), ['', 'src-a', 'src-b'], '列表仅提供已启用的源，不要求手动输入 ID');
+    assert.deepEqual([...mountSourceSelect.options].map(option => option.value), ['', 'src-a', 'src-b'], '列表仅提供已启用的源');
     assert.equal(mountSourceSelect.disabled, false);
+    const mountFolderSelect = document.getElementById('mountFolderId');
+    assert.equal(mountFolderSelect.tagName, 'SELECT', '目标文件夹应从列表中选择，不要求手动输入 ID');
+    assert.equal(document.querySelector('input#mountFolderId'), null);
+    assert.deepEqual([...mountFolderSelect.options].map(option => option.value), ['', '12', '18']);
+    assert.match(mountFolderSelect.options[1].textContent, /\/照片.*空目录，可挂载/);
+    assert.match(mountFolderSelect.options[2].textContent, /已挂载，可解除/);
+    mountFolderSelect.value = '12';
+    mountSourceSelect.value = 'src-a';
+    document.getElementById('mountPath').value = '/photos';
+    document.querySelector('[data-action="mountFolder"]').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+    await tick(30);
+    const mountCall = calls.find(call => call[0] === 'POST' && call[1] === '/api/admin/mount');
+    assert.deepEqual({ ...mountCall[2] }, { folderId: 12, sourceId: 'src-a', path: '/photos' });
+    assert.equal(mountFolderLoads, 2, '挂载后应刷新可选文件夹');
+    assert.equal(mountFolderSelect.disabled, false);
+    assert.equal(mountFolderSelect.options[1].dataset.mounted, '1', '成功挂载后状态应更新');
+    mountFolderSelect.value = '18';
+    document.querySelector('[data-action="unmountFolder"]').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+    await tick(30);
+    const unmountCall = calls.find(call => call[0] === 'POST' && call[1] === '/api/admin/mount' && call[2].unmount);
+    assert.deepEqual({ ...unmountCall[2] }, { folderId: 18, unmount: true });
+    assert.equal(mountFolderLoads, 3, '解除挂载后应刷新可选文件夹');
+    assert.equal(mountFolderSelect.disabled, true, '没有可挂载或已挂载目录时禁用选择器');
+    assert.match(mountFolderSelect.options[0].textContent, /没有可挂载或可解除的目录/);
     assert.equal(document.querySelectorAll('#userList .user-list-item').length, 2);
     assert.equal(document.getElementById('reconcileUserSelect').options.length, 2);
     assert.equal(document.getElementById('metricsUserSelect').options.length, 3);

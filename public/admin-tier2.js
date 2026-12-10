@@ -145,6 +145,7 @@
 
     async function loadStorageSources() {
         const tbody = document.getElementById('storageSourceList');
+        await loadMountFolders();
         try {
             const res = await axios.get('/api/admin/storages');
             storageSources = res.data.storages || [];
@@ -209,6 +210,32 @@
                 select.disabled = true;
             }
             if (tbody) tbody.innerHTML = `<tr><td colspan="5" style="color:#dc3545;">加载失败：${esc(e.response?.data?.message || e.message)}</td></tr>`;
+        }
+    }
+
+    async function loadMountFolders() {
+        const select = document.getElementById('mountFolderId');
+        if (!select) return;
+        const previousSelection = select.value;
+        select.disabled = true;
+        select.innerHTML = '<option value="">-- 正在加载目录 --</option>';
+        try {
+            const res = await axios.get('/api/admin/mount-folders');
+            const folders = res.data.folders || [];
+            select.innerHTML = folders.length
+                ? '<option value="">-- 选择文件夹 --</option>'
+                : '<option value="">-- 没有可挂载或可解除的目录 --</option>';
+            select.innerHTML += folders.map(folder => {
+                const status = folder.mounted ? '已挂载，可解除' : '空目录，可挂载';
+                return `<option value="${esc(folder.id)}" data-mountable="${folder.mountable ? '1' : '0'}" data-mounted="${folder.mounted ? '1' : '0'}">${esc(folder.path)}（${status}）</option>`;
+            }).join('');
+            select.disabled = folders.length === 0;
+            if (folders.some(folder => String(folder.id) === previousSelection)) {
+                select.value = previousSelection;
+            }
+        } catch (e) {
+            select.innerHTML = '<option value="">-- 加载目录列表失败 --</option>';
+            select.disabled = true;
         }
     }
 
@@ -504,25 +531,33 @@
     });
 
     async function mountFolder() {
-        const folderId = document.getElementById('mountFolderId')?.value;
+        const folderSelect = document.getElementById('mountFolderId');
+        const folderId = folderSelect?.value;
+        const selectedFolder = folderSelect?.selectedOptions?.[0];
         const sourceId = document.getElementById('mountSourceId')?.value;
         const path = document.getElementById('mountPath')?.value?.trim() || '/';
-        if (!folderId) return showMsg('请填写文件夹 ID', 'error');
-        if (!sourceId) return showMsg('请选择存储源', 'error');
+        if (!folderId) return showMsg('请选择要挂载的空文件夹', 'error');
+        if (selectedFolder?.dataset.mountable !== '1') return showMsg('该目录已挂载或不可挂载，请选择空目录', 'error');
+        if (!sourceId) return showMsg('请选择已启用的存储源', 'error');
         try {
             const res = await axios.post('/api/admin/mount', { folderId: Number(folderId), sourceId, path });
             showMsg(`已挂载到 ${res.data.path}`);
+            await loadMountFolders();
         } catch (e) {
             showMsg('挂载失败: ' + (e.response?.data?.message || e.message), 'error');
         }
     }
 
     async function unmountFolder() {
-        const folderId = document.getElementById('mountFolderId')?.value;
-        if (!folderId) return showMsg('请填写文件夹 ID', 'error');
+        const folderSelect = document.getElementById('mountFolderId');
+        const folderId = folderSelect?.value;
+        const selectedFolder = folderSelect?.selectedOptions?.[0];
+        if (!folderId) return showMsg('请选择已挂载的文件夹', 'error');
+        if (selectedFolder?.dataset.mounted !== '1') return showMsg('请选择已挂载的文件夹', 'error');
         try {
             await axios.post('/api/admin/mount', { folderId: Number(folderId), unmount: true });
             showMsg('已解除挂载');
+            await loadMountFolders();
         } catch (e) {
             showMsg('解除失败: ' + (e.response?.data?.message || e.message), 'error');
         }
