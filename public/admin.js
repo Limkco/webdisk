@@ -4,6 +4,7 @@
 
     // 存储当前用户列表数据，用于切换选择时自动填充配额
     let cachedUsers = [];
+    let currentUserId = null;
 
     // 监听用户选择变化，自动填入当前配额
     document.getElementById('quotaUserSelect').addEventListener('change', function() {
@@ -55,14 +56,24 @@
         
         try {
             const res = await axios.get('/api/admin/users-with-quota');
-            const users = res.data.users || [];
-            cachedUsers = users; // 缓存用户列表供配额换算使用
+            const allUsers = res.data.users || [];
+            const parsedCurrentUserId = Number(res.data.currentUserId);
+            currentUserId = Number.isFinite(parsedCurrentUserId) ? parsedCurrentUserId : null;
+            const currentUserIsDefaultAdmin = allUsers.some(user =>
+                Number(user.id) === currentUserId && String(user.username || '').toLowerCase() === 'admin'
+            );
+            const users = currentUserIsDefaultAdmin
+                ? allUsers
+                : allUsers.filter(user => String(user.username || '').toLowerCase() !== 'admin');
+            cachedUsers = users; // 缓存当前管理员可管理的用户列表供配额换算使用
             
             listEl.innerHTML = '';
             quotaSel.innerHTML = '<option value="">-- 选择用户 --</option>';
             scanSel.innerHTML = '';
 
             users.forEach(u => {
+                const isDefaultAdmin = String(u.username || '').toLowerCase() === 'admin';
+                const isCurrentUser = currentUserId !== null && Number(u.id) === currentUserId;
                 // 全部使用 DOM API / textContent 渲染，避免用户名注入 HTML
                 const div = document.createElement('div');
                 div.className = 'user-list-item';
@@ -85,10 +96,11 @@
                     disabledBadge.textContent = '已停用';
                     info.appendChild(disabledBadge);
                 }
-                if (u.username === 'admin') {
+                if (isDefaultAdmin) {
                     const defaultBadge = document.createElement('span');
                     defaultBadge.className = 'badge';
                     defaultBadge.textContent = '默认管理员（不可删除）';
+                    defaultBadge.title = '非默认管理员不能修改该账号密码';
                     info.appendChild(defaultBadge);
                 }
 
@@ -101,12 +113,14 @@
 
                 const actions = document.createElement('div');
 
-                const pwBtn = document.createElement('button');
-                pwBtn.className = 'btn warning-btn';
-                pwBtn.style.cssText = 'padding:2px 8px;font-size:0.8rem;margin-right:5px;';
-                pwBtn.innerHTML = '<i class="fas fa-key"></i> 修改密码';
-                pwBtn.addEventListener('click', () => changePassword(u.id, u.username));
-                actions.appendChild(pwBtn);
+                if (!isDefaultAdmin || isCurrentUser) {
+                    const pwBtn = document.createElement('button');
+                    pwBtn.className = 'btn warning-btn';
+                    pwBtn.style.cssText = 'padding:2px 8px;font-size:0.8rem;margin-right:5px;';
+                    pwBtn.innerHTML = '<i class="fas fa-key"></i> 修改密码';
+                    pwBtn.addEventListener('click', () => changePassword(u.id, u.username));
+                    actions.appendChild(pwBtn);
+                }
 
                 const kickBtn = document.createElement('button');
                 kickBtn.className = 'btn';
@@ -133,7 +147,7 @@
                     actions.appendChild(promoteBtn);
                 }
 
-                if (!u.is_admin && u.username !== 'admin') {
+                if (!isDefaultAdmin && !isCurrentUser) {
                     const delBtn = document.createElement('button');
                     delBtn.className = 'btn danger-btn';
                     delBtn.style.cssText = 'padding:2px 8px;font-size:0.8rem;';

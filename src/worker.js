@@ -972,6 +972,8 @@ const adminMiddleware = async (c, next) => {
     await next();
 };
 
+const isDefaultAdminUser = (user) => String(user?.username || '').toLowerCase() === 'admin';
+
 const USER_PERMISSION_DENIAL_MESSAGES = Object.freeze({
     viewHidden: '当前账号没有查看隐藏挂载目录的权限',
     passwordBypass: '当前账号无权免密访问该目录',
@@ -4437,13 +4439,21 @@ app.get('/api/user/audit', async (c) => {
 // =================================================================================
 
 app.get('/api/admin/users', adminMiddleware, async (c) => {
-    try { const users = await data.listAllUsers(c.get('db')); return c.json(users); } 
-    catch(e) { return c.json({success:false, message:e.message}, 500); }
+    try { const users = await data.listAllUsers(c.get('db')); return c.json(users); }
+    catch (e) { return c.json({ success: false, message: e.message }, 500); }
 });
 
 app.get('/api/admin/users-with-quota', adminMiddleware, async (c) => {
-    try { const users = await data.listAllUsersWithQuota(c.get('db')); return c.json({users}); } 
-    catch(e) { return c.json({success:false, message:e.message}, 500); }
+    try {
+        const currentUser = c.get('user');
+        const users = await data.listAllUsersWithQuota(c.get('db'));
+        const visibleUsers = isDefaultAdminUser(currentUser)
+            ? users
+            : users.filter(user => !isDefaultAdminUser(user));
+        return c.json({ users: visibleUsers, currentUserId: currentUser.id });
+    } catch (e) {
+        return c.json({ success: false, message: e.message }, 500);
+    }
 });
 
 app.post('/api/admin/user-permissions', adminMiddleware, async (c) => {
@@ -5943,8 +5953,10 @@ app.post('/api/admin/change-password', adminMiddleware, async (c) => {
     if (newPassword.length < 6 || newPassword.length > 256) {
         return c.json({ success: false, message: '密码长度需在 6-256 个字符之间' }, 400);
     }
-    if (!(await data.findUserById(c.get('db'), userId))) {
-        return c.json({ success: false, message: '用户不存在' }, 404);
+    const target = await data.findUserById(c.get('db'), userId);
+    if (!target) return c.json({ success: false, message: '用户不存在' }, 404);
+    if (isDefaultAdminUser(target) && !isDefaultAdminUser(c.get('user'))) {
+        return c.json({ success: false, message: '非默认管理员不能修改默认管理员密码' }, 403);
     }
 
     await data.changeUserPassword(c.get('db'), userId, bcrypt.hashSync(newPassword, 10));

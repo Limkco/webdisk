@@ -141,6 +141,7 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
     window.confirm = (message) => { confirmationMessages.push(String(message)); return true; };
     window.prompt = () => '团队资料';
     let mountFolderLoads = 0;
+    let currentUserId = 1;
     let bobIsAdmin = false;
     let bobIsDisabled = false;
     const bobPermissions = {
@@ -152,7 +153,7 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
         'GET /api/admin/s3': { data: { s3: { endpoint: 'https://s3.example.com', region: 'auto', bucketName: 'b', accessKeyId: 'AK', hasSecretAccessKey: true } } },
         'GET /api/admin/webdav': { data: [{ endpoint: 'https://dav.example.com', username: 'u', hasPassword: true }] },
         'GET /api/admin/telegram': { data: { chatId: '-100', hasBotToken: true } },
-        'GET /api/admin/users-with-quota': () => ({ data: { users: [
+        'GET /api/admin/users-with-quota': () => ({ data: { currentUserId, users: [
             { id: 1, username: 'admin', is_admin: 1, used_storage_bytes: 100, max_storage_bytes: 1000 },
             { id: 2, username: 'bob', is_admin: bobIsAdmin ? 1 : 0, is_disabled: bobIsDisabled, permissions: { ...bobPermissions }, used_storage_bytes: 50, max_storage_bytes: 0 }
         ] } }),
@@ -219,7 +220,8 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
         'POST /api/admin/storage-test': { data: { success: true, message: 'WebDAV 连接成功', latencyMs: 12 } },
         'POST /api/admin/reconcile': { data: { success: true, report: { storageType: 'webdav', checked: 3, truncated: false, missing: [{ fileName: 'lost.txt', error: null }], orphans: [{ fileId: '2/1/x.bin', size: 10 }], orphanScan: 'ok' }, removedOrphans: 0 } },
         'POST /api/admin/invites': { data: { success: true, invite: { code: 'NEW1-NEW2-NEW3', maxUses: 2, expiresAt: 1 } } },
-        'POST /api/admin/revoke-sessions': { data: { success: true } }
+        'POST /api/admin/revoke-sessions': { data: { success: true } },
+        'POST /api/admin/set-quota': { data: { success: true } }
     }, calls);
 
     await tick(100);
@@ -230,6 +232,7 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
     const defaultAdminItem = document.querySelector('#userList .user-list-item');
     assert.match(defaultAdminItem.textContent, /默认管理员（不可删除）/);
     assert.equal(defaultAdminItem.querySelector('.danger-btn'), null, '默认管理员不能显示删除按钮');
+    assert.ok(defaultAdminItem.querySelector('.warning-btn'), '默认管理员可以在自己的管理会话中修改密码');
     let bobItem = [...document.querySelectorAll('#userList .user-list-item')].find(item => item.textContent.includes('bob'));
     assert.ok(bobItem.querySelector('.primary-btn'), '普通用户应有“设为管理员”操作');
     const permissionsButton = [...bobItem.querySelectorAll('button')].find(button => button.textContent.includes('权限'));
@@ -262,7 +265,24 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
     bobItem = [...document.querySelectorAll('#userList .user-list-item')].find(item => item.textContent.includes('bob'));
     assert.match(bobItem.textContent, /管理员/);
     assert.equal(bobItem.querySelector('.primary-btn'), null, '提升后不应继续显示重复提升按钮');
-    assert.equal(bobItem.querySelector('.danger-btn'), null, '管理员账号之间不能互相删除');
+    assert.ok(bobItem.querySelector('.danger-btn'), '其他管理员应能删除非默认管理员账号');
+
+    // 以非默认管理员查看时，默认管理员整行及用户选择项均不显示。
+    currentUserId = 2;
+    document.getElementById('quotaUserSelect').value = '2';
+    document.getElementById('quotaValue').value = '1';
+    click(window, document.querySelector('[data-action="setQuota"]'));
+    await tick(30);
+    const userItemsForSecondary = [...document.querySelectorAll('#userList .user-list-item')];
+    assert.equal(userItemsForSecondary.length, 1, '非默认管理员用户列表应完全隐藏默认管理员行');
+    assert.doesNotMatch(document.getElementById('userList').textContent, /默认管理员|admin/);
+    assert.ok(![...document.getElementById('quotaUserSelect').options].some(option => option.value === '1'),
+        '配额用户选择框不应显示默认管理员');
+    assert.ok(![...document.getElementById('scanUserSelect').options].some(option => option.value === '1'),
+        '扫描用户选择框不应显示默认管理员');
+    bobItem = userItemsForSecondary.find(item => item.textContent.includes('bob'));
+    assert.ok(bobItem);
+    assert.equal(bobItem.querySelector('.danger-btn'), null, '管理员不能删除当前登录账号');
 
     document.querySelector('[data-action="loadAdminMounts"]').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
     await tick(30);
@@ -321,9 +341,9 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
     assert.equal(mountFolderLoads, 3, '解除挂载后应刷新可选文件夹');
     assert.equal(mountFolderSelect.disabled, true, '没有可挂载或已挂载目录时禁用选择器');
     assert.match(mountFolderSelect.options[0].textContent, /没有可挂载或可解除的目录/);
-    assert.equal(document.querySelectorAll('#userList .user-list-item').length, 2);
-    assert.equal(document.getElementById('reconcileUserSelect').options.length, 2);
-    assert.equal(document.getElementById('metricsUserSelect').options.length, 3);
+    assert.equal(document.querySelectorAll('#userList .user-list-item').length, 1);
+    assert.equal(document.getElementById('reconcileUserSelect').options.length, 1);
+    assert.equal(document.getElementById('metricsUserSelect').options.length, 2);
     assert.match(document.getElementById('inviteList').textContent, /ABCD-EFGH-JKLM/);
     assert.equal(document.querySelectorAll('#metricsChart .usage-col').length, 1);
     assert.match(document.getElementById('metricsUsers').textContent, /admin/);

@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import bcrypt from 'bcryptjs';
 
 import { createTestApp, startFakeWebDAV } from './helpers/test-app.mjs';
 
-test('管理员可提升普通用户、浏览全站挂载目录，且默认管理员不可删除', async (t) => {
+test('管理员可提升普通用户；仅默认管理员不可删除，非默认管理员不能修改其密码', async (t) => {
     const webdav = await startFakeWebDAV();
     t.after(() => webdav.server.close());
     webdav.objects.set('/admin-secret.txt', Buffer.from('admin file'));
@@ -58,6 +59,19 @@ test('管理员可提升普通用户、浏览全站挂载目录，且默认管�
     assert.equal((await requestAs('alice', '/api/admin/users')).status, 200,
         '现有会话应立即获得与默认管理员相同的管理员接口权限');
 
+    const aliceUsersWithQuotaResponse = await requestAs('alice', '/api/admin/users-with-quota');
+    assert.equal(aliceUsersWithQuotaResponse.status, 200);
+    const aliceUsersWithQuota = await aliceUsersWithQuotaResponse.json();
+    assert.equal(aliceUsersWithQuota.currentUserId, app.accounts.alice.id);
+    assert.ok(!aliceUsersWithQuota.users.some(user => String(user.username).toLowerCase() === 'admin'),
+        '非默认管理员的配额用户列表不应包含默认管理员');
+
+    const defaultAdminUsersResponse = await requestAs('admin', '/api/admin/users-with-quota');
+    assert.equal(defaultAdminUsersResponse.status, 200);
+    const defaultAdminUsers = await defaultAdminUsersResponse.json();
+    assert.ok(defaultAdminUsers.users.some(user => String(user.username).toLowerCase() === 'admin'),
+        '默认管理员仍能在自己的用户列表中看到默认账号');
+
     const mountsResponse = await requestAs('alice', '/api/admin/mount-browser');
     assert.equal(mountsResponse.status, 200);
     const mounts = (await mountsResponse.json()).mounts;
@@ -77,6 +91,14 @@ test('管理员可提升普通用户、浏览全站挂载目录，且默认管�
     assert.ok((await nestedResponse.json()).contents.files.some(file => file.name === 'guide.txt'),
         '管理员应能浏览挂载目录的嵌套文件');
 
+    const defaultAdminPassword = await app.db.get('SELECT password FROM users WHERE id = ?', [app.accounts.admin.id]);
+    const unauthorizedPasswordChange = await jsonAs('alice', '/api/admin/change-password', {
+        userId: app.accounts.admin.id, newPassword: 'compromised-password'
+    });
+    assert.equal(unauthorizedPasswordChange.status, 403);
+    assert.equal((await app.db.get('SELECT password FROM users WHERE id = ?', [app.accounts.admin.id])).password,
+        defaultAdminPassword.password, '非默认管理员不能通过管理接口修改默认管理员密码');
+
     const defaultAdminDelete = await jsonAs('alice', '/api/admin/delete-user', { userId: app.accounts.admin.id });
     assert.equal(defaultAdminDelete.status, 400);
     assert.ok(await app.db.get('SELECT id FROM users WHERE id = ?', [app.accounts.admin.id]),
@@ -85,9 +107,17 @@ test('管理员可提升普通用户、浏览全站挂载目录，且默认管�
     const promoteBob = await jsonAs('admin', '/api/admin/promote-user', { userId: app.accounts.bob.id });
     assert.equal(promoteBob.status, 200);
     const deletePromotedAdmin = await jsonAs('alice', '/api/admin/delete-user', { userId: app.accounts.bob.id });
-    assert.equal(deletePromotedAdmin.status, 400,
-        '与默认管理员权限一致，管理员账号之间也不能互相删除');
-    assert.ok(await app.db.get('SELECT id FROM users WHERE id = ?', [app.accounts.bob.id]));
+    assert.equal(deletePromotedAdmin.status, 200, await deletePromotedAdmin.clone().text());
+    assert.equal(await app.db.get('SELECT id FROM users WHERE id = ?', [app.accounts.bob.id]), null,
+        '非默认管理员可以删除其他被提升为管理员的账号');
+
+    const defaultAdminSelfPasswordChange = await jsonAs('admin', '/api/admin/change-password', {
+        userId: app.accounts.admin.id, newPassword: 'default-admin-new-password'
+    });
+    assert.equal(defaultAdminSelfPasswordChange.status, 200);
+    const updatedDefaultAdmin = await app.db.get('SELECT password FROM users WHERE id = ?', [app.accounts.admin.id]);
+    assert.ok(bcrypt.compareSync('default-admin-new-password', updatedDefaultAdmin.password),
+        '默认管理员仍可以自行修改密码');
 
     await app.settle();
 });
