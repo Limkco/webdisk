@@ -1,8 +1,9 @@
 import { encrypt, decrypt } from './crypto.js';
 
 // [修复] 增加 tg_message_id 字段
+// storage_id：多存储源下对象实际所属的源（老数据为 NULL，读取时回落到 storage_type）
 export const ALL_FILE_COLUMNS = `
-    fileName, mimetype, file_id, thumb_file_id, tg_message_id, date, size, folder_id, user_id, storage_type, is_deleted, deleted_at, starred, tags, last_opened_at
+    fileName, mimetype, file_id, thumb_file_id, tg_message_id, date, size, folder_id, user_id, storage_type, storage_id, is_deleted, deleted_at, starred, tags, last_opened_at
 `;
 
 export const SAFE_SELECT_MESSAGE_ID = `CAST(message_id AS TEXT) AS message_id`;
@@ -236,7 +237,7 @@ export async function deleteUserWithData(db, storage, userId, resolveStorage = n
     if (user.is_admin) throw new Error('不能删除管理员账号');
 
     const files = await db.all(
-        `SELECT ${SAFE_SELECT_MESSAGE_ID}, file_id, tg_message_id, thumb_file_id, storage_type FROM files WHERE user_id = ?`,
+        `SELECT ${SAFE_SELECT_MESSAGE_ID}, file_id, tg_message_id, thumb_file_id, storage_type, storage_id FROM files WHERE user_id = ?`,
         [userId]
     );
     const folders = await db.all(`SELECT id FROM folders WHERE user_id = ?`, [userId]);
@@ -335,16 +336,16 @@ export async function setMaxStorageForUser(db, userId, maxBytes) {
 // 4. 文件操作
 // =================================================================================
 
-export async function addFile(db, fileData, folderId = 1, userId, storageType) {
+export async function addFile(db, fileData, folderId = 1, userId, storageType, storageId = null) {
     const { message_id, mimetype, file_id, thumb_file_id, tg_message_id, date, size } = fileData;
     const fileName = sanitizeName(fileData.fileName);
     if (!fileName) throw new Error('文件名无效');
     
-    const sql = `INSERT INTO files (message_id, fileName, mimetype, file_id, thumb_file_id, tg_message_id, date, size, folder_id, user_id, storage_type, is_deleted)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`;
+    const sql = `INSERT INTO files (message_id, fileName, mimetype, file_id, thumb_file_id, tg_message_id, date, size, folder_id, user_id, storage_type, storage_id, is_deleted)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`;
     
     try {
-        const result = await db.run(sql, [message_id, fileName, mimetype, file_id, thumb_file_id ?? null, tg_message_id ?? null, date, size, folderId, userId, storageType]);
+        const result = await db.run(sql, [message_id, fileName, mimetype, file_id, thumb_file_id ?? null, tg_message_id ?? null, date, size, folderId, userId, storageType, storageId]);
         return { success: true, id: result.meta.last_row_id || 0, fileId: message_id };
     } catch (err) {
         if (err.message && err.message.includes('UNIQUE')) {
@@ -364,9 +365,9 @@ export async function updateFile(db, fileId, updates, userId) {
         if (!updates.fileName) throw new Error('文件名无效');
     }
     const fields = []; const values = [];
-    const validKeys = ['fileName', 'mimetype', 'file_id', 'thumb_file_id', 'tg_message_id', 'size', 'date', 'message_id', 'storage_type', 'starred', 'tags', 'last_opened_at'];
+    const validKeys = ['fileName', 'mimetype', 'file_id', 'thumb_file_id', 'tg_message_id', 'size', 'date', 'message_id', 'storage_type', 'storage_id', 'starred', 'tags', 'last_opened_at'];
     // 只有内容相关字段被更新时才算“触碰内容”
-    const contentKeys = new Set(['fileName', 'mimetype', 'file_id', 'thumb_file_id', 'tg_message_id', 'size', 'date', 'message_id', 'storage_type']);
+    const contentKeys = new Set(['fileName', 'mimetype', 'file_id', 'thumb_file_id', 'tg_message_id', 'size', 'date', 'message_id', 'storage_type', 'storage_id']);
     let touchesContent = false;
     for (const key in updates) {
         if (Object.hasOwnProperty.call(updates, key) && validKeys.includes(key)) {
@@ -411,16 +412,16 @@ export async function checkFileExist(db, folderId, fileName, userId) {
 // 5. 文件夹操作
 // =================================================================================
 
-export async function createFolder(db, name, parentId, userId) {
+export async function createFolder(db, name, parentId, userId, storageId = null) {
     // 根目录在数据库中以 "/" 作为名称，不能走 sanitizeName（会变成 "_"）
     if (name !== '/') {
         name = sanitizeName(name);
         if (!name) throw new Error('文件夹名称无效');
     }
 
-    const sql = `INSERT INTO folders (name, parent_id, user_id, is_deleted) VALUES (?, ?, ?, 0)`;
+    const sql = `INSERT INTO folders (name, parent_id, user_id, storage_id, is_deleted) VALUES (?, ?, ?, ?, 0)`;
     try {
-        const result = await db.run(sql, [name, parentId, userId]);
+        const result = await db.run(sql, [name, parentId, userId, storageId]);
         let newId = result?.meta?.last_row_id;
         if (!newId) {
             let querySql = ""; let params = [];
@@ -460,7 +461,8 @@ export async function getFolder(db, folderId, userId) {
 }
 
 export async function getFolderContents(db, folderId, userId) {
-    const sqlFolders = `SELECT id, name, parent_id, starred, 'folder' as type, (password IS NOT NULL AND password != '') as is_locked FROM folders WHERE parent_id = ? AND user_id = ? AND is_deleted = 0 AND deleted_at IS NULL ORDER BY name ASC`;
+    // mount_source_id 非空表示这是一个挂载点（内容是另一个存储源上的目录映射）
+    const sqlFolders = `SELECT id, name, parent_id, starred, 'folder' as type, (password IS NOT NULL AND password != '') as is_locked, mount_source_id, mount_path FROM folders WHERE parent_id = ? AND user_id = ? AND is_deleted = 0 AND deleted_at IS NULL ORDER BY name ASC`;
     const sqlFiles = `SELECT ${SAFE_SELECT_MESSAGE_ID}, ${ALL_FILE_COLUMNS}, ${SAFE_SELECT_ID_AS_TEXT}, fileName as name, 'file' as type FROM files WHERE folder_id = ? AND user_id = ? AND is_deleted = 0 AND deleted_at IS NULL ORDER BY fileName ASC`;
     
     const folders = await db.all(sqlFolders, [folderId, userId]);
@@ -1396,7 +1398,7 @@ export async function getShareFolderAllFiles(db, folderId, userId) {
     async function recurse(currentId, currentPath, depth = 0) {
         if (!currentId || visited.has(currentId) || depth > 100) return;
         visited.add(currentId);
-        const sqlFiles = `SELECT CAST(message_id AS TEXT) AS message_id, fileName, size, date, file_id, storage_type, thumb_file_id FROM files WHERE folder_id = ? AND user_id = ? AND deleted_at IS NULL AND is_deleted = 0`;
+        const sqlFiles = `SELECT CAST(message_id AS TEXT) AS message_id, fileName, size, date, file_id, storage_type, storage_id, thumb_file_id FROM files WHERE folder_id = ? AND user_id = ? AND deleted_at IS NULL AND is_deleted = 0`;
         const files = await db.all(sqlFiles, [currentId, userId]);
         for (const f of files) {
             const safeName = sanitizeName(f.fileName) || 'unnamed';

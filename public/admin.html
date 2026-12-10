@@ -84,6 +84,119 @@
         </div>
     </div>
 
+    <div class="section" id="multiStorageSection">
+        <h3><i class="fas fa-layer-group"></i> 多存储源</h3>
+        <p style="font-size:0.85rem; color:#666; margin-top:0;">
+            可以同时挂载多个存储后端。上传时写入「目标目录所属的源」，历史文件始终从自己的源读取。
+            不配置这里时，行为与以前完全一致（只用一个存储模式）。
+        </p>
+
+        <table class="data-table" style="margin-bottom:12px;">
+            <thead><tr>
+                <th>名称</th><th style="width:15%;">类型</th><th style="width:20%;">状态</th><th style="width:26%;">操作</th>
+            </tr></thead>
+            <tbody id="storageSourceList">
+                <tr><td colspan="4" style="color:#999;">加载中…</td></tr>
+            </tbody>
+        </table>
+
+        <details style="margin-top:6px;">
+            <summary style="cursor:pointer; font-size:0.9rem; color:#0066cc;">+ 添加存储源</summary>
+            <div class="form-row" style="margin-top:12px;">
+                <div class="form-group">
+                    <label>类型:</label>
+                    <select id="newStorageType" class="form-control" data-action="onNewStorageTypeChange" data-event="change">
+                        <option value="webdav">WebDAV (Alist / OpenList / Nextcloud)</option>
+                        <option value="s3">S3 兼容存储</option>
+                        <option value="telegram">Telegram Bot</option>
+                        <option value="r2">Cloudflare R2</option>
+                    </select>
+                </div>
+                <div class="form-group">
+                    <label>名称:</label>
+                    <input type="text" id="newStorageName" class="form-control" placeholder="例如：家里 NAS">
+                </div>
+            </div>
+            <div class="form-row" id="newStorageWebdavFields">
+                <div class="form-group">
+                    <label>Endpoint:</label>
+                    <input type="text" id="newStorageWebdavEndpoint" class="form-control" placeholder="https://example.com/dav">
+                </div>
+                <div class="form-group">
+                    <label>用户名:</label>
+                    <input type="text" id="newStorageWebdavUser" class="form-control">
+                </div>
+                <div class="form-group">
+                    <label>密码:</label>
+                    <input type="password" id="newStorageWebdavPass" class="form-control" autocomplete="new-password">
+                </div>
+            </div>
+            <div class="form-row" id="newStorageS3Fields" style="display:none;">
+                <div class="form-group">
+                    <label>Endpoint:</label>
+                    <input type="text" id="newStorageS3Endpoint" class="form-control" placeholder="https://s3.amazonaws.com">
+                </div>
+                <div class="form-group">
+                    <label>Bucket:</label>
+                    <input type="text" id="newStorageS3Bucket" class="form-control">
+                </div>
+                <div class="form-group">
+                    <label>Region:</label>
+                    <input type="text" id="newStorageS3Region" class="form-control" placeholder="auto">
+                </div>
+                <div class="form-group">
+                    <label>Access Key:</label>
+                    <input type="text" id="newStorageS3Key" class="form-control">
+                </div>
+                <div class="form-group">
+                    <label>Secret Key:</label>
+                    <input type="password" id="newStorageS3Secret" class="form-control" autocomplete="new-password">
+                </div>
+            </div>
+            <div class="form-row" id="newStorageTelegramFields" style="display:none;">
+                <div class="form-group">
+                    <label>Bot Token:</label>
+                    <input type="password" id="newStorageTgToken" class="form-control" autocomplete="new-password">
+                </div>
+                <div class="form-group">
+                    <label>Chat ID:</label>
+                    <input type="text" id="newStorageTgChat" class="form-control">
+                </div>
+            </div>
+            <p id="newStorageR2Hint" style="display:none; font-size:0.85rem; color:#856404;">
+                R2 使用 Worker 的 R2 绑定，无需填写密钥（需先在 wrangler 配置里绑定 R2）。
+            </p>
+            <button class="btn primary-btn" data-action="addStorageSource"><i class="fas fa-plus"></i> 添加</button>
+        </details>
+
+        <hr style="border:0; border-top:1px solid #eee; margin:18px 0;">
+
+        <h3 style="font-size:1rem;"><i class="fas fa-plug"></i> 目录挂载</h3>
+        <p style="font-size:0.85rem; color:#666; margin-top:0;">
+            把某个<b>空文件夹</b>映射成另一个存储源上的目录。挂载后，该文件夹里的上传会写到那个源。
+        </p>
+        <div class="form-row">
+            <div class="form-group">
+                <label>文件夹 ID（在文件管理器里右键查看不了时，填当前目录 ID）:</label>
+                <input type="number" id="mountFolderId" class="form-control" placeholder="例如 12">
+            </div>
+            <div class="form-group">
+                <label>存储源:</label>
+                <select id="mountSourceId" class="form-control"><option value="">-- 选择源 --</option></select>
+            </div>
+            <div class="form-group">
+                <label>远端路径:</label>
+                <input type="text" id="mountPath" class="form-control" value="/" placeholder="/">
+            </div>
+        </div>
+        <div style="display:flex; gap:10px; flex-wrap:wrap;">
+            <button class="btn" data-action="browseStoragePath"><i class="fas fa-folder-open"></i> 浏览该路径</button>
+            <button class="btn primary-btn" data-action="mountFolder"><i class="fas fa-link"></i> 挂载</button>
+            <button class="btn" data-action="unmountFolder"><i class="fas fa-unlink"></i> 解除挂载</button>
+        </div>
+        <div id="mountBrowseResult" style="font-size:0.85rem; margin-top:10px;"></div>
+    </div>
+
     <div class="section" id="s3Section" style="display:none;">
         <h3><i class="fas fa-cloud"></i> S3 兼容存储配置</h3>
         <div class="form-row">

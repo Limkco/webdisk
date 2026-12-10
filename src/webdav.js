@@ -373,7 +373,8 @@ export function createWebDavHandler({ rateLimit, clientIp }) {
                         mimetype: contentType,
                         thumb_file_id: up.thumbId || null,
                         tg_message_id: up.tgMessageId || null,
-                        storage_type: c.get('config').storageMode || existing.storage_type || null
+                        storage_type: c.get('config').storageMode || existing.storage_type || null,
+                        storage_id: c.get('storageId') || existing.storage_id || null
                     }, user.id);
 
                     const obsolete = [];
@@ -403,7 +404,7 @@ export function createWebDavHandler({ rateLimit, clientIp }) {
                     thumb_file_id: up.thumbId || null,
                     tg_message_id: up.tgMessageId || null,
                     date: Date.now()
-                }, parent.id, user.id, c.get('config').storageMode);
+                }, parent.id, user.id, c.get('config').storageMode, c.get('storageId') || null);
                 return new Response(null, { status: 201 });
             } catch (e) {
                 console.error('WebDAV PUT failed:', e);
@@ -531,7 +532,7 @@ export function createWebDavHandler({ rateLimit, clientIp }) {
                     thumb_file_id: up.thumbId || null,
                     tg_message_id: up.tgMessageId || null,
                     date: Date.now()
-                }, destParent.id, user.id, c.get('config').storageMode);
+                }, destParent.id, user.id, c.get('config').storageMode, c.get('storageId') || null);
                 return new Response(null, { status: dest.type === 'missing' ? 201 : 204 });
             } catch (e) {
                 console.error('WebDAV COPY failed:', e);
