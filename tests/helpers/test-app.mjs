@@ -19,28 +19,99 @@ export const FileCtor = globalThis.File || (await import('node:buffer')).File;
 // ---------------------------------------------------------------------------
 export function startFakeWebDAV() {
     const objects = new Map();
+    const directories = new Set(['/']);
+    const objectTypes = new Map();
     const requests = [];
+
+    const normalizePath = (value) => {
+        const pathname = String(value || '/').split('?')[0].replace(/\/+$/, '') || '/';
+        return pathname.startsWith('/') ? pathname : `/${pathname}`;
+    };
+    const parentPath = (value) => {
+        const path = normalizePath(value);
+        const slash = path.lastIndexOf('/');
+        return slash <= 0 ? '/' : path.slice(0, slash);
+    };
+    const ensureParents = (value) => {
+        let current = parentPath(value);
+        const missing = [];
+        while (!directories.has(current) && current !== '/') {
+            missing.push(current);
+            current = parentPath(current);
+        }
+        for (const item of missing.reverse()) directories.add(item);
+    };
+    const escapeXml = (value) => String(value).replace(/[&<>"']/g, (char) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;'
+    })[char]);
+    const responseFor = (path) => {
+        const isDirectory = directories.has(path);
+        const object = objects.get(path);
+        if (!isDirectory && object === undefined) return '';
+        const href = isDirectory && path !== '/' ? `${path}/` : path;
+        const type = objectTypes.get(path) || 'application/octet-stream';
+        return `<D:response><D:href>${escapeXml(href)}</D:href><D:propstat><D:prop>` +
+            `<D:resourcetype>${isDirectory ? '<D:collection/>' : ''}</D:resourcetype>` +
+            `<D:getcontentlength>${object === undefined ? 0 : object.length}</D:getcontentlength>` +
+            `<D:getcontenttype>${escapeXml(type)}</D:getcontenttype>` +
+            `<D:getlastmodified>${new Date().toUTCString()}</D:getlastmodified>` +
+            `</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`;
+    };
+
     const server = http.createServer((req, res) => {
         const chunks = [];
         req.on('data', (c) => chunks.push(c));
         req.on('end', () => {
             const body = Buffer.concat(chunks);
             requests.push({ method: req.method, url: req.url, headers: req.headers, body });
+            const path = normalizePath(req.url);
 
             switch (req.method) {
-                case 'PROPFIND':
-                    res.writeHead(207, { 'Content-Type': 'application/xml' });
-                    res.end('<?xml version="1.0"?><multistatus xmlns="DAV:"></multistatus>');
+                case 'PROPFIND': {
+                    if (!directories.has(path) && !objects.has(path)) { res.writeHead(404); res.end(); break; }
+                    const depth = String(req.headers.depth || '0').toLowerCase();
+                    const entries = [path];
+                    if (directories.has(path) && depth !== '0') {
+                        for (const dir of directories) {
+                            if (dir === path) continue;
+                            if (path === '/' ? dir.startsWith('/') : dir.startsWith(`${path}/`)) {
+                                const relative = path === '/' ? dir.slice(1) : dir.slice(path.length + 1);
+                                if (depth === 'infinity' || !relative.includes('/')) entries.push(dir);
+                            }
+                        }
+                        for (const key of objects.keys()) {
+                            if (path === '/' ? key.startsWith('/') : key.startsWith(`${path}/`)) {
+                                const relative = path === '/' ? key.slice(1) : key.slice(path.length + 1);
+                                if (depth === 'infinity' || !relative.includes('/')) entries.push(key);
+                            }
+                        }
+                    }
+                    const uniqueEntries = [...new Set(entries)];
+                    res.writeHead(207, { 'Content-Type': 'application/xml; charset=utf-8' });
+                    res.end(`<?xml version="1.0"?><D:multistatus xmlns:D="DAV:">${uniqueEntries.map(responseFor).join('')}</D:multistatus>`);
                     break;
-                case 'PUT':
-                    objects.set(req.url, body);
+                }
+                case 'MKCOL': {
+                    if (directories.has(path) || objects.has(path)) { res.writeHead(405); res.end(); break; }
+                    if (!directories.has(parentPath(path))) { res.writeHead(409); res.end(); break; }
+                    directories.add(path);
                     res.writeHead(201);
                     res.end();
                     break;
+                }
+                case 'PUT': {
+                    if (req.headers['if-none-match'] === '*' && objects.has(path)) { res.writeHead(412); res.end(); break; }
+                    ensureParents(path);
+                    objects.set(path, body);
+                    objectTypes.set(path, req.headers['content-type'] || 'application/octet-stream');
+                    res.writeHead(201);
+                    res.end();
+                    break;
+                }
                 case 'GET':
                 case 'HEAD': {
-                    const object = objects.get(req.url);
-                    if (!object) { res.writeHead(404); res.end(); break; }
+                    const object = objects.get(path);
+                    if (object === undefined) { res.writeHead(404); res.end(); break; }
 
                     const range = req.headers.range;
                     const match = range && /^bytes=(\d*)-(\d*)$/.exec(range);
@@ -55,7 +126,7 @@ export function startFakeWebDAV() {
                         }
                         const part = object.subarray(start, end + 1);
                         res.writeHead(206, {
-                            'Content-Type': 'application/octet-stream',
+                            'Content-Type': objectTypes.get(path) || 'application/octet-stream',
                             'Content-Length': part.length,
                             'Content-Range': `bytes ${start}-${end}/${object.length}`,
                             'Accept-Ranges': 'bytes'
@@ -65,26 +136,62 @@ export function startFakeWebDAV() {
                     }
 
                     res.writeHead(200, {
-                        'Content-Type': 'application/octet-stream',
+                        'Content-Type': objectTypes.get(path) || 'application/octet-stream',
                         'Content-Length': object.length,
                         'Accept-Ranges': 'bytes'
                     });
                     res.end(req.method === 'HEAD' ? undefined : object);
                     break;
                 }
-                case 'DELETE':
-                    objects.delete(req.url);
-                    res.writeHead(204);
+                case 'DELETE': {
+                    const existed = objects.has(path) || directories.has(path);
+                    objects.delete(path);
+                    objectTypes.delete(path);
+                    if (directories.has(path) && path !== '/') {
+                        for (const key of [...objects.keys()]) if (key.startsWith(`${path}/`)) { objects.delete(key); objectTypes.delete(key); }
+                        for (const dir of [...directories]) if (dir === path || dir.startsWith(`${path}/`)) directories.delete(dir);
+                    }
+                    res.writeHead(existed ? 204 : 404);
                     res.end();
                     break;
+                }
+                case 'MOVE':
                 case 'COPY': {
-                    // WebDAV COPY：把请求 URL 指向的对象复制到 Destination
-                    let target = req.headers.destination || '';
-                    try { target = new URL(target, 'http://localhost').pathname; } catch (e) { /* 保持原值 */ }
-                    const source = objects.get(req.url);
-                    if (!source || !target) { res.writeHead(404); res.end(); break; }
-                    objects.set(target, Buffer.from(source));
-                    res.writeHead(201);
+                    let target = '';
+                    try { target = normalizePath(new URL(req.headers.destination || '', 'http://localhost').pathname); } catch (e) { /* 保持空目标 */ }
+                    const isDirectory = directories.has(path);
+                    const exists = isDirectory || objects.has(path);
+                    if (!exists || !target) { res.writeHead(404); res.end(); break; }
+                    if (target === path || target.startsWith(`${path}/`)) { res.writeHead(409); res.end(); break; }
+                    const targetExists = directories.has(target) || objects.has(target);
+                    if (targetExists && String(req.headers.overwrite || 'T').toUpperCase() === 'F') { res.writeHead(412); res.end(); break; }
+                    if (req.method === 'COPY' && isDirectory) { res.writeHead(501); res.end(); break; }
+
+                    if (isDirectory) {
+                        const dirEntries = [...directories].filter((dir) => dir === path || dir.startsWith(`${path}/`));
+                        const objectEntries = [...objects.keys()].filter((key) => key.startsWith(`${path}/`));
+                        for (const dir of dirEntries) directories.delete(dir);
+                        for (const key of objectEntries) {
+                            const next = `${target}${key.slice(path.length)}`;
+                            objects.set(next, objects.get(key));
+                            objectTypes.set(next, objectTypes.get(key));
+                            objects.delete(key);
+                            objectTypes.delete(key);
+                        }
+                        for (const dir of dirEntries) directories.add(`${target}${dir.slice(path.length)}`);
+                        ensureParents(target);
+                    } else if (req.method === 'COPY') {
+                        objects.set(target, Buffer.from(objects.get(path)));
+                        objectTypes.set(target, objectTypes.get(path));
+                        ensureParents(target);
+                    } else {
+                        objects.set(target, objects.get(path));
+                        objectTypes.set(target, objectTypes.get(path));
+                        objects.delete(path);
+                        objectTypes.delete(path);
+                        ensureParents(target);
+                    }
+                    res.writeHead(targetExists ? 204 : 201);
                     res.end();
                     break;
                 }
@@ -98,7 +205,7 @@ export function startFakeWebDAV() {
     return new Promise((resolve) => {
         server.listen(0, '127.0.0.1', () => {
             const { port } = server.address();
-            resolve({ server, objects, requests, endpoint: `http://127.0.0.1:${port}` });
+            resolve({ server, objects, directories, requests, endpoint: `http://127.0.0.1:${port}` });
         });
     });
 }

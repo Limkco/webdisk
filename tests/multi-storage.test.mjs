@@ -512,6 +512,7 @@ test('存储源连接测试：按类型测试尚未保存的配置，也支持�
 
 test('添加存储源时填挂载目录名称：自动建目录并挂上', async (t) => {
     const dav = await startFakeWebDAV();
+    dav.directories.add('/photos');
     t.after(() => dav.server.close());
     const app = await createTestApp({ config: {} });
     t.after(() => app.d1.close());
@@ -700,6 +701,7 @@ test('挂载路径含 .. 时拒绝，且不会留下半成品目录', async (t) 
 
 test('高级挂载同样拒绝含 .. 的路径', async (t) => {
     const dav = await startFakeWebDAV();
+    dav.directories.add('/photos');
     t.after(() => dav.server.close());
     const app = await createTestApp({ config: {} });
     t.after(() => app.d1.close());
@@ -752,6 +754,7 @@ test('存储层兜底：含 .. 的历史路径不会拼进请求地址', async (
 
 test('删除源时：手动挂载的目录保留下来，只解除挂载（不会卡住删不掉）', async (t) => {
     const dav = await startFakeWebDAV();
+    dav.directories.add('/backup');
     t.after(() => dav.server.close());
     const app = await createTestApp({ config: {} });
     t.after(() => app.d1.close());

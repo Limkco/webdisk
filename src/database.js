@@ -77,6 +77,7 @@ export default class Database {
                 tg_message_id INTEGER,
                 thumb_file_id TEXT,
                 storage_type TEXT,
+                storage_id TEXT,
                 size INTEGER DEFAULT 0,
                 created_at INTEGER NOT NULL
             );
@@ -165,6 +166,7 @@ export default class Database {
             // 老数据为 NULL，读取时回落到 storage_type 或默认源。
             ['files', 'storage_id', 'TEXT'],
             ['folders', 'storage_id', 'TEXT'],
+            ['file_versions', 'storage_id', 'TEXT'],
             // 挂载点：这个目录本身不在存储后端里，内容是某个源上某个路径的映射
             ['folders', 'mount_source_id', 'TEXT'],
             ['folders', 'mount_path', 'TEXT'],
