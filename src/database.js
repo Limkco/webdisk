@@ -167,7 +167,9 @@ export default class Database {
             ['folders', 'storage_id', 'TEXT'],
             // 挂载点：这个目录本身不在存储后端里，内容是某个源上某个路径的映射
             ['folders', 'mount_source_id', 'TEXT'],
-            ['folders', 'mount_path', 'TEXT']
+            ['folders', 'mount_path', 'TEXT'],
+            // 这个挂载目录是「添加存储源」时自动创建的（删除源时可以连同它一起清掉）
+            ['folders', 'mount_auto_created', 'INTEGER']
         ];
 
         for (const [table, column, type] of migrations) {

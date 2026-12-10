@@ -601,12 +601,17 @@ const redirectToSetupIfUninstalled = async (c, next) => {
 };
 // /setup 之前的路由就要判断“有没有管理员”，因此把建表做成每实例一次、
 // 结果缓存在 KV（而不是每个请求都跑一遍 CREATE TABLE IF NOT EXISTS）。
+//
+// 关键：缓存值必须带上结构版本号。以前只存一个时间戳，导致升级后再加了新列也
+// 永远不会补——老部署会直接报「no such column」。现在版本号一变就会重跑迁移。
+const SCHEMA_VERSION = '2';
 async function ensureSchema(c, db) {
     const kv = c.env.CONFIG_KV;
     const key = 'schema_ready_v1';
     if (kv) {
         try {
-            if (await kv.get(key)) return db;
+            const cached = await kv.get(key);
+            if (cached && String(cached).startsWith(`v${SCHEMA_VERSION}:`)) return db;
         } catch (e) { /* KV 不可用时退化为直接建表 */ }
     }
     const originalLog = console.log;
@@ -617,7 +622,7 @@ async function ensureSchema(c, db) {
         console.log = originalLog;
     }
     if (kv) {
-        try { await kv.put(key, String(Date.now())); } catch (e) { /* 忽略 */ }
+        try { await kv.put(key, `v${SCHEMA_VERSION}:${Date.now()}`); } catch (e) { /* 忽略 */ }
     }
     return db;
 }
@@ -669,6 +674,9 @@ const initMiddleware = async (c, next) => {
         initCrypto(secret);
         c.set('db', new Database(c.env.DB));
         c.set('configManager', new ConfigManager(c.env.CONFIG_KV));
+        // 每次请求都要确认结构是最新的（内部按 KV 标记短路，正常情况只是一次 KV 读）。
+        // 以前只有 /setup 那条路径会迁移，升级后新增的列永远不会被补上。
+        await ensureSchema(c, c.get('db'));
 
         const config = await c.get('configManager').load();
         c.set('config', config);
@@ -3026,6 +3034,25 @@ app.get('/api/admin/storages', adminMiddleware, async (c) => {
         console.warn('源用量统计失败:', e.message);
     }
 
+    // 每个源挂了哪些目录（列表里显示，让「这个源在文件管理器里叫什么」一目了然）
+    const mounts = new Map();
+    try {
+        const rows = await c.get('db').all(
+            'SELECT id, name, mount_source_id, mount_path, mount_auto_created FROM folders WHERE mount_source_id IS NOT NULL AND is_deleted = 0'
+        );
+        for (const row of rows) {
+            if (!mounts.has(row.mount_source_id)) mounts.set(row.mount_source_id, []);
+            mounts.get(row.mount_source_id).push({
+                id: row.id,
+                name: row.name,
+                path: row.mount_path || '/',
+                autoCreated: !!row.mount_auto_created
+            });
+        }
+    } catch (e) {
+        console.warn('挂载目录查询失败:', e.message);
+    }
+
     return c.json({
         storages: list.map(source => {
             const used = usage.get(source.id) || { bytes: 0, files: 0 };
@@ -3036,7 +3063,8 @@ app.get('/api/admin/storages', adminMiddleware, async (c) => {
                     bytes: used.bytes,
                     files: used.files,
                     percent: max > 0 ? Math.min(100, Math.round((used.bytes / max) * 1000) / 10) : null
-                }
+                },
+                mounts: mounts.get(source.id) || []
             };
         }),
         // 有文件但不属于任何已知源（源被删过）——单独显示，避免数字对不上
@@ -3101,12 +3129,57 @@ app.post('/api/admin/storages', adminMiddleware, async (c) => {
         return c.json({ success: false, message: `配置校验失败：${e.message}` }, 400);
     }
 
+    // 添加时可以直接指定「挂载目录名称」：自动建一个空目录并把它挂到这个源上。
+    // 这样就不必先去文件管理器建目录、再回来填目录 ID。
+    // 编辑已有源时不再建目录（要换挂载点请用下面的目录挂载，或删掉源重加）。
+    let mountFolder = null;
+    const mountName = typeof body.mountFolder === 'string' ? body.mountFolder.trim() : '';
+    if (!body.id && mountName) {
+        const db = c.get('db');
+        const user = c.get('user');
+        const safeName = data.sanitizeName(mountName);
+        if (!safeName) return c.json({ success: false, message: '挂载目录名称无效' }, 400);
+
+        // 挂到管理员自己的根目录下
+        const root = await db.get(
+            "SELECT id FROM folders WHERE user_id = ? AND parent_id IS NULL AND is_deleted = 0 ORDER BY id LIMIT 1",
+            [user.id]
+        );
+        if (!root) return c.json({ success: false, message: '找不到你的根目录，无法创建挂载目录' }, 400);
+
+        // 名字被占用时自动加后缀，避免整个添加动作失败
+        let finalName = safeName;
+        const existing = await db.get(
+            "SELECT id FROM folders WHERE parent_id = ? AND user_id = ? AND name = ? AND is_deleted = 0",
+            [root.id, user.id, finalName]
+        );
+        if (existing) finalName = `${safeName}-${crypto.randomUUID().slice(0, 4)}`;
+
+        let created;
+        try {
+            created = await data.createFolder(db, finalName, root.id, user.id, null);
+        } catch (e) {
+            return c.json({ success: false, message: `创建挂载目录失败：${e.message}` }, 400);
+        }
+        const folderId = created?.id;
+        if (!folderId) return c.json({ success: false, message: '创建挂载目录失败' }, 500);
+
+        let mountPath = String(body.mountPath || '/').trim() || '/';
+        if (!mountPath.startsWith('/')) mountPath = '/' + mountPath;
+
+        await db.run(
+            'UPDATE folders SET mount_source_id = ?, mount_path = ?, storage_id = NULL, mount_auto_created = 1 WHERE id = ?',
+            [candidate.id, mountPath, folderId]
+        );
+        mountFolder = { id: folderId, name: finalName, path: mountPath };
+    }
+
     await manager.patch({
         storages: list,
         defaultStorageId: config.defaultStorageId || candidate.id
     });
     audit(c, 'storage_source_save', { userId: c.get('user').id, target: candidate.id, detail: `${type}` });
-    return c.json({ success: true, id: candidate.id });
+    return c.json({ success: true, id: candidate.id, ...(mountFolder ? { mountFolder } : {}) });
 });
 
 // 启用 / 停用 / 设为默认（停用前会检查是否还有目录或文件依赖它）
@@ -3156,8 +3229,19 @@ app.delete('/api/admin/storages/:id', adminMiddleware, async (c) => {
     const manager = c.get('configManager');
     const db = c.get('db');
 
-    const files = (await db.get('SELECT COUNT(*) AS n FROM files WHERE storage_id = ?', [id]))?.n || 0;
-    const folders = (await db.get('SELECT COUNT(*) AS n FROM folders WHERE storage_id = ? OR mount_source_id = ?', [id, id]))?.n || 0;
+    // 自动建出来的挂载目录不算「占用」：它本来就是随源一起生的，删除时一起走。
+    // 只有用户自己手动挂的目录，或者源上真的有文件和子目录时，才拦住删除。
+    const files = (await db.get(
+        'SELECT COUNT(*) AS n FROM files WHERE storage_id = ? AND is_deleted = 0 AND deleted_at IS NULL',
+        [id]
+    ))?.n || 0;
+    const folders = (await db.get(
+        `SELECT COUNT(*) AS n FROM folders
+         WHERE (storage_id = ? OR mount_source_id = ?)
+           AND is_deleted = 0 AND deleted_at IS NULL
+           AND COALESCE(mount_auto_created, 0) = 0`,
+        [id, id]
+    ))?.n || 0;
     if (files > 0 || folders > 0) {
         return c.json({
             success: false,
@@ -3165,11 +3249,27 @@ app.delete('/api/admin/storages/:id', adminMiddleware, async (c) => {
         }, 409);
     }
 
+    // 添加源时自动建出来的挂载目录（空目录）随源一起清掉，
+    // 否则用户会卡在「有目录挂着 → 删不掉源 → 目录又只能手动删」。
+    const autoMounts = await db.all(
+        'SELECT id, name FROM folders WHERE mount_source_id = ? AND mount_auto_created = 1',
+        [id]
+    );
+    const removedMounts = [];
+    for (const folder of autoMounts) {
+        try {
+            await db.run('DELETE FROM folders WHERE id = ?', [folder.id]);
+            removedMounts.push(folder.name);
+        } catch (e) {
+            console.warn(`删除自动挂载目录失败（${folder.name}）:`, e.message);
+        }
+    }
+
     const list = listStorages(config).filter(s => s.id !== id);
     const nextDefault = config.defaultStorageId === id ? (list[0] ? list[0].id : '') : config.defaultStorageId;
     await manager.patch({ storages: list, defaultStorageId: nextDefault });
     audit(c, 'storage_source_delete', { userId: c.get('user').id, target: id });
-    return c.json({ success: true });
+    return c.json({ success: true, removedMounts });
 });
 
 // 目录级挂载：把这个目录变成某个源上某个路径的映射

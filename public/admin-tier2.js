@@ -175,6 +175,7 @@
             tbody.innerHTML = storageSources.map(s => `
                 <tr>
                     <td><b>${esc(s.name)}</b>${s.id === defaultId ? ' <span class="badge badge-current">默认</span>' : ''}
+                        ${renderSourceMounts(s)}
                         ${s.legacy ? '<br><span style="font-size:0.75rem;color:#999;">由旧配置自动识别</span>' : ''}</td>
                     <td>${esc(storageTypeLabel(s.type))}</td>
                     <td style="font-size:0.85rem;">${s.enabled
@@ -193,6 +194,18 @@
         } catch (e) {
             if (tbody) tbody.innerHTML = `<tr><td colspan="5" style="color:#dc3545;">加载失败：${esc(e.response?.data?.message || e.message)}</td></tr>`;
         }
+    }
+
+    // 这个源在文件管理器里挂在哪些目录下
+    function renderSourceMounts(s) {
+        const mounts = s.mounts || [];
+        if (mounts.length === 0) {
+            return '<br><span style="font-size:0.75rem;color:#999;">未挂载目录（只作默认源用）</span>';
+        }
+        return mounts.map(m => `<br><span style="font-size:0.75rem;color:#0a7;">
+            <i class="fas fa-folder"></i> ${esc(m.name)}
+            <span style="color:#999;">→ ${esc(m.path)}</span>
+        </span>`).join('');
     }
 
     // 每个源的「记录占用」：实时统计，只算未删除且不在回收站的文件
@@ -259,6 +272,18 @@
         setStorageField('newStorageType', source ? source.type : 'webdav');
         setStorageField('newStorageName', source ? source.name : '');
         setStorageField('newStorageQuota', source && source.quotaBytes ? String(source.quotaBytes) : '');
+        // 挂载目录只在新增时可填
+        setStorageField('newStorageMountName', '');
+        setStorageField('newStorageMountPath', '/');
+        const mountNameEl = document.getElementById('newStorageMountName');
+        if (mountNameEl) {
+            mountNameEl.disabled = !!source;
+            mountNameEl.placeholder = source
+                ? '编辑时可改；要加目录请用下面的「挂到已有目录」'
+                : '例如：家里 NAS（留空则不建目录）';
+        }
+        const mountPathEl = document.getElementById('newStorageMountPath');
+        if (mountPathEl) mountPathEl.disabled = !!source;
         const cfg = (source && source.config) || {};
         setStorageField('newStorageWebdavEndpoint', cfg.endpoint);
         setStorageField('newStorageWebdavUser', cfg.username);
@@ -310,15 +335,25 @@
         const type = document.getElementById('newStorageType')?.value;
         const name = document.getElementById('newStorageName')?.value?.trim();
         const quotaRaw = document.getElementById('newStorageQuota')?.value?.trim() || '';
+        const mountName = document.getElementById('newStorageMountName')?.value?.trim() || '';
+        const mountPath = document.getElementById('newStorageMountPath')?.value?.trim() || '/';
         const payload = { type, name, config: collectNewStorageConfig(type), quotaBytes: quotaRaw };
         if (editingStorageId) payload.id = editingStorageId;
+        // 新增时才建挂载目录；编辑时不动已有目录
+        if (!editingStorageId && mountName) {
+            payload.mountFolder = mountName;
+            payload.mountPath = mountPath;
+        }
 
         try {
             const res = await axios.post('/api/admin/storages', payload);
             const isEdit = !!editingStorageId;
+            const madeMount = res.data && res.data.mountFolder;
             showMsg(isEdit
                 ? `已保存${name ? '「' + name + '」' : ''}`
-                : `已添加存储源${name ? '「' + name + '」' : ''}`);
+                : madeMount
+                    ? `已添加存储源${name ? '「' + name + '」' : ''}，并建好挂载目录「${madeMount.name}」`
+                    : `已添加存储源${name ? '「' + name + '」' : ''}`);
             resetNewStorageForm();
             await loadStorageSources();
             const details = document.getElementById('addStorageDetails');

@@ -286,6 +286,9 @@ test('admin.html：添加存储源时能选不同类型，两种类型可以共�
     document.getElementById('newStorageName').value = '家里 NAS';
     document.getElementById('newStorageWebdavEndpoint').value = 'http://127.0.0.1:9101';
     document.getElementById('newStorageQuota').value = '500GB';
+    // 添加时直接填挂载目录名，不用再去「目录挂载」填目录 ID
+    document.getElementById('newStorageMountName').value = '家里 NAS';
+    document.getElementById('newStorageMountPath').value = '/photos';
     submit();
     await tick(30);
 
@@ -293,6 +296,8 @@ test('admin.html：添加存储源时能选不同类型，两种类型可以共�
     assert.equal(call[2].type, 'webdav');
     assert.equal(call[2].name, '家里 NAS');
     assert.equal(call[2].quotaBytes, '500GB');
+    assert.equal(call[2].mountFolder, '家里 NAS', '应把挂载目录名一起提交');
+    assert.equal(call[2].mountPath, '/photos');
     assert.equal(call[2].config.endpoint, 'http://127.0.0.1:9101');
     assert.equal(call[2].id, undefined, '新增时不应带 id');
 
@@ -311,6 +316,8 @@ test('admin.html：添加存储源时能选不同类型，两种类型可以共�
     assert.equal(call[2].config.bucketName, 'bucket');
     assert.equal(call[2].config.endpoint, 'http://127.0.0.1:9301');
     assert.equal(document.getElementById('newStorageQuota').value, '', '添加后表单应复位，避免把上限带错');
+    assert.equal(document.getElementById('newStorageMountName').value, '', '挂载目录名也要复位，否则第二个源会沿用');
+    assert.equal(document.getElementById('newStorageMountPath').value, '/');
 
     // 4) 「测试这个配置」按 type + config 提交，不走全局 mode
     document.getElementById('newStorageType').value = 'webdav';
