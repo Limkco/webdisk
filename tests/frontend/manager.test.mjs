@@ -277,6 +277,97 @@ test('manager.js：第二梯队功能的页面交互', async (t) => {
     assert.deepEqual(errors, [], '不应有任何脚本错误');
 });
 
+test('manager.js：共享挂载视图只允许打开/退出，内容区移动目标限定在授权范围', async () => {
+    const { window, document, errors } = boot('manager.html', { url: 'http://localhost/view/enc-root' });
+    const calls = [];
+    const received = { data: { folders: [
+        { id: 40, name: 'Team - admin', type: 'folder', encrypted_id: 'enc-shared-1', isSharedMount: true, sharedBy: 'admin' },
+        { id: 41, name: 'Docs - admin', type: 'folder', encrypted_id: 'enc-shared-2', isSharedMount: true, sharedBy: 'admin' }
+    ] } };
+    const responses = {
+        'GET /api/folder/enc-root': { data: { contents: { folders: [], files: [] }, path: [{ id: 1, name: '/', encrypted_id: 'enc-root' }] } },
+        'GET /api/folder/enc-shared-1': { data: {
+            contents: { folders: [], files: [{
+                message_id: 'shared-file', name: 'shared.txt', fileName: 'shared.txt', type: 'file',
+                size: 12, date: 1700000000000, mimetype: 'text/plain', starred: 0, tags: null
+            }] },
+            path: [
+                { id: 1, name: '/', encrypted_id: 'enc-root' },
+                { id: 40, name: 'Team - admin', encrypted_id: 'enc-shared-1' }
+            ],
+            sharedMount: { rootFolderId: 40, ownerName: 'admin' }
+        } },
+        'GET /api/user/quota': { data: { used: 0, max: 1024 } },
+        'GET /api/user/me': { data: { id: 2, username: 'alice', isAdmin: false } },
+        'GET /api/folders': { data: [
+            { id: 1, name: '/', parent_id: null, encrypted_id: 'enc-root' },
+            { id: 40, name: 'Team - admin', parent_id: 1, encrypted_id: 'enc-shared-1' },
+            { id: 42, name: 'inside', parent_id: 40, encrypted_id: 'enc-inside' },
+            { id: 2, name: 'Personal', parent_id: 1, encrypted_id: 'enc-personal' }
+        ] },
+        'GET /api/mount-shares/received': () => received,
+        'POST /api/mount-shares/leave': { data: { success: true } }
+    };
+    stubAxios(window, responses, calls);
+    await tick(100);
+    window.eval(readPublic('manager.js'));
+    document.dispatchEvent(new window.Event('DOMContentLoaded'));
+    await tick(20);
+
+    const click = (el, init = {}) => el.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true, ...init }));
+    const contextMenu = (el) => el.dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 10, clientY: 10 }));
+    const gridItems = () => [...document.querySelectorAll('#itemGrid .grid-item')];
+
+    click(document.getElementById('sharedMountsViewBtn'));
+    await tick(20);
+    assert.equal(gridItems().length, 2);
+    click(gridItems()[0]);
+    contextMenu(gridItems()[0]);
+    await tick(80);
+    assert.equal(document.getElementById('openBtn').style.display, 'flex');
+    assert.equal(document.getElementById('leaveMountShareBtn').style.display, 'flex');
+    for (const id of ['moveBtn', 'renameBtn', 'deleteBtn', 'shareBtn', 'mountShareBtn']) {
+        assert.equal(document.getElementById(id).style.display, 'none', `${id} must not mutate the alias from the received-shares list`);
+    }
+
+    click(document.getElementById('openBtn'));
+    await tick(20);
+    assert.equal(gridItems().length, 1);
+    click(gridItems()[0]);
+    contextMenu(gridItems()[0]);
+    await tick(80);
+    assert.equal(document.getElementById('moveBtn').style.display, 'flex', '共享内容可在授权范围内整理移动');
+    assert.equal(document.getElementById('shareBtn').style.display, 'none');
+    assert.equal(document.getElementById('deleteBtn').style.display, 'flex');
+    assert.equal(document.getElementById('renameBtn').style.display, 'flex');
+    click(document.getElementById('moveBtn'));
+    await tick(80);
+    const moveTreeText = document.getElementById('folderTree').textContent;
+    assert.match(moveTreeText, /Team - admin/);
+    assert.match(moveTreeText, /inside/);
+    assert.doesNotMatch(moveTreeText, /Personal/, '移动选择器不能暴露共享授权范围外的目标');
+    click(document.getElementById('cancelMoveBtn'));
+
+    click(document.getElementById('sharedMountsViewBtn'));
+    await tick(20);
+    click(gridItems()[0]);
+    click(gridItems()[1], { ctrlKey: true });
+    contextMenu(gridItems()[0]);
+    await tick(80);
+    for (const id of ['openBtn', 'leaveMountShareBtn', 'moveBtn', 'deleteBtn']) {
+        assert.equal(document.getElementById(id).style.display, 'none', `multi-select must not expose ${id} for shared aliases`);
+    }
+
+    document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    click(gridItems()[0]);
+    contextMenu(gridItems()[0]);
+    await tick(80);
+    click(document.getElementById('leaveMountShareBtn'));
+    await tick(20);
+    assert.ok(calls.some(call => call[0] === 'POST' && call[1] === '/api/mount-shares/leave'));
+    assert.deepEqual(errors, [], '共享视图交互不应产生脚本错误');
+});
+
 // 回归：切换“最近”视图后，双击文件必须能打开它（并记录访问），而不是被虚拟视图吞掉
 test('manager.js：“最近”视图里双击文件能正常打开，且不会被当成目录跳转', async (t) => {
     const { window, document, errors } = boot('manager.html', { url: 'http://localhost/view/enc-root' });

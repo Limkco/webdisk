@@ -99,6 +99,21 @@ export default class Database {
             );
         `);
 
+        // 挂载目录授权：每位被授权用户有自己的虚拟挂载点，但映射到同一 WebDAV 路径。
+        await this.run(`
+            CREATE TABLE IF NOT EXISTS mount_shares (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                owner_folder_id INTEGER NOT NULL,
+                owner_user_id INTEGER NOT NULL,
+                shared_user_id INTEGER NOT NULL,
+                shared_folder_id INTEGER NOT NULL,
+                permission TEXT NOT NULL DEFAULT 'full',
+                created_at INTEGER NOT NULL,
+                UNIQUE(owner_folder_id, shared_user_id),
+                UNIQUE(shared_folder_id)
+            );
+        `);
+
         await this.run(`
             CREATE TABLE IF NOT EXISTS audit_logs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -254,6 +269,8 @@ export default class Database {
             'CREATE INDEX IF NOT EXISTS idx_versions_file ON file_versions(message_id)',
             'CREATE INDEX IF NOT EXISTS idx_shares_item ON shares(item_type, item_id)',
             'CREATE INDEX IF NOT EXISTS idx_shares_user ON shares(user_id)',
+            'CREATE INDEX IF NOT EXISTS idx_mount_shares_owner ON mount_shares(owner_user_id, owner_folder_id)',
+            'CREATE INDEX IF NOT EXISTS idx_mount_shares_recipient ON mount_shares(shared_user_id)',
             'CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at)',
             'CREATE INDEX IF NOT EXISTS idx_audit_user ON audit_logs(user_id, created_at)',
             'CREATE INDEX IF NOT EXISTS idx_metrics_day ON metrics_daily(day)'
