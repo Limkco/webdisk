@@ -93,12 +93,17 @@
 
         <table class="data-table" style="margin-bottom:12px;">
             <thead><tr>
-                <th>名称</th><th style="width:15%;">类型</th><th style="width:20%;">状态</th><th style="width:26%;">操作</th>
+                <th>名称</th><th style="width:12%;">类型</th><th style="width:16%;">状态</th><th style="width:30%;">记录占用</th><th>操作</th>
             </tr></thead>
             <tbody id="storageSourceList">
-                <tr><td colspan="4" style="color:#999;">加载中…</td></tr>
+                <tr><td colspan="5" style="color:#999;">加载中…</td></tr>
             </tbody>
         </table>
+        <div id="storageOrphanHint" style="font-size:0.8rem; margin-bottom:10px;"></div>
+        <p style="font-size:0.8rem; color:#666; margin-top:0;">
+            「记录占用」按源实时统计当前文件的大小，<b>不含</b>版本历史与回收站里的内容，所以可能小于存储后端上的实际占用。
+            给某个源设置容量上限后，写入超过上限会被拒绝（WebDAV 客户端会收到 507 Insufficient Storage）。
+        </p>
 
         <details style="margin-top:6px;">
             <summary style="cursor:pointer; font-size:0.9rem; color:#0066cc;">+ 添加存储源</summary>

@@ -11,7 +11,7 @@
 
 import bcrypt from './bcrypt-random.js';
 import * as data from './data.js';
-import { resolveStorageForFile } from './storage/index.js';
+import { resolveStorageForFile, findStorage, defaultStorageId, lookupFolderStorageId } from './storage/index.js';
 import { buildObjectKey } from './storage/keys.js';
 import { sha256Hex } from './twofa.js';
 
@@ -216,6 +216,18 @@ async function streamFile(c, file, method) {
  * 创建 WebDAV 处理函数
  * @param {Object} deps - { rateLimit(key, limit, windowMs), clientIp(c) }
  */
+// 源级配额（①）：只有配置了 storages 且该源设了上限时才生效。返回 null 表示通过。
+async function sourceQuotaExceeded(c, db, sourceId, incomingBytes) {
+    if (!sourceId || !(incomingBytes > 0)) return false;
+    const config = c.get('config') || {};
+    if (!Array.isArray(config.storages) || config.storages.length === 0) return false;
+    const source = findStorage(config, sourceId);
+    const max = Number(source?.quotaBytes) || 0;
+    if (max <= 0) return false;
+    const { allowed } = await data.checkSourceQuota(db, sourceId, incomingBytes, max, defaultStorageId(config));
+    return !allowed;
+}
+
 export function createWebDavHandler({ rateLimit, clientIp }) {
     return async function handleWebDav(c) {
         const method = c.req.method.toUpperCase();
@@ -349,6 +361,13 @@ export function createWebDavHandler({ rateLimit, clientIp }) {
             const delta = body.byteLength - (existing ? (Number(existing.size) || 0) : 0);
             if (delta > 0 && !(await data.checkQuota(db, user.id, delta))) {
                 return davError(507, 'Insufficient Storage');
+            }
+            if (delta > 0) {
+                // 源级配额：目标目录所属的源
+                const targetSourceId = parent.mount_source_id || await lookupFolderStorageId(db, parent.id, c.get('config') || {});
+                if (await sourceQuotaExceeded(c, db, targetSourceId, delta)) {
+                    return davError(507, 'Insufficient Storage');
+                }
             }
 
             const contentType = c.req.header('content-type') || 'application/octet-stream';
@@ -503,6 +522,13 @@ export function createWebDavHandler({ rateLimit, clientIp }) {
             const source = resolved.file;
             const size = Number(source.size) || 0;
             if (size > 0 && !(await data.checkQuota(db, user.id, size))) return davError(507, 'Insufficient Storage');
+            if (size > 0) {
+                const destSourceId = dest.folder?.mount_source_id
+                    || await lookupFolderStorageId(db, dest.folder?.id, c.get('config') || {});
+                if (await sourceQuotaExceeded(c, db, destSourceId, size)) {
+                    return davError(507, 'Insufficient Storage');
+                }
+            }
 
             try {
                 if (dest.type === 'file') await data.softDeleteItems(db, [dest.file.message_id], [], user.id);

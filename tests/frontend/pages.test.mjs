@@ -147,6 +147,14 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
             { id: 2, username: 'bob', is_admin: 0, used_storage_bytes: 50, max_storage_bytes: 0 }
         ] } },
         'GET /api/admin/invites': { data: { invites: [{ code: 'ABCD-EFGH-JKLM', maxUses: 3, usedCount: 1, expiresAt: 1800000000000, createdAt: 1, createdBy: 'admin', expired: false, exhausted: false }] } },
+        'GET /api/admin/storages': { data: {
+            defaultStorageId: 'src-a',
+            storages: [
+                { id: 'src-a', name: '源A', type: 'webdav', enabled: true, hasSecret: true, quotaBytes: 1000, usage: { bytes: 900, files: 3, percent: 90 } },
+                { id: 'src-b', name: '源B', type: 's3', enabled: true, hasSecret: true, quotaBytes: 0, usage: { bytes: 2048, files: 1, percent: null } }
+            ],
+            orphanUsage: [{ id: 'gone', bytes: 4096, files: 2 }]
+        } },
         'GET /api/admin/metrics': { data: {
             series: [{ day: '2026-12-02', upload: 1, uploadBytes: 10, download: 2, downloadBytes: 20, shareDownload: 0 }],
             users: [{ id: 1, username: 'admin', isAdmin: true, usedBytes: 100, maxBytes: 1000 }]
@@ -173,6 +181,22 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
     assert.match(document.getElementById('metricsUsers').textContent, /admin/);
     assert.match(document.querySelector('#auditTable tbody').textContent, /login/);
 
+    // 多存储源：按源展示「记录占用」+ 上限进度条（>80% 黄、>95% 红）
+    const rows = [...document.querySelectorAll('#storageSourceList tr')];
+    assert.equal(rows.length, 2);
+    const rowA = rows.find(r => r.textContent.includes('源A'));
+    assert.match(rowA.textContent, /900 B \/ 1000 B/, '有上限时显示 已用 / 上限');
+    assert.match(rowA.textContent, /90\.0%/, '显示百分比');
+    const barA = rowA.querySelector('div > div');
+    assert.match(barA.getAttribute('style'), /width:90\.0%/);
+    assert.match(barA.getAttribute('style'), /#ffc107/, '90% 应为黄色告警');
+    const rowB = rows.find(r => r.textContent.includes('源B'));
+    assert.match(rowB.textContent, /不限容量/, '无上限时显示不限容量');
+    assert.equal(rowB.querySelectorAll('div > div').length, 0, '无上限时没有进度条');
+    assert.ok(!/NaN|undefined|null/.test(document.getElementById('storageSourceList').textContent), '不能出现 NaN/undefined/null');
+    assert.match(document.getElementById('storageOrphanHint').textContent, /已删除的源/, '提示已删除源上的残留占用');
+    assert.equal(document.querySelectorAll('[data-storage-quota]').length, 2);
+
     window.testStorage('webdav');
     await tick(20);
     const testCall = calls.find(c => c[0] === 'POST' && c[1] === '/api/admin/storage-test');
@@ -187,6 +211,13 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
     window.createInvite();
     await tick(20);
     assert.ok(calls.some(c => c[0] === 'POST' && c[1] === '/api/admin/invites'));
+
+    window.prompt = () => '2GB';
+    document.querySelector('[data-storage-quota="src-b"]').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+    await tick(20);
+    const quotaCall = calls.find(c => c[0] === 'POST' && c[1] === '/api/admin/storages/update' && c[2].id === 'src-b');
+    assert.ok(quotaCall, '点「设上限」应提交 quotaBytes');
+    assert.equal(quotaCall[2].quotaBytes, '2GB');
 
     window.revokeSessions(2, 'bob');
     await tick(20);

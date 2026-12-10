@@ -157,8 +157,17 @@
             }
             if (!tbody) return;
             if (storageSources.length === 0) {
-                tbody.innerHTML = '<tr><td colspan="4" style="color:#999;">还没有配置多存储源。当前使用上面的「存储模式设置」单后端模式。</td></tr>';
+                tbody.innerHTML = '<tr><td colspan="5" style="color:#999;">还没有配置多存储源。当前使用上面的「存储模式设置」单后端模式。</td></tr>';
                 return;
+            }
+            const byId = new Map(storageSources.map(s => [s.id, s]));
+            const orphans = (res.data.orphanUsage || [])
+                .map(o => `<div style="color:#856404;">· ${esc(byId.get(o.id) ? byId.get(o.id).name : o.id)}（已删除的源）：${formatSize(o.bytes)} / ${o.files} 个文件</div>`)
+                .join('');
+            if (orphans) {
+                tbody.dataset.orphans = '1';
+                const hint = document.getElementById('storageOrphanHint');
+                if (hint) hint.innerHTML = orphans;
             }
             tbody.innerHTML = storageSources.map(s => `
                 <tr>
@@ -169,14 +178,53 @@
                         ? '<span style="color:#28a745;">启用</span>'
                         : '<span style="color:#999;">停用</span>'}
                         ${s.hasSecret ? '' : '<br><span style="font-size:0.75rem;color:#dc3545;">缺少密钥</span>'}</td>
+                    <td style="font-size:0.85rem; min-width:180px;">${renderSourceUsage(s)}</td>
                     <td style="font-size:0.85rem; white-space:nowrap;">
                         ${s.id === defaultId ? '' : `<button class="btn btn-sm" data-storage-default="${esc(s.id)}">设为默认</button> `}
+                        <button class="btn btn-sm" data-storage-quota="${esc(s.id)}">设上限</button>
                         <button class="btn btn-sm" data-storage-toggle="${esc(s.id)}" data-enabled="${s.enabled ? '0' : '1'}">${s.enabled ? '停用' : '启用'}</button>
                         <button class="btn btn-sm danger-btn" data-storage-delete="${esc(s.id)}">删除</button>
                     </td>
                 </tr>`).join('');
         } catch (e) {
-            if (tbody) tbody.innerHTML = `<tr><td colspan="4" style="color:#dc3545;">加载失败：${esc(e.response?.data?.message || e.message)}</td></tr>`;
+            if (tbody) tbody.innerHTML = `<tr><td colspan="5" style="color:#dc3545;">加载失败：${esc(e.response?.data?.message || e.message)}</td></tr>`;
+        }
+    }
+
+    // 每个源的「记录占用」：实时统计，只算未删除且不在回收站的文件
+    // （版本历史与回收站不计入，所以这里不叫「已用空间」）
+    function renderSourceUsage(s) {
+        const usage = s.usage || { bytes: 0, files: 0, percent: null };
+        const used = formatSize(usage.bytes || 0);
+        if (!s.quotaBytes) {
+            return `<div>${used}</div>
+                <div style="font-size:0.75rem;color:#999;">${usage.files || 0} 个文件 · 不限容量</div>`;
+        }
+        const percent = usage.percent == null ? 0 : usage.percent;
+        const shown = Math.min(100, Math.max(0, percent));
+        const color = percent > 95 ? '#dc3545' : (percent > 80 ? '#ffc107' : '#28a745');
+        return `<div>${used} / ${formatSize(s.quotaBytes)}</div>
+            <div style="height:7px;background:#eee;border-radius:4px;overflow:hidden;margin:3px 0;">
+                <div style="height:100%;width:${shown.toFixed(1)}%;background:${color};"></div>
+            </div>
+            <div style="font-size:0.75rem;color:${percent > 95 ? '#dc3545' : '#999'};">
+                ${percent.toFixed(1)}% · ${usage.files || 0} 个文件</div>`;
+    }
+
+    async function setStorageQuota(id) {
+        const source = storageSources.find(s => s.id === id);
+        if (!source) return;
+        const input = prompt(
+            `设置「${source.name}」的容量上限。\n可写字节数，也可带单位（如 500GB、1.5TB）。留空或填 0 表示不限：`,
+            source.quotaBytes ? String(source.quotaBytes) : ''
+        );
+        if (input === null) return;
+        try {
+            await axios.post('/api/admin/storages/update', { id, quotaBytes: input.trim() });
+            showMsg(input.trim() && input.trim() !== '0' ? '已设置容量上限' : '已取消容量上限');
+            await loadStorageSources();
+        } catch (e) {
+            showMsg('设置失败: ' + (e.response?.data?.message || e.message), 'error');
         }
     }
 
@@ -268,9 +316,10 @@
 
     // 点击源列表里的操作按钮（表格是动态渲染的，用委托）
     document.addEventListener('click', (e) => {
-        const target = e.target instanceof Element ? e.target.closest('[data-storage-default],[data-storage-toggle],[data-storage-delete]') : null;
+        const target = e.target instanceof Element ? e.target.closest('[data-storage-default],[data-storage-toggle],[data-storage-delete],[data-storage-quota]') : null;
         if (!target) return;
         if (target.dataset.storageDefault) return setDefaultStorageSource(target.dataset.storageDefault);
+        if (target.dataset.storageQuota) return setStorageQuota(target.dataset.storageQuota);
         if (target.dataset.storageToggle) return toggleStorageSource(target.dataset.storageToggle, target.dataset.enabled === '1');
         if (target.dataset.storageDelete) return deleteStorageSource(target.dataset.storageDelete);
     });

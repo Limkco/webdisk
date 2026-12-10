@@ -9,7 +9,7 @@ import * as data from './data.js';
 import * as shares from './shares.js';
 import * as versions from './versions.js';
 import * as invites from './invites.js';
-import { initStorage, getStorage, getStorageById, resolveStorageForFile, resolveStorageIdForFolder, listStorages, defaultStorageId, findStorage, DEFAULT_STORAGE_NAMES, STORAGE_MODES } from './storage/index.js';
+import { initStorage, getStorage, getStorageById, resolveStorageForFile, resolveStorageIdForFolder, lookupFolderStorageId, listStorages, defaultStorageId, findStorage, DEFAULT_STORAGE_NAMES, STORAGE_MODES } from './storage/index.js';
 import { buildObjectKey } from './storage/keys.js';
 import { initCrypto, encrypt, decrypt, createSignedToken, verifySignedToken } from './crypto.js';
 import { createZipStream } from './zip.js';
@@ -211,6 +211,31 @@ async function archiveOrRecycle(c, db, oldFile, userId) {
         console.warn('归档版本失败，改为直接回收旧对象:', e.message);
         recycleObjects(c, [oldFile], userId);
     }
+}
+
+/**
+ * 源级配额检查（①）：只有配置了 storages 且该源设了 quotaBytes 时才生效。
+ * 返回 null 表示通过；返回字符串表示拒绝原因。
+ */
+async function sourceQuotaError(c, sourceId, incomingBytes) {
+    if (!sourceId || !(incomingBytes > 0)) return null;
+    const config = c.get('config') || {};
+    if (!Array.isArray(config.storages) || config.storages.length === 0) return null;
+    const source = findStorage(config, sourceId);
+    if (!source) return null;
+    const max = Number(source.quotaBytes) || 0;
+    if (max <= 0) return null; // 未设上限 = 不限
+    const fallbackId = defaultStorageId(config);
+    const { allowed, used } = await data.checkSourceQuota(c.get('db'), sourceId, incomingBytes, max, fallbackId);
+    if (allowed) return null;
+    const fmt = (bytes) => {
+        const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+        let n = Number(bytes) || 0;
+        let i = 0;
+        while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+        return `${n.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
+    };
+    return `存储源「${source.name || sourceId}」空间不足：已用 ${fmt(used)} / 上限 ${fmt(max)}`;
 }
 
 // 记录类开关（默认关闭）：见 src/config.js 的 RECORDING_FLAGS。
@@ -1698,6 +1723,13 @@ app.post('/api/file/save', async (c) => {
         if (delta > 0 && !(await data.checkQuota(db, user.id, delta))) {
             return c.json({ success: false, message: '存储空间不足' }, 413);
         }
+        if (delta > 0) {
+            // 源级配额（①）：这个文件所在的源如果设了上限，也要拦
+            const fileSourceId = fileInfo.storage_id
+                || await lookupFolderStorageId(db, fileInfo.folder_id, c.get('config') || {});
+            const sourceQuotaMsg = await sourceQuotaError(c, fileSourceId, delta);
+            if (sourceQuotaMsg) return c.json({ success: false, message: sourceQuotaMsg }, 413);
+        }
 
         // 清空内容（0 字节）时不写入存储后端：Telegram 等后端会拒绝空文件。
         // 这里只把记录标记为空文件（file_id = ''），旧对象在下面归档为版本。
@@ -1811,6 +1843,11 @@ app.post('/upload', async (c) => {
         }
         if (!await data.checkQuota(db, user.id, totalSize)) {
             return c.json({ success: false, message: '空间不足' }, 413);
+        }
+        // 源级配额（①）：目标目录所属的源如果设了上限，这里再拦一次
+        const sourceQuotaMsg = await sourceQuotaError(c, targetStorageId, totalSize);
+        if (sourceQuotaMsg) {
+            return c.json({ success: false, message: sourceQuotaMsg }, 413);
         }
 
         const results = [];
@@ -2485,6 +2522,12 @@ app.post('/api/file/version/restore', async (c) => {
     if (delta > 0 && !(await data.checkQuota(db, user.id, delta))) {
         return c.json({ success: false, message: '存储空间不足' }, 413);
     }
+    if (delta > 0) {
+        const fileSourceId = file.storage_id
+            || await lookupFolderStorageId(db, file.folder_id, c.get('config') || {});
+        const sourceQuotaMsg = await sourceQuotaError(c, fileSourceId, delta);
+        if (sourceQuotaMsg) return c.json({ success: false, message: sourceQuotaMsg }, 413);
+    }
 
     // 引用转移：当前对象归档为新版本，文件直接指向被恢复版本的对象（无需复制对象）
     const oldFile = {
@@ -2626,6 +2669,12 @@ app.post('/api/upload/presign', async (c) => {
     if (!Number.isFinite(size) || size < 0) return c.json({ success: false, message: '文件大小无效' }, 400);
     if (size > 5 * 1024 * 1024 * 1024) return c.json({ success: false, message: '单个文件不能超过 5 GB' }, 400);
     if (!(await data.checkQuota(db, user.id, size))) return c.json({ success: false, message: '空间不足' }, 413);
+    {
+        // 源级配额（①）：直传目标目录所属的源
+        const targetSourceId = folder.mount_source_id || folder.storage_id || c.get('storageId') || null;
+        const sourceQuotaMsg = await sourceQuotaError(c, targetSourceId, size);
+        if (sourceQuotaMsg) return c.json({ success: false, message: sourceQuotaMsg }, 413);
+    }
 
     const conflictMode = body.conflictMode === 'overwrite' ? 'overwrite' : 'rename';
     let finalName = data.sanitizeName(body.fileName);
@@ -2897,6 +2946,18 @@ app.get('/api/admin/users-with-quota', adminMiddleware, async (c) => {
 
 const SECRET_STORAGE_FIELDS = ['password', 'secretAccessKey', 'botToken'];
 
+// 源容量上限：接受数字（字节）或带单位的字符串（"10GB"）。空/0/负数 = 不限。
+function normalizeQuotaBytes(value) {
+    if (value === null || value === undefined || value === '') return 0;
+    if (typeof value === 'number') return Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+    const text = String(value).trim().toLowerCase();
+    if (!text) return 0;
+    const match = /^(\d+(?:\.\d+)?)\s*(b|kb|mb|gb|tb)?$/.exec(text);
+    if (!match) return 0;
+    const units = { b: 1, kb: 1024, mb: 1024 ** 2, gb: 1024 ** 3, tb: 1024 ** 4 };
+    return Math.floor(Number(match[1]) * (units[match[2] || 'b'] || 1));
+}
+
 function publicStorageSource(source) {
     const secretField = source.type === 's3' ? 'secretAccessKey' : 'password';
     const cfg = { ...(source.config || {}) };
@@ -2909,6 +2970,7 @@ function publicStorageSource(source) {
         name: source.name,
         enabled: source.enabled !== false,
         legacy: !!source.legacy,
+        quotaBytes: Number(source.quotaBytes) || 0,   // 0 = 不限
         config: cfg,
         hasSecret
     };
@@ -2917,14 +2979,47 @@ function publicStorageSource(source) {
 app.get('/api/admin/storages', adminMiddleware, async (c) => {
     const config = c.get('config') || {};
     const list = listStorages(config);
+    const fallbackId = defaultStorageId(config);
+
+    // ③ 按源统计：实时计算（记录占用，不含版本历史与回收站）
+    let usage = new Map();
+    try {
+        usage = await data.getSourceUsage(c.get('db'), fallbackId);
+    } catch (e) {
+        console.warn('源用量统计失败:', e.message);
+    }
+
     return c.json({
-        storages: list.map(publicStorageSource),
-        defaultStorageId: defaultStorageId(config),
+        storages: list.map(source => {
+            const used = usage.get(source.id) || { bytes: 0, files: 0 };
+            const max = Number(source.quotaBytes) || 0;
+            return {
+                ...publicStorageSource(source),
+                usage: {
+                    bytes: used.bytes,
+                    files: used.files,
+                    percent: max > 0 ? Math.min(100, Math.round((used.bytes / max) * 1000) / 10) : null
+                }
+            };
+        }),
+        // 有文件但不属于任何已知源（源被删过）——单独显示，避免数字对不上
+        orphanUsage: usedOrphans(usage, list),
+        defaultStorageId: fallbackId,
         types: STORAGE_MODES,
         typeNames: DEFAULT_STORAGE_NAMES,
         r2Bound: !!c.env.R2
     });
 });
+
+// 找出用量里存在、但已不在源列表中的 id（源被删除后残留的记录）
+function usedOrphans(usage, list) {
+    const known = new Set(list.map(s => s.id));
+    const orphans = [];
+    for (const [id, used] of usage.entries()) {
+        if (!known.has(id) && used.files > 0) orphans.push({ id, bytes: used.bytes, files: used.files });
+    }
+    return orphans;
+}
 
 // 新增或修改一个源。id 不传即新建；传了就是修改（密文字段留空表示保持原值）。
 app.post('/api/admin/storages', adminMiddleware, async (c) => {
@@ -2952,10 +3047,13 @@ app.post('/api/admin/storages', adminMiddleware, async (c) => {
             if (SECRET_STORAGE_FIELDS.includes(key) && value === '') continue;
             merged[key] = value;
         }
-        list[index] = { ...current, type, name, config: merged, legacy: false };
+        list[index] = {
+            ...current, type, name, config: merged, legacy: false,
+            ...(body.quotaBytes !== undefined ? { quotaBytes: normalizeQuotaBytes(body.quotaBytes) } : {})
+        };
     } else {
         const id = `${type}-${crypto.randomUUID().slice(0, 8)}`;
-        list.push({ id, type, name, config: incoming, enabled: true });
+        list.push({ id, type, name, config: incoming, enabled: true, quotaBytes: normalizeQuotaBytes(body.quotaBytes) });
     }
 
     // 至少要能建出实例，否则保存一个坏配置只会在上传时才报错
@@ -3005,6 +3103,9 @@ app.post('/api/admin/storages/update', adminMiddleware, async (c) => {
     }
     if (typeof body.name === 'string' && body.name.trim()) {
         list[index] = { ...list[index], name: data.sanitizeName(body.name) };
+    }
+    if (body.quotaBytes !== undefined) {
+        list[index] = { ...list[index], quotaBytes: normalizeQuotaBytes(body.quotaBytes) };
     }
 
     await manager.patch({ storages: list });
