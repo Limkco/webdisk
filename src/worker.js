@@ -10,7 +10,7 @@ import * as shares from './shares.js';
 import * as versions from './versions.js';
 import * as invites from './invites.js';
 import { initStorage, getStorage, getStorageById, resolveStorageForFile, resolveStorageIdForFolder, lookupFolderStorageId, listStorages, defaultStorageId, findStorage, DEFAULT_STORAGE_NAMES, STORAGE_MODES } from './storage/index.js';
-import { buildObjectKey } from './storage/keys.js';
+import { buildObjectKey, normalizeMountPath } from './storage/keys.js';
 import { initCrypto, encrypt, decrypt, createSignedToken, verifySignedToken } from './crypto.js';
 import { createZipStream } from './zip.js';
 import { logAudit, listAuditLogs, cleanupAuditLogs } from './audit.js';
@@ -3164,8 +3164,14 @@ app.post('/api/admin/storages', adminMiddleware, async (c) => {
         const folderId = created?.id;
         if (!folderId) return c.json({ success: false, message: '创建挂载目录失败' }, 500);
 
-        let mountPath = String(body.mountPath || '/').trim() || '/';
-        if (!mountPath.startsWith('/')) mountPath = '/' + mountPath;
+        // 归一化并校验路径：含 `..` 的写法会让请求逃出这个源授权的目录（服务端会先归一化再解析）
+        const rawMountPath = body.mountPath === undefined ? '/' : body.mountPath;
+        const mountPath = normalizeMountPath(rawMountPath);
+        if (mountPath === null) {
+            // 先把刚建的目录删掉，避免留下“建了目录却没挂上”的半成品
+            await db.run('UPDATE folders SET is_deleted = 1, deleted_at = ? WHERE id = ?', [Date.now(), folderId]);
+            return c.json({ success: false, message: `挂载路径不合法：${rawMountPath}。请填写存储源内的绝对路径（以 / 开头，不能包含 ..）` }, 400);
+        }
 
         await db.run(
             'UPDATE folders SET mount_source_id = ?, mount_path = ?, storage_id = NULL, mount_auto_created = 1 WHERE id = ?',
@@ -3230,17 +3236,17 @@ app.delete('/api/admin/storages/:id', adminMiddleware, async (c) => {
     const db = c.get('db');
 
     // 自动建出来的挂载目录不算「占用」：它本来就是随源一起生的，删除时一起走。
-    // 只有用户自己手动挂的目录，或者源上真的有文件和子目录时，才拦住删除。
+    // 手动挂的目录也不能拦住删除：挂载点只是个空壳，源没了它就是普通空目录，
+    // 里面没有数据会丢。如果拿它当「占用」，用户会卡在「删不掉源、也没东西可清」的死角。
+    // 真正要拦住的只有两类：源上还有文件，或者源上还挂着用户自己的子目录内容。
     const files = (await db.get(
         'SELECT COUNT(*) AS n FROM files WHERE storage_id = ? AND is_deleted = 0 AND deleted_at IS NULL',
         [id]
     ))?.n || 0;
     const folders = (await db.get(
         `SELECT COUNT(*) AS n FROM folders
-         WHERE (storage_id = ? OR mount_source_id = ?)
-           AND is_deleted = 0 AND deleted_at IS NULL
-           AND COALESCE(mount_auto_created, 0) = 0`,
-        [id, id]
+         WHERE storage_id = ? AND is_deleted = 0 AND deleted_at IS NULL`,
+        [id]
     ))?.n || 0;
     if (files > 0 || folders > 0) {
         return c.json({
@@ -3265,11 +3271,30 @@ app.delete('/api/admin/storages/:id', adminMiddleware, async (c) => {
         }
     }
 
+    // 手动挂载的目录保留下来（用户可能在里面放了自己的东西，或者就是想留个空壳），
+    // 只把挂载关系解开，免得指向一个已经不存在的源。
+    const manualMounts = await db.all(
+        'SELECT id, name FROM folders WHERE mount_source_id = ? AND COALESCE(mount_auto_created, 0) = 0',
+        [id]
+    );
+    const unmounted = [];
+    for (const folder of manualMounts) {
+        try {
+            await db.run(
+                'UPDATE folders SET mount_source_id = NULL, mount_path = NULL, storage_id = NULL WHERE id = ?',
+                [folder.id]
+            );
+            unmounted.push(folder.name);
+        } catch (e) {
+            console.warn(`解除挂载失败（${folder.name}）:`, e.message);
+        }
+    }
+
     const list = listStorages(config).filter(s => s.id !== id);
     const nextDefault = config.defaultStorageId === id ? (list[0] ? list[0].id : '') : config.defaultStorageId;
     await manager.patch({ storages: list, defaultStorageId: nextDefault });
     audit(c, 'storage_source_delete', { userId: c.get('user').id, target: id });
-    return c.json({ success: true, removedMounts });
+    return c.json({ success: true, removedMounts, unmountedMounts: unmounted });
 });
 
 // 目录级挂载：把这个目录变成某个源上某个路径的映射
@@ -3295,8 +3320,11 @@ app.post('/api/admin/mount', adminMiddleware, async (c) => {
     const sourceId = body.sourceId;
     if (!findStorage(config, sourceId)) return c.json({ success: false, message: '存储源不存在' }, 400);
 
-    let mountPath = String(body.path || '/').trim();
-    if (!mountPath.startsWith('/')) mountPath = '/' + mountPath;
+    const rawMountPath = body.path === undefined ? '/' : body.path;
+    const mountPath = normalizeMountPath(rawMountPath);
+    if (mountPath === null) {
+        return c.json({ success: false, message: `挂载路径不合法：${rawMountPath}。请填写存储源内的绝对路径（以 / 开头，不能包含 ..）` }, 400);
+    }
 
     // 挂载点必须是空目录，否则原有内容会被“遮住”
     const children = (await db.get(
