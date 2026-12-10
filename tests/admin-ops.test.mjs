@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 
+import { DEFAULT_USER_PERMISSIONS } from '../src/permissions.js';
 import { createTestApp, startFakeWebDAV } from './helpers/test-app.mjs';
 import { startFakeS3 } from './helpers/fake-s3.mjs';
 
@@ -85,7 +86,7 @@ test('存储后端连接测试：WebDAV 可用 / 不可用', async (t) => {
     // 非管理员不可调用
     const app2 = await createTestApp({
         config: { storageMode: '', webdav: { endpoint: webdav.endpoint } },
-        users: [{ username: 'plain', password: 'password123', session: 'plain-token' }]
+        users: [{ username: 'plain', password: 'password123', session: 'plain-token', permissions: DEFAULT_USER_PERMISSIONS }]
     });
     t.after(() => app2.d1.close());
     const forbidden = await app2.json('/api/admin/storage-test', { mode: 'webdav' }, { headers: { Cookie: 'remember_me=plain-token' } });

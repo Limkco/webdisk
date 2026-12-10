@@ -2,12 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import Database from '../src/database.js';
+import { DEFAULT_USER_PERMISSIONS } from '../src/permissions.js';
 import { createTestApp, startFakeWebDAV } from './helpers/test-app.mjs';
 
 test('旧 schema 标记不会阻止挂载别名迁移与旧 mount_shares 清理', async (t) => {
     const app = await createTestApp({ config: {}, users: [
         { username: 'admin', password: 'password123', isAdmin: true, session: 'test-token' },
-        { username: 'alice', password: 'password123', session: 'alice-token' },
+        { username: 'alice', password: 'password123', session: 'alice-token', permissions: DEFAULT_USER_PERMISSIONS },
         { username: 'bob', password: 'password123', session: 'bob-token' }
     ] });
     t.after(() => app.d1.close());
@@ -48,7 +49,7 @@ test('旧 schema 标记不会阻止挂载别名迁移与旧 mount_shares 清理'
     assert.ok(!app.d1.query('PRAGMA table_info(folders)').some(column => column.name === 'mount_auto_created'));
 
     // 任意一次请求都会走 ensureSchema；旧标记与当前 v7 不匹配，应当执行迁移。
-    const response = await app.request('/api/admin/storages');
+    const response = await app.request('/api/admin/storages', { headers: { cookie: 'remember_me=test-token' } });
     assert.equal(response.status, 200, '不应因为旧 schema 结构而 500');
 
     assert.ok(app.d1.query('PRAGMA table_info(folders)').some(column => column.name === 'mount_auto_created'),
@@ -69,7 +70,8 @@ test('旧 schema 标记不会阻止挂载别名迁移与旧 mount_shares 清理'
     assert.ok(permissionColumns.includes('permissions'), '用户表应新增权限 JSON 列');
     assert.ok(permissionColumns.includes('is_disabled'), '用户表应新增停用状态列');
     const defaults = app.d1.query('SELECT permissions, is_disabled FROM users WHERE id = ?', [alice.id])[0];
-    assert.equal(JSON.parse(defaults.permissions).webdavManage, true, '迁移前已存在的账号应默认保留现有能力');
+    assert.equal(JSON.parse(defaults.permissions).storageRead, true, '旧账号迁移后默认仍可读取文件');
+    assert.equal(JSON.parse(defaults.permissions).storageManage, false, '旧账号不会自动获得全局存储源管理权限');
     assert.equal(defaults.is_disabled, 0);
 
     const marker = await app.env.CONFIG_KV.get('schema_ready_v1');

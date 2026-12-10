@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import bcrypt from 'bcryptjs';
 
-import { DEFAULT_USER_PERMISSIONS, USER_PERMISSION_DEFINITIONS } from '../src/permissions.js';
+import { DEFAULT_USER_PERMISSIONS, USER_PERMISSION_DEFINITIONS, normalizeUserPermissions } from '../src/permissions.js';
 import * as data from '../src/data.js';
 import { createTestApp } from './helpers/test-app.mjs';
 
@@ -38,19 +38,21 @@ async function setPermissions(jsonAs, admin, target, permissions, isDisabled = f
     return response;
 }
 
-test('新旧用户默认拥有所有已实现权限，管理员接口可修改普通用户权限', async (t) => {
+test('普通用户默认可读取但无存储源管理权，管理员接口可修改权限', async (t) => {
     const app = await createTestApp({ config: {}, users: [
         { username: 'admin', password: 'password123', isAdmin: true, session: 'admin-token' },
-        { username: 'alice', password: 'password123', session: 'alice-token' }
+        { username: 'alice', password: 'password123', session: 'alice-token', permissions: DEFAULT_USER_PERMISSIONS }
     ] });
     t.after(() => app.d1.close());
-    const { jsonAs } = helpers(app);
+    const { requestAs, jsonAs } = helpers(app);
 
     const usersResponse = await app.request('/api/admin/users-with-quota', { headers: authHeaders('admin') });
     assert.equal(usersResponse.status, 200);
     const users = (await usersResponse.json()).users;
     const alice = users.find(user => user.username === 'alice');
     assert.deepEqual(alice.permissions, DEFAULT_USER_PERMISSIONS);
+    assert.equal(alice.permissions.storageRead, true, '默认允许读取存储源文件');
+    assert.equal(alice.permissions.storageManage, false, '默认禁止普通用户管理全局存储源');
     assert.equal(alice.is_disabled, false);
 
     const added = await jsonAs('admin', '/api/admin/add-user', { username: 'charlie', password: 'password123' });
@@ -66,10 +68,44 @@ test('新旧用户默认拥有所有已实现权限，管理员接口可修改�
         copy: false,
         delete: false,
         share: false,
-        webdavRead: false,
-        webdavManage: false
+        storageRead: false,
+        storageManage: false
     });
-    assert.equal((await update.json()).permissions.write, false);
+    const updatedPermissions = (await update.json()).permissions;
+    assert.equal(updatedPermissions.write, false);
+    assert.equal(updatedPermissions.storageRead, false);
+    assert.equal(updatedPermissions.storageManage, false);
+
+    const forbiddenRead = await requestAs('alice', `/api/folder/${app.encryptId(app.accounts.alice.rootId)}`);
+    assert.equal(forbiddenRead.status, 403, 'storageRead 关闭后禁止网页 API 读取目录');
+    const readRoutes = [
+        ['POST', '/api/folder/auth'],
+        ['GET', '/api/folders'],
+        ['POST', '/api/file/check'],
+        ['GET', '/download/proxy/missing'],
+        ['GET', '/api/file/preview/missing'],
+        ['GET', '/api/thumbnail/missing'],
+        ['HEAD', '/download/proxy/missing'],
+        ['GET', '/api/trash'],
+        ['POST', '/api/trash/check'],
+        ['GET', '/api/search'],
+        ['GET', '/api/shares'],
+        ['POST', '/api/share/create'],
+        ['POST', '/api/item/meta'],
+        ['GET', '/api/items/starred'],
+        ['GET', '/api/items/recent'],
+        ['GET', '/api/items/tag?tag=work'],
+        ['GET', '/api/tags'],
+        ['GET', '/api/file/versions'],
+        ['GET', '/api/file/version/download'],
+        ['GET', '/api/file/presign/missing']
+    ];
+    for (const [method, path] of readRoutes) {
+        const response = await requestAs('alice', path, { method });
+        assert.equal(response.status, 403, `${method} ${path} 必须受到 storageRead 控制`);
+    }
+    const forbiddenSourceList = await requestAs('alice', '/api/admin/storages');
+    assert.equal(forbiddenSourceList.status, 403, 'storageManage 关闭后不能读取全局存储源配置');
 
     const forbiddenWrite = await jsonAs('alice', '/api/folder/create', { name: 'should-not-exist', parentId: app.encryptedRootId });
     assert.equal(forbiddenWrite.status, 403);
@@ -90,14 +126,29 @@ test('新旧用户默认拥有所有已实现权限，管理员接口可修改�
     assert.equal(davGet.status, 403);
 
     await setPermissions(jsonAs, app.accounts.admin, app.accounts.alice, {
-        webdavRead: true,
-        webdavManage: true,
+        storageRead: false,
+        storageManage: true
+    });
+    assert.equal((await requestAs('alice', '/api/admin/storages')).status, 200,
+        '存储管理接口不依赖存储源读取权限');
+    assert.equal((await requestAs('alice', `/api/folder/${app.encryptId(app.accounts.alice.rootId)}`)).status, 403,
+        '存储管理权不会隐式授予文件读取权限');
+    assert.equal((await requestAsWithBasic(app, 'alice', '/dav/', 'PROPFIND')).status, 403,
+        'WebDAV 目录枚举仍需要 storageRead');
+
+    await setPermissions(jsonAs, app.accounts.admin, app.accounts.alice, {
+        storageRead: true,
+        storageManage: true,
         write: false,
         delete: false,
         move: false,
         rename: false,
         copy: false
     });
+    assert.equal((await requestAs('alice', `/api/folder/${app.encryptId(app.accounts.alice.rootId)}`)).status, 200,
+        'storageRead 开启后可通过网页 API 读取文件目录');
+    assert.equal((await requestAs('alice', '/api/admin/storages')).status, 200,
+        'storageManage 开启后可读取存储源配置');
     assert.equal((await requestAsWithBasic(app, 'alice', '/dav/new.txt', 'PUT', 'hello')).status, 403,
         'WebDAV 上传还需要 write 权限');
     assert.equal((await requestAsWithBasic(app, 'alice', '/dav/new-folder', 'MKCOL')).status, 403,
@@ -110,7 +161,7 @@ test('新旧用户默认拥有所有已实现权限，管理员接口可修改�
         'WebDAV COPY 还需要 copy 权限');
 
     await setPermissions(jsonAs, app.accounts.admin, app.accounts.alice, {
-        webdavManage: false,
+        storageManage: false,
         write: true,
         delete: true,
         move: true,
@@ -118,9 +169,10 @@ test('新旧用户默认拥有所有已实现权限，管理员接口可修改�
         copy: true
     });
     assert.equal((await requestAsWithBasic(app, 'alice', '/dav/new.txt', 'PUT', 'hello')).status, 403,
-        '细分写入权限不能替代 WebDAV 管理权限');
+        '细分写入权限不能替代存储源管理权限');
 
     await setPermissions(jsonAs, app.accounts.admin, app.accounts.alice, {
+        storageManage: true,
         write: true,
         move: true,
         delete: false
@@ -361,8 +413,92 @@ test('停用用户会注销现有会话并阻止网页登录与 WebDAV Basic 登
     await app.settle();
 });
 
-test('权限规范只公开当前实现的功能项', () => {
+test('存储源管理授权可配置所有后端类型，未授权用户不能读取或修改配置', async (t) => {
+    const r2 = { put: async () => {}, get: async () => null, head: async () => null, delete: async () => {}, list: async () => ({ objects: [] }) };
+    const app = await createTestApp({
+        config: {},
+        env: { R2: r2 },
+        users: [
+            { username: 'admin', password: 'password123', isAdmin: true, session: 'admin-token' },
+            { username: 'operator', password: 'password123', session: 'operator-token', permissions: DEFAULT_USER_PERMISSIONS }
+        ]
+    });
+    t.after(() => app.d1.close());
+    const { requestAs, jsonAs } = helpers(app);
+
+    const manageRoutes = [
+        ['GET', '/api/admin/storages'],
+        ['POST', '/api/admin/storages'],
+        ['POST', '/api/admin/storages/update'],
+        ['DELETE', '/api/admin/storages/source'],
+        ['GET', '/api/admin/mount-folders'],
+        ['POST', '/api/admin/mount/rename'],
+        ['POST', '/api/admin/mount'],
+        ['GET', '/api/admin/storages/source/browse'],
+        ['GET', '/api/admin/storage-mode'],
+        ['POST', '/api/admin/storage-mode'],
+        ['POST', '/api/admin/storage-test'],
+        ['GET', '/api/admin/webdav'],
+        ['POST', '/api/admin/webdav'],
+        ['GET', '/api/admin/s3'],
+        ['POST', '/api/admin/s3'],
+        ['GET', '/api/admin/telegram'],
+        ['POST', '/api/admin/telegram']
+    ];
+    for (const [method, path] of manageRoutes) {
+        const response = await requestAs('operator', path, { method });
+        assert.equal(response.status, 403, `${method} ${path} 必须受到 storageManage 控制`);
+    }
+    assert.equal((await jsonAs('operator', '/api/admin/storages', {
+        type: 's3', name: '未经授权', config: { endpoint: 'https://s3.example.test', bucketName: 'bucket' }
+    })).status, 403, '普通用户默认不能新增存储源');
+
+    await setPermissions(jsonAs, app.accounts.admin, app.accounts.operator, {
+        storageRead: true,
+        storageManage: true
+    });
+
+    const sources = [
+        { type: 's3', name: 'S3', config: {
+            endpoint: 'https://s3.example.test', region: 'auto', bucketName: 'bucket',
+            accessKeyId: 'test-access-key', secretAccessKey: 'test-secret-key'
+        } },
+        { type: 'webdav', name: 'WebDAV', config: { endpoint: 'https://dav.example.test' } },
+        { type: 'telegram', name: 'Telegram', config: { botToken: '123:test-token', chatId: '-100' } },
+        { type: 'r2', name: 'R2', config: {} }
+    ];
+    for (const source of sources) {
+        const response = await jsonAs('operator', '/api/admin/storages', source);
+        assert.equal(response.status, 200, `${source.type} 配置应可由授权用户管理：${await response.clone().text()}`);
+    }
+
+    const listResponse = await requestAs('operator', '/api/admin/storages');
+    assert.equal(listResponse.status, 200, await listResponse.clone().text());
+    const listedSources = (await listResponse.json()).storages;
+    const listedTypes = listedSources.map(source => source.type).sort();
+    assert.deepEqual(listedTypes, ['r2', 's3', 'telegram', 'webdav'],
+        '同一存储源管理权限覆盖 S3、WebDAV、Telegram Bot 与 R2');
+
+    const s3 = listedSources.find(source => source.type === 's3');
+    const updated = await jsonAs('operator', '/api/admin/storages', {
+        id: s3.id,
+        type: 's3',
+        name: 'S3 已更新',
+        config: { accessKeyId: 'updated-access-key', secretAccessKey: 'updated-secret-key' }
+    });
+    assert.equal(updated.status, 200, '存储管理者可更新含凭证的后端配置');
+    const r2Source = listedSources.find(source => source.type === 'r2');
+    const deleted = await requestAs('operator', `/api/admin/storages/${r2Source.id}`, { method: 'DELETE' });
+    assert.equal(deleted.status, 200, '存储管理者可删除全局存储源');
+});
+
+test('权限规范只公开当前实现的功能项，旧 WebDAV 专属设置不会自动授予全局管理权', () => {
     const keys = USER_PERMISSION_DEFINITIONS.map(item => item.key);
     assert.deepEqual(keys, Object.keys(DEFAULT_USER_PERMISSIONS));
     assert.ok(!keys.some(key => /ftp|offline|archive|customShare/i.test(key)));
+    assert.equal(DEFAULT_USER_PERMISSIONS.storageRead, true);
+    assert.equal(DEFAULT_USER_PERMISSIONS.storageManage, false);
+    const legacy = normalizeUserPermissions({ webdavRead: false, webdavManage: true });
+    assert.equal(legacy.storageRead, true, '旧 WebDAV 限制不会意外变成全站文件读取限制');
+    assert.equal(legacy.storageManage, false, '旧 WebDAV 写入权限不会升级为全局源配置管理权');
 });

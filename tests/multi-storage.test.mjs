@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { createTestApp, startFakeWebDAV } from './helpers/test-app.mjs';
 import { startFakeS3 } from './helpers/fake-s3.mjs';
 import Database from '../src/database.js';
+import { DEFAULT_USER_PERMISSIONS } from '../src/permissions.js';
 import { listStorages, defaultStorageId, resolveStorageIdForFolder, lookupFolderStorageId, STORAGE_MODES } from '../src/storage/index.js';
 
 // 多存储源：同时挂载多个存储后端，并按目录挂载。
@@ -463,17 +464,31 @@ test('从旧单源添加同类型源时保留旧文件归属，删除新源不�
     assert.equal((await app.kv.get('config', { type: 'json' })).defaultStorageId, 'webdav');
 });
 
-test('存储源接口仅管理员可用', async (t) => {
+test('存储源接口需要存储源管理权，管理员可单独授权普通用户管理', async (t) => {
     const app = await createTestApp({
         users: [
             { username: 'tester', password: 'password123', isAdmin: true, session: 'test-token' },
-            { username: 'plain', password: 'password123', isAdmin: false, session: 'plain-token' }
+            { username: 'plain', password: 'password123', isAdmin: false, session: 'plain-token', permissions: DEFAULT_USER_PERMISSIONS }
         ]
     });
     t.after(() => app.d1.close());
 
-    assert.equal((await app.request('/api/admin/storages', { headers: { cookie: 'remember_me=plain-token' } })).status, 403);
+    assert.equal((await app.request('/api/admin/storages', { headers: { cookie: 'remember_me=plain-token' } })).status, 403,
+        '未获存储源管理权的普通用户不能查看配置');
+    assert.equal((await app.request('/api/admin/users-with-quota', { headers: { cookie: 'remember_me=plain-token' } })).status, 403,
+        '存储源管理权不会授予其他管理员能力');
     assert.equal((await app.anonymous('/api/admin/storages')).status, 401);
+
+    const granted = await app.json('/api/admin/user-permissions', {
+        userId: app.accounts.plain.id,
+        permissions: { storageManage: true },
+        isDisabled: false
+    });
+    assert.equal(granted.status, 200, await granted.clone().text());
+    assert.equal((await app.request('/api/admin/storages', { headers: { cookie: 'remember_me=plain-token' } })).status, 200,
+        '获授权后可通过 API 管理全局存储源');
+    assert.equal((await app.request('/api/admin/users-with-quota', { headers: { cookie: 'remember_me=plain-token' } })).status, 403,
+        '存储管理者仍不能访问用户管理 API');
 });
 
 // ---------------------------------------------------------------------------

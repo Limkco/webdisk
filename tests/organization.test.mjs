@@ -89,7 +89,7 @@ test('标签：规范化、去重、按标签筛选、标签统计', async (t) =
 test('加密目录中的项目不能被收藏或打标签，也不会出现在收藏/标签视图中', async (t) => {
     const { app, docsId, idOf } = await setup(t);
     await app.db.run('UPDATE users SET is_admin = 0, permissions = ? WHERE id = ?', [
-        JSON.stringify({ ...DEFAULT_USER_PERMISSIONS, passwordBypass: false }), app.accounts.tester.id
+        JSON.stringify({ ...DEFAULT_USER_PERMISSIONS, storageManage: true, passwordBypass: false }), app.accounts.tester.id
     ]);
 
     await app.upload([{ name: 'secret.txt', content: 's' }], 'rename', { folderId: docsId });
