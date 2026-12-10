@@ -4,38 +4,69 @@ import assert from 'node:assert/strict';
 import Database from '../src/database.js';
 import { createTestApp, startFakeWebDAV } from './helpers/test-app.mjs';
 
-// 回归：结构版本升级后必须真的补列。
-//
-// 曾经的问题：建表/补列只在启动时跑一次，结果缓存在 KV 的 schema_ready_v1 里。
-// 后来代码新增了列（例如 folders.mount_auto_created），老部署的 KV 里还有旧标记，
-// 迁移不会重跑 → 任何碰到该列的查询都会报 "no such column"，界面显示
-// 「数据库结构不匹配」。现在缓存值带版本号，版本一变就会重新迁移。
-
-test('KV 里的旧 schema 标记不会阻止新列迁移', async (t) => {
-    const dav = await startFakeWebDAV();
-    t.after(() => dav.server.close());
-    const app = await createTestApp({ config: {} });
+test('旧 schema 标记不会阻止挂载别名迁移与旧 mount_shares 清理', async (t) => {
+    const app = await createTestApp({ config: {}, users: [
+        { username: 'admin', password: 'password123', isAdmin: true, session: 'test-token' },
+        { username: 'alice', password: 'password123', session: 'alice-token' },
+        { username: 'bob', password: 'password123', session: 'bob-token' }
+    ] });
     t.after(() => app.d1.close());
 
-    // 模拟「升级前跑过 v3 迁移」：标记存在，但数据库里没有 v4 新表/旧列
-    await app.env.CONFIG_KV.put('schema_ready_v1', `v3:${Date.now()}`);
-    app.d1.query('DROP TABLE mount_shares');
-    app.d1.query('ALTER TABLE folders DROP COLUMN mount_auto_created');
-    const before = app.d1.query(`PRAGMA table_info(folders)`).map(c => c.name);
-    assert.ok(!before.includes('mount_auto_created'), '前置条件：列已被删掉');
+    const { admin, alice } = app.accounts;
+    await app.db.run(
+        `INSERT INTO folders (name, parent_id, user_id, is_deleted, storage_id, mount_source_id, mount_path)
+         VALUES (?, ?, ?, 0, NULL, ?, ?)`,
+        ['Team', admin.rootId, admin.id, 'dav-main', '/team']
+    );
+    const mountFolderId = (await app.db.get(
+        'SELECT id FROM folders WHERE user_id = ? AND name = ?', [admin.id, 'Team']
+    )).id;
+    await app.db.run(
+        `INSERT INTO folders (name, parent_id, user_id, is_deleted, storage_id, mount_source_id, mount_path)
+         VALUES (?, ?, ?, 0, NULL, ?, ?)`,
+        ['Legacy Team', alice.rootId, alice.id, 'dav-main', '/team']
+    );
+    const oldAliasId = (await app.db.get(
+        'SELECT id FROM folders WHERE user_id = ? AND name = ?', [alice.id, 'Legacy Team']
+    )).id;
 
-    // 任意一次请求都会走 ensureSchema：带版本的标记对不上，应当重新迁移
-    const res = await app.request('/api/admin/storages');
-    assert.equal(res.status, 200, '不应因为缺列而 500');
+    // 模拟 v5 部署留下的授权表与 schema 标记。
+    app.d1.exec('DROP TABLE mount_aliases');
+    app.d1.exec('DROP TABLE mount_folder_hides');
+    app.d1.exec(`CREATE TABLE mount_shares (
+        owner_folder_id INTEGER NOT NULL,
+        owner_user_id INTEGER NOT NULL,
+        shared_user_id INTEGER NOT NULL,
+        shared_folder_id INTEGER NOT NULL,
+        created_at INTEGER NOT NULL
+    )`);
+    app.d1.exec(`INSERT INTO mount_shares VALUES (
+        ${mountFolderId}, ${admin.id}, ${alice.id}, ${oldAliasId}, 1700000000000
+    )`);
+    app.d1.exec('ALTER TABLE folders DROP COLUMN mount_auto_created');
+    await app.env.CONFIG_KV.put('schema_ready_v1', `v5:${Date.now()}`);
+    assert.ok(!app.d1.query('PRAGMA table_info(folders)').some(column => column.name === 'mount_auto_created'));
 
-    const after = app.d1.query(`PRAGMA table_info(folders)`).map(c => c.name);
-    assert.ok(after.includes('mount_auto_created'), '旧列应被补上');
-    assert.ok(app.d1.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'mount_shares'").length > 0,
-        'v4 的挂载共享表应被创建');
+    // 任意一次请求都会走 ensureSchema；v5 标记与当前 v6 不匹配，应当执行迁移。
+    const response = await app.request('/api/admin/storages');
+    assert.equal(response.status, 200, '不应因为旧 schema 结构而 500');
 
-    // 标记也升级成最新版本，避免每次请求都重跑迁移
+    assert.ok(app.d1.query('PRAGMA table_info(folders)').some(column => column.name === 'mount_auto_created'),
+        '缺失列应被补上');
+    const mappings = app.d1.query(
+        'SELECT user_id, alias_folder_id FROM mount_aliases WHERE mount_folder_id = ? ORDER BY user_id',
+        [mountFolderId]
+    );
+    assert.equal(mappings.length, 3, '全局挂载迁移后每个现有用户都应获得别名');
+    assert.equal(mappings.find(row => row.user_id === alice.id).alias_folder_id, oldAliasId,
+        '旧共享用户应保留已有目录别名 ID');
+    assert.ok(app.d1.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'mount_folder_hides'").length,
+        '管理员隐藏例外表应被创建');
+    assert.equal(app.d1.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'mount_shares'").length, 0,
+        '旧逐用户授权表应在迁移后删除');
+
     const marker = await app.env.CONFIG_KV.get('schema_ready_v1');
-    assert.match(String(marker), /^v4:/, `标记应升级到 v4，实际是 ${marker}`);
+    assert.match(String(marker), /^v6:/, `标记应升级到 v6，实际是 ${marker}`);
 });
 
 test('并发首次请求共享 schema 迁移，不污染全局 console', async (t) => {

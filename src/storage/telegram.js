@@ -141,44 +141,29 @@ export class TelegramStorage {
     }
 
     async remove(files, folders, userId) {
-        // [修复] 实现 Telegram 消息批量删除
         if (!files || files.length === 0) return;
 
-        // 从文件记录中提取 tg_message_id
-        // 过滤掉没有 message_id 的旧文件记录
+        // 从文件记录中提取 tg_message_id；没有 Telegram 消息 ID 的空文件无远端对象可删。
         const messageIds = files
-            .map(f => f.tg_message_id)
+            .map(file => file.tg_message_id)
             .filter(id => id !== null && id !== undefined);
-
         if (messageIds.length === 0) return;
 
-        // Telegram deleteMessages API 限制每次最多删除 100 条消息
+        // Telegram deleteMessages API 限制每次最多删除 100 条消息。前面批次已删除、后续
+        // 批次失败时保留数据库记录；重复删除已删消息可安全重试。
         const chunkSize = 100;
         for (let i = 0; i < messageIds.length; i += chunkSize) {
             const chunk = messageIds.slice(i, i + chunkSize);
-            try {
-                const res = await fetch(`${this.apiUrl}/deleteMessages`, {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json'
-                    },
-                    body: JSON.stringify({
-                        chat_id: this.chatId,
-                        message_ids: chunk
-                    })
-                });
+            const res = await fetch(`${this.apiUrl}/deleteMessages`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ chat_id: this.chatId, message_ids: chunk })
+            });
+            if (!res.ok) throw new Error(`Telegram 删除失败: HTTP ${res.status}`);
 
-                if (!res.ok) {
-                    const errText = await res.text();
-                    console.error(`Telegram Delete Error (Batch ${i}): ${res.status} - ${errText}`);
-                } else {
-                    const data = await res.json();
-                    if (!data.ok) {
-                        console.error(`Telegram Delete API Error (Batch ${i}): ${data.description}`);
-                    }
-                }
-            } catch (e) {
-                console.error(`Telegram Delete Exception (Batch ${i}):`, e);
+            const data = await res.json().catch(() => null);
+            if (!data?.ok || data.result === false) {
+                throw new Error('Telegram 删除失败：API 未确认消息已删除');
             }
         }
     }

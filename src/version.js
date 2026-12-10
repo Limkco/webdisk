@@ -5,4 +5,4 @@
 // handler（函数或 ExportedHandler），否则运行时直接启动失败：
 //   Incorrect type for map entry 'DEPLOY_VERSION': the provided value is not of type
 //   'function or ExportedHandler'
-export const DEPLOY_VERSION = 'v1.2.2_20261208_admin_roles';
+export const DEPLOY_VERSION = 'v1.2.3_20261208_global_mounts';

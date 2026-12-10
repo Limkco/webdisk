@@ -264,6 +264,13 @@ async function sendFile(c, file, options = {}) {
 }
 
 // 尽力回收存储对象（按对象实际所在的后端分组）
+async function removeObjectsNow(c, rows, userId) {
+    const config = c.get('config') || {};
+    const storage = c.get('storage');
+    const resolveStorage = (row) => resolveStorageForFile(row, config, c.env || {}, storage);
+    await data.removeStoredObjects(storage, rows, [], userId, resolveStorage);
+}
+
 function recycleObjects(c, rows, userId) {
     const list = (rows || []).filter(r => r && r.file_id);
     if (list.length === 0) return;
@@ -715,7 +722,7 @@ const redirectToSetupIfUninstalled = async (c, next) => {
 //
 // 关键：缓存值必须带上结构版本号。以前只存一个时间戳，导致升级后再加了新列也
 // 永远不会补——老部署会直接报「no such column」。现在版本号一变就会重跑迁移。
-const SCHEMA_VERSION = '4';
+const SCHEMA_VERSION = '6';
 const schemaInitByBinding = new WeakMap();
 async function ensureSchema(c, db) {
     const binding = c.env && c.env.DB;
@@ -739,6 +746,9 @@ async function ensureSchema(c, db) {
         // 不要临时覆盖全局 console.log：并发冷启动请求会互相覆盖/恢复 logger，
         // 甚至把它永久留成 no-op。只静默这一次数据库初始化自身的普通日志。
         await db.initDB({ silent: true });
+        // 全局挂载迁移的目录别名属于业务数据，随 schema 升级/首次安装补齐；
+        // 新用户和新挂载点会在各自创建流程中单独补齐。
+        await data.ensureGlobalMountAliasesForAllUsers(db);
         if (kv) {
             try { await kv.put(key, `v${SCHEMA_VERSION}:${Date.now()}`); } catch (e) { /* 忽略 */ }
         }
@@ -1345,6 +1355,7 @@ app.all('/setup', async (c) => {
 
             const newUser = await data.createUser(db, 'admin', bcrypt.hashSync(initialPassword, 10));
             await data.createFolder(db, '/', null, newUser.id);
+            await data.ensureGlobalMountAliasesForUser(db, newUser.id);
             await db.run('UPDATE users SET is_admin = 1 WHERE id = ?', [newUser.id]);
 
             const plain = `✅ 初始化成功\n\n账号: admin\n密码: ${initialPassword}\n\n请立即登录并修改密码（重新访问 /setup 也可以重新生成）。`;
@@ -1648,6 +1659,7 @@ app.post('/register', async (c) => {
     try {
         const user = await data.createUser(db, username, bcrypt.hashSync(password, 10));
         await data.createFolder(db, '/', null, user.id);
+        await data.ensureGlobalMountAliasesForUser(db, user.id);
         audit(c, 'register', { userId: user.id, target: username, detail: consumed ? `invite=${inviteCode}` : null });
         return c.redirect('/login?registered=true');
     } catch (e) {
@@ -1678,6 +1690,7 @@ app.get('/', async (c) => {
         await db.run("DELETE FROM folders WHERE user_id = ? AND parent_id IS NULL", [user.id]);
         await data.createFolder(db, '/', null, user.id);
         root = await data.getRootFolder(db, user.id);
+        await data.ensureGlobalMountAliasesForUser(db, user.id);
     }
     return c.redirect(`/view/${encrypt(root.id)}`);
 });
@@ -1734,16 +1747,11 @@ app.get('/api/folder/:encryptedId', async (c) => {
             });
         }
         const path = await data.getFolderPath(db, id, user.id);
-        const sharedMount = await getSharedMountContext(db, id, user.id);
-        const ownedShare = sharedMount ? null : await getOwnedMountShareContext(db, id, user.id);
+        const mountContext = await data.getMountContext(db, id, user.id);
         return c.json({
             contents: res,
             path,
-            sharedMount: sharedMount
-                ? { rootFolderId: sharedMount.rootFolderId, ownerName: sharedMount.ownerName }
-                : ownedShare
-                    ? { rootFolderId: ownedShare.rootFolderId, sharedWith: ownedShare.sharedUserName, isOwner: true }
-                    : null
+            mount: mountContext ? { rootFolderId: mountContext.aliasFolderId } : null
         });
     } catch (e) {
         console.error('Load folder failed:', e);
@@ -1907,10 +1915,9 @@ app.post('/api/file/save', async (c) => {
         }
         if (!storage) return c.json({ success: false, message: '存储服务未配置' }, 500);
 
-        // 共享挂载内容由源级配额计量，不重复占用接收者的个人配额。
+        // WebDAV 挂载内容按存储源配额计量，不重复占用用户个人配额。
         const delta = contentBytes - (Number(fileInfo.size) || 0);
-        const sharedMount = await getSharedMountContext(db, fileInfo.folder_id, user.id);
-        if (delta > 0 && !sharedMount && !(await data.checkQuota(db, user.id, delta))) {
+        if (!mountContext && delta > 0 && !(await data.checkQuota(db, user.id, delta))) {
             return c.json({ success: false, message: '存储空间不足' }, 413);
         }
         if (delta > 0) {
@@ -2068,8 +2075,7 @@ app.post('/upload', async (c) => {
         if (totalSize > MAX_REQUEST_BYTES) {
             return c.json({ success: false, message: '单次上传总大小不能超过 95 MB，请分批上传' }, 413);
         }
-        const sharedMount = await getSharedMountContext(db, folderId, user.id);
-        if (!sharedMount && !await data.checkQuota(db, user.id, totalSize)) {
+        if (!mountContext && !await data.checkQuota(db, user.id, totalSize)) {
             return c.json({ success: false, message: '空间不足' }, 413);
         }
         // 源级配额（①）：目标目录所属的源如果设了上限，这里再拦一次
@@ -2316,42 +2322,29 @@ app.post('/api/move', async (c) => {
         // 目标目录必须存在且属于当前用户
         const target = await data.getFolder(db, tid, userId);
         if (!target) return c.json({ success: false, message: '目标目录不存在' }, 404);
-        const targetShare = await isMountShareContent(db, tid, userId);
-
         const access = await getFolderAccess(c, db, tid, userId);
         if (!access.allowed) {
             return c.json({ success: false, message: '目标目录已加密，禁止移动到此处' }, 403);
         }
 
-        // 共享内容可在同一授权根目录内移动；禁止跨授权边界移入/移出。
         if (parsedFileIds.length > 0) {
             const fileRows = await data.getFilesByIds(db, parsedFileIds, userId);
-            for (const f of fileRows) {
-                if (await data.isFolderPathLocked(db, f.folder_id, userId)) {
-                    return c.json({ success: false, message: `文件 "${f.fileName}" 位于已加密目录，禁止移动` }, 403);
-                }
-                const sourceShare = await isMountShareContent(db, f.folder_id, userId);
-                if ((targetShare && (!sourceShare || String(sourceShare.rootFolderId) !== String(targetShare.rootFolderId)))
-                    || (!targetShare && sourceShare)) {
-                    return c.json({ success: false, message: '只能在同一个共享挂载授权范围内移动内容，不能移入或移出共享目录' }, 403);
+            for (const file of fileRows) {
+                if (await data.isFolderPathLocked(db, file.folder_id, userId)) {
+                    return c.json({ success: false, message: `文件 "${file.fileName}" 位于已加密目录，禁止移动` }, 403);
                 }
             }
         }
 
-        // 检查要移动的文件夹本身是否被加密或包含共享授权边界。
-        for (const fid of parsedFolderIds) {
-            const folderRow = await data.getFolder(db, fid, userId);
-            if (!folderRow) return c.json({ success: false, message: '源文件夹不存在' }, 404);
-            if (await data.isFolderPathLocked(db, fid, userId)) {
-                return c.json({ success: false, message: '源文件夹已加密，禁止移动' }, 403);
+        for (const folderId of parsedFolderIds) {
+            const folder = await data.getFolder(db, folderId, userId);
+            if (!folder) return c.json({ success: false, message: '源文件夹不存在' }, 404);
+            const mountContext = await data.getMountContext(db, folderId, userId);
+            if (mountContext && String(mountContext.aliasFolderId) === String(folderId)) {
+                return c.json({ success: false, message: '不能移动全局挂载入口' }, 403);
             }
-            const sourceShare = await isMountShareContent(db, fid, userId);
-            if ((targetShare && (!sourceShare || String(sourceShare.rootFolderId) !== String(targetShare.rootFolderId)))
-                || (!targetShare && sourceShare)
-                || (sourceShare && String(fid) === String(sourceShare.rootFolderId))
-                || await getMountShareInSubtree(db, fid, userId, 'shared')
-                || await getMountShareInSubtree(db, fid, userId, 'owner')) {
-                return c.json({ success: false, message: '只能在同一个共享挂载授权范围内移动内容；共享根目录不能移动' }, 403);
+            if (await data.isFolderPathLocked(db, folderId, userId)) {
+                return c.json({ success: false, message: '源文件夹已加密，禁止移动' }, 403);
             }
         }
 
@@ -2485,80 +2478,104 @@ app.post('/api/delete', async (c) => {
     } catch (e) {
         return c.json({ success: false, message: '请求格式错误' }, 400);
     }
-    const { permanent } = body || {};
+    const permanent = body?.permanent === true;
     const fIds = (body?.files || []).map(String);
     const dIds = (body?.folders || []).map(id => parseInt(id, 10)).filter(Number.isInteger);
     try {
         const db = c.get('db');
         const userId = c.get('user').id;
 
-        for (const folderId of dIds) {
-            if (await getMountShareInSubtree(db, folderId, userId, 'shared')) {
-                return c.json({ success: false, message: '共享挂载目录不能直接删除，请从“共享给我”中退出共享' }, 403);
+        const requestedFileIds = [...new Set(fIds)];
+        const accessibleFileRows = await data.getFilesByIds(db, requestedFileIds, userId, { includeDeleted: !!permanent });
+        if (accessibleFileRows.length !== requestedFileIds.length) {
+            return c.json({ success: false, message: '文件不存在或无权删除' }, 404);
+        }
+        const validFileIds = accessibleFileRows.map(file => String(file.message_id));
+        const validFolderIds = [];
+        const requestedFolderIds = [...new Set(dIds)];
+        for (const folderId of requestedFolderIds) {
+            const folder = permanent
+                ? await db.get('SELECT id, parent_id, is_deleted, deleted_at, mount_source_id FROM folders WHERE id = ? AND user_id = ?', [folderId, userId])
+                : await data.getFolder(db, folderId, userId);
+            if (!folder) return c.json({ success: false, message: '目录不存在或无权删除' }, 404);
+            if (permanent && !folder.is_deleted && !folder.deleted_at) {
+                return c.json({ success: false, message: '只能永久删除回收站中的目录' }, 400);
             }
-            if (await getMountShareInSubtree(db, folderId, userId, 'owner')) {
-                return c.json({ success: false, message: '此挂载目录仍共享给其他用户，请先撤销共享再删除' }, 409);
+            const mountContext = await data.getMountContext(db, folderId, userId);
+            if (mountContext?.isHidden) {
+                return c.json({ success: false, message: '目录不存在或无权删除' }, 404);
             }
+            if (folder.parent_id == null) {
+                return c.json({ success: false, message: '不能删除用户根目录' }, 403);
+            }
+            const subtree = await data.getFolderDeletionData(db, folderId, userId);
+            if (folder.mount_source_id || subtree.folders.some(item => item.mount_source_id)) {
+                return c.json({ success: false, message: '目录中仍有挂载点，请先解除挂载后再删除' }, 409);
+            }
+            validFolderIds.push(folderId);
         }
 
         // 新增检查：禁止删除位于已加密路径下的文件
-        if (fIds.length > 0) {
-            const rows = await data.getFilesByIds(db, fIds, userId);
-            for (const r of rows) {
-                if (await data.isFolderPathLocked(db, r.folder_id, userId)) {
-                    return c.json({ success: false, message: `文件 "${r.fileName}" 位于已加密目录，禁止删除` }, 403);
-                }
+        for (const file of accessibleFileRows) {
+            if (await data.isFolderPathLocked(db, file.folder_id, userId)) {
+                return c.json({ success: false, message: `文件 "${file.fileName}" 位于已加密目录，禁止删除` }, 403);
             }
         }
 
         const config = c.get('config') || {};
         const storage = c.get('storage');
         const resolveStorage = (row) => resolveStorageForFile(row, config, c.env, storage);
-        const sharedFileIds = new Set();
-        for (const file of await data.getFilesByIds(db, fIds, userId)) {
-            if (await isMountShareContent(db, file.folder_id, userId)) sharedFileIds.add(String(file.message_id));
+        const mountedFileIds = new Set();
+        const mountedFolderIds = new Set();
+        for (const file of accessibleFileRows) {
+            if (await getWebDAVMountContext(db, file.folder_id, userId, config, { includeDeleted: permanent })) {
+                mountedFileIds.add(String(file.message_id));
+            }
         }
-        const sharedFolderIds = new Set();
-        for (const folderId of dIds) {
-            const folder = await data.getFolder(db, folderId, userId);
-            if (folder && await isMountShareContent(db, folderId, userId)) sharedFolderIds.add(Number(folderId));
+        for (const folderId of validFolderIds) {
+            const context = await getWebDAVMountContext(db, folderId, userId, config, { includeDeleted: permanent });
+            if (context) {
+                if (context.isMountRoot) {
+                    return c.json({ success: false, message: '不能删除全局挂载入口，请使用管理员的解除挂载功能' }, 409);
+                }
+                mountedFolderIds.add(Number(folderId));
+            }
         }
 
         if (permanent) {
-            const remoteTargets = await collectWebDAVDeleteTargets(db, userId, fIds, dIds, config);
-            await data.unifiedDelete(db, storage, null, null, userId, fIds, dIds, resolveStorage);
+            const mountedFiles = [...mountedFileIds];
+            const mountedFolders = [...mountedFolderIds];
+            const localFiles = validFileIds.filter(id => !mountedFileIds.has(id));
+            const localFolders = validFolderIds.filter(id => !mountedFolderIds.has(Number(id)));
+            const remoteTargets = await collectWebDAVDeleteTargets(db, userId, mountedFiles, mountedFolders, config);
+            await deleteWebDAVTargets(c, remoteTargets);
+            // One global DELETE purges every alias. Do this before any per-user mirror can be
+            // removed by unifiedDelete so a later alias failure remains retryable by the caller.
             for (const [sourceId, targets] of remoteTargets) {
                 await purgeWebDAVMirrorRecords(c, sourceId, [...targets.fileKeys], [...targets.folderPaths]);
             }
-            audit(c, 'delete_permanent', { userId, detail: `files=${fIds.length} folders=${dIds.length}` });
+            if (localFiles.length || localFolders.length) {
+                await data.unifiedDelete(db, storage, null, null, userId, localFiles, localFolders, resolveStorage);
+            }
+            audit(c, 'delete_permanent', { userId, detail: `files=${validFileIds.length} folders=${validFolderIds.length}` });
         } else {
-            // 获授权用户和挂载目录拥有者对共享内容的删除都作用于唯一远端对象，
-            // 并同步清掉其他别名下的镜像记录；普通个人内容仍进入自己的回收站。
-            const permanentFileIds = [...sharedFileIds];
-            const permanentFolderIds = [...sharedFolderIds];
-            const remoteTargets = await collectWebDAVDeleteTargets(db, userId, permanentFileIds, permanentFolderIds, config);
-            if (permanentFileIds.length || permanentFolderIds.length) {
-                await data.unifiedDelete(
-                    db, storage, null, null, userId,
-                    permanentFileIds, permanentFolderIds, resolveStorage
-                );
+            // 全局挂载是同一份远端内容：其中的 DELETE 立即作用于源并清掉所有用户的镜像，
+            // 不放入某个用户独有的回收站；普通个人文件仍走软删除。
+            const mountedFiles = [...mountedFileIds];
+            const mountedFolders = [...mountedFolderIds];
+            const remoteTargets = await collectWebDAVDeleteTargets(db, userId, mountedFiles, mountedFolders, config);
+            if (mountedFiles.length || mountedFolders.length) {
+                await deleteWebDAVTargets(c, remoteTargets);
                 for (const [sourceId, targets] of remoteTargets) {
                     await purgeWebDAVMirrorRecords(c, sourceId, [...targets.fileKeys], [...targets.folderPaths]);
                 }
-                audit(c, 'delete_permanent', {
-                    userId,
-                    detail: `shared_files=${permanentFileIds.length} shared_folders=${permanentFolderIds.length}`
-                });
             }
-            const personalFileIds = fIds.filter(id => !sharedFileIds.has(String(id)));
-            const personalFolderIds = dIds.filter(id => !sharedFolderIds.has(Number(id)));
-            if (personalFileIds.length || personalFolderIds.length) {
-                await data.softDeleteItems(db, personalFileIds, personalFolderIds, userId);
-                audit(c, 'delete', { userId, detail: `files=${personalFileIds.length} folders=${personalFolderIds.length}` });
-            } else if (permanentFileIds.length === 0 && permanentFolderIds.length === 0) {
-                // 保留原 API 合约：即使请求中没有有效 ID，操作仍会计入审计日志。
-                audit(c, 'delete', { userId, detail: 'files=0 folders=0' });
+            const localFiles = validFileIds.filter(id => !mountedFileIds.has(id));
+            const localFolders = validFolderIds.filter(id => !mountedFolderIds.has(Number(id)));
+            if (localFiles.length || localFolders.length) {
+                await data.softDeleteItems(db, localFiles, localFolders, userId);
             }
+            audit(c, 'delete', { userId, detail: `files=${validFileIds.length} folders=${validFolderIds.length}` });
         }
         return c.json({success:true});
     } catch(e) { return c.json({success: false, message: e.message}, 400); }
@@ -2568,13 +2585,20 @@ app.get('/api/trash', async (c) => c.json(await data.getTrashContents(c.get('db'
 
 app.post('/api/trash/check', async (c) => {
     const body = await c.req.json().catch(() => ({}));
-    const parsedFolderIds = (body.folders || []).map(id => parseInt(id, 10)).filter(Number.isInteger);
-    const conflicts = await data.checkRestoreConflicts(
-        c.get('db'),
-        (body.files || []).map(String),
-        parsedFolderIds,
-        c.get('user').id
-    );
+    const db = c.get('db');
+    const userId = c.get('user').id;
+    const requestedFiles = (body.files || []).map(String);
+    const fileRows = await data.getFilesByIds(db, requestedFiles, userId, { includeDeleted: true });
+    const fileIds = fileRows.filter(file => file.is_deleted || file.deleted_at).map(file => String(file.message_id));
+    const folderIds = [];
+    for (const id of (body.folders || []).map(value => parseInt(value, 10)).filter(Number.isInteger)) {
+        const folder = await db.get('SELECT id, is_deleted, deleted_at FROM folders WHERE id = ? AND user_id = ?', [id, userId]);
+        if (!folder || (!folder.is_deleted && !folder.deleted_at)) continue;
+        const mountContext = await data.getMountContext(db, id, userId);
+        if (mountContext?.isHidden) continue;
+        folderIds.push(id);
+    }
+    const conflicts = await data.checkRestoreConflicts(db, fileIds, folderIds, userId);
     return c.json({ conflicts });
 });
 
@@ -2583,12 +2607,28 @@ app.post('/api/trash/restore', async (c) => {
         const body = await c.req.json().catch(() => ({}));
         const db = c.get('db');
         const userId = c.get('user').id;
-        const parsedFileIds = (body.files || []).map(String);
-        const parsedFolderIds = (body.folders || []).map(id => parseInt(id, 10)).filter(Number.isInteger);
+        const requestedFileIds = (body.files || []).map(String);
+        const requestedFolderIds = (body.folders || []).map(id => parseInt(id, 10)).filter(Number.isInteger);
         const mode = body.conflictMode === 'overwrite' ? 'overwrite' : 'rename';
         const candidateMap = new Map();
-        for (const file of await data.getFilesByIds(db, parsedFileIds, userId)) candidateMap.set(file.message_id, file);
-        for (const folderId of parsedFolderIds) {
+        const validFileIds = [];
+        for (const file of await data.getFilesByIds(db, requestedFileIds, userId, { includeDeleted: true })) {
+            if (!file.is_deleted && !file.deleted_at) continue;
+            validFileIds.push(String(file.message_id));
+            candidateMap.set(file.message_id, file);
+        }
+        const validFolderIds = [];
+        for (const folderId of requestedFolderIds) {
+            const folder = await db.get(
+                'SELECT id, is_deleted, deleted_at FROM folders WHERE id = ? AND user_id = ?',
+                [folderId, userId]
+            );
+            if (!folder || (!folder.is_deleted && !folder.deleted_at)) continue;
+            const mountContext = await data.getMountContext(db, folderId, userId);
+            if (mountContext?.isHidden) {
+                return c.json({ success: false, message: '目录不存在或无权恢复' }, 404);
+            }
+            validFolderIds.push(folderId);
             const deletionData = await data.getFolderDeletionData(db, folderId, userId);
             for (const file of deletionData.files) candidateMap.set(file.message_id, file);
         }
@@ -2599,7 +2639,7 @@ app.post('/api/trash/restore', async (c) => {
             const sourceId = file.storage_id || await lookupFolderStorageId(db, file.folder_id, config);
             let destinationFolderId = file.folder_id;
             let includedByFolder = false;
-            for (const folderId of parsedFolderIds) {
+            for (const folderId of validFolderIds) {
                 if (await data.isDescendant(db, folderId, file.folder_id, userId)) { includedByFolder = true; break; }
             }
             if (!includedByFolder) {
@@ -2614,7 +2654,8 @@ app.post('/api/trash/restore', async (c) => {
             }
         }
 
-        await data.restoreItems(db, c.get('storage'), parsedFileIds, parsedFolderIds, userId, mode);
+        await data.restoreItems(db, c.get('storage'), validFileIds, validFolderIds, userId, mode);
+        await data.ensureGlobalMountAliasesForAllUsers(db);
         await restoreWebDAVTrashObjects(c, candidates, userId);
         return c.json({ success: true });
     } catch (e) {
@@ -2679,18 +2720,17 @@ app.post('/api/share/create', async (c) => {
         return c.json({ success: false, message: '分享密码过长' }, 400);
     }
 
-    // 指定用户共享与公开链接是两种不同授权；接收者不能把专属挂载访问权继续公开转发。
     const actor = c.get('user');
+    const db = c.get('db');
     if (itemType === 'file') {
-        const [sharedFile] = await data.getFilesByIds(c.get('db'), [String(itemId)], actor.id);
-        if (sharedFile && await getSharedMountContext(c.get('db'), sharedFile.folder_id, actor.id)) {
-            return c.json({ success: false, message: '共享挂载中的内容不能再创建公开分享链接' }, 403);
+        const [file] = await data.getFilesByIds(db, [String(itemId)], actor.id);
+        if (!file || file.is_deleted || file.deleted_at) {
+            return c.json({ success: false, message: '文件不存在或无权访问' }, 404);
         }
     } else {
-        const sharedFolder = await data.getFolder(c.get('db'), parseInt(itemId, 10), actor.id);
-        if (sharedFolder && await getSharedMountContext(c.get('db'), sharedFolder.id, actor.id)) {
-            return c.json({ success: false, message: '共享挂载中的内容不能再创建公开分享链接' }, 403);
-        }
+        const folderId = parseInt(itemId, 10);
+        const folder = await data.getFolder(db, folderId, actor.id);
+        if (!folder) return c.json({ success: false, message: '文件夹不存在或无权访问' }, 404);
     }
 
     // 禁止为已加密目录或其内容创建公开分享
@@ -2746,7 +2786,9 @@ async function getOwnedFile(c, messageId) {
     const db = c.get('db');
     if (!messageId) return { error: c.json({ success: false, message: '缺少文件 ID' }, 400) };
     const files = await data.getFilesByIds(db, [String(messageId)], user.id);
-    if (!files.length) return { error: c.json({ success: false, message: '文件不存在或无权访问' }, 404) };
+    if (!files.length || files[0].is_deleted || files[0].deleted_at) {
+        return { error: c.json({ success: false, message: '文件不存在或无权访问' }, 404) };
+    }
     const file = files[0];
     const access = await getFolderAccess(c, db, file.folder_id, user.id);
     if (!access.allowed) {
@@ -2766,6 +2808,16 @@ app.post('/api/item/meta', async (c) => {
     const itemId = body.itemType === 'folder' ? parseInt(body.itemId, 10) : String(body.itemId);
     if (body.itemType === 'folder' && !Number.isInteger(itemId)) {
         return c.json({ success: false, message: '无效的文件夹 ID' }, 400);
+    }
+    if (body.itemType === 'folder') {
+        if (!await data.getFolder(db, itemId, user.id)) {
+            return c.json({ success: false, message: '文件夹不存在或无权访问' }, 404);
+        }
+    } else {
+        const [file] = await data.getFilesByIds(db, [itemId], user.id);
+        if (!file || file.is_deleted || file.deleted_at) {
+            return c.json({ success: false, message: '文件不存在或无权访问' }, 404);
+        }
     }
 
     // 加密目录内的项目必须先解锁，否则会通过“收藏/标签”泄露目录内容
@@ -2889,9 +2941,10 @@ app.post('/api/file/version/restore', async (c) => {
     const version = await versions.getVersion(db, versionId, file.message_id, user.id);
     if (!version) return c.json({ success: false, message: '版本不存在' }, 404);
 
+    const config = c.get('config') || {};
+    const mountContext = await getWebDAVMountContext(db, file.folder_id, user.id, config);
     const delta = (Number(version.size) || 0) - (Number(file.size) || 0);
-    const sharedMount = await getSharedMountContext(db, file.folder_id, user.id);
-    if (delta > 0 && !sharedMount && !(await data.checkQuota(db, user.id, delta))) {
+    if (!mountContext && delta > 0 && !(await data.checkQuota(db, user.id, delta))) {
         return c.json({ success: false, message: '存储空间不足' }, 413);
     }
     if (delta > 0) {
@@ -2910,8 +2963,6 @@ app.post('/api/file/version/restore', async (c) => {
         storage_id: file.storage_id,
         size: file.size
     };
-    const config = c.get('config') || {};
-    const mountContext = await getWebDAVMountContext(db, file.folder_id, user.id, config);
     const versionSource = version.storage_id || (version.storage_type === 'webdav' ? file.storage_id : null);
     const mountedVersion = version.storage_type === 'webdav'
         && String(version.file_id || '').startsWith('.webdisk-versions/');
@@ -2943,9 +2994,9 @@ app.post('/api/file/version/restore', async (c) => {
             storage_type: 'webdav',
             storage_id: sourceId
         }, user.id);
+        // COPY 后版本对象仍在隐藏区；先确认副本回收成功，再删除版本记录。
+        await removeObjectsNow(c, [version], user.id);
         await versions.deleteVersion(db, version.id, user.id);
-        // COPY 后版本对象仍在隐藏区；该版本记录已删除，随即回收副本。
-        recycleObjects(c, [version], user.id);
     } else {
         // 其他后端沿用引用转移：当前对象归档为新版本，文件直接指向历史对象。
         await data.updateFile(db, file.message_id, {
@@ -2990,8 +3041,8 @@ app.post('/api/file/version/delete', async (c) => {
     const version = await versions.getVersion(db, versionId, file.message_id, user.id);
     if (!version) return c.json({ success: false, message: '版本不存在' }, 404);
 
+    await removeObjectsNow(c, [version], user.id);
     await versions.deleteVersion(db, version.id, user.id);
-    recycleObjects(c, [version], user.id);
     return c.json({ success: true });
 });
 
@@ -3002,8 +3053,8 @@ app.post('/api/file/versions/clear', async (c) => {
     const { db, user, file } = loaded;
 
     const list = await versions.getVersionsForFile(db, file.message_id, user.id);
+    await removeObjectsNow(c, list, user.id);
     await versions.deleteVersionsForFiles(db, [file.message_id], user.id);
-    recycleObjects(c, list, user.id);
     return c.json({ success: true, removed: list.length });
 });
 
@@ -3098,7 +3149,7 @@ async function rewriteMountedPrefix(db, sourceId, oldPath, newPath, config = {})
     if (oldNormalized === null || newNormalized === null) throw new Error('WebDAV 移动路径不合法');
     if (oldNormalized === newNormalized) return;
 
-    // 多个用户/挂载别名会各自保存同一远端目录的镜像路径，远端 MOVE 后一起改写。
+    // 远端路径是全局共享的；一次 MOVE 后，所有用户指向同一物理路径的镜像都要同步改写。
     const folders = await db.all(
         `SELECT id, user_id, mount_path FROM folders
          WHERE storage_id = ? AND mount_source_id IS NULL AND mount_path IS NOT NULL`,
@@ -3156,7 +3207,7 @@ async function rewriteMountedFileKey(db, sourceId, oldKey, newKey, config = {}) 
     }
 }
 
-async function resolveMountedFolderPath(db, folderId, userId) {
+async function resolveMountedFolderPath(db, folderId, userId, { includeDeleted = false } = {}) {
     let currentId = folderId;
     const suffix = [];
     const visited = new Set();
@@ -3164,7 +3215,8 @@ async function resolveMountedFolderPath(db, folderId, userId) {
         if (visited.has(String(currentId))) return null;
         visited.add(String(currentId));
         const row = await db.get(
-            'SELECT id, name, parent_id, storage_id, mount_source_id, mount_path FROM folders WHERE id = ? AND user_id = ? AND is_deleted = 0 AND deleted_at IS NULL',
+            `SELECT id, name, parent_id, storage_id, mount_source_id, mount_path FROM folders
+             WHERE id = ? AND user_id = ? ${includeDeleted ? '' : 'AND is_deleted = 0 AND deleted_at IS NULL'}`,
             [currentId, userId]
         );
         if (!row) return null;
@@ -3207,198 +3259,34 @@ async function resolveMountedFolderPath(db, folderId, userId) {
     return null;
 }
 
-async function getWebDAVMountContext(db, folderId, userId, config = {}) {
-    const location = await resolveMountedFolderPath(db, folderId, userId);
+async function getWebDAVMountContext(db, folderId, userId, config = {}, { includeDeleted = false } = {}) {
+    const location = await resolveMountedFolderPath(db, folderId, userId, { includeDeleted });
     if (!location) return null;
+    const aliasContext = await data.getMountContext(db, folderId, userId);
+    // 每个用户都通过自己的 aliasFolderId 进入同一个全局挂载根；mountFolderId 则是拥有者的根 ID。
+    // 校验两者时必须比较本地解析出的根与 aliasFolderId，不能将不同用户的目录 ID 混用。
+    if (!aliasContext || aliasContext.isHidden
+        || String(aliasContext.aliasFolderId) !== String(location.mountRootId)
+        || String(aliasContext.sourceId) !== String(location.sourceId)) return null;
     const source = findStorage(config, location.sourceId);
     if (!source || source.type !== 'webdav') return null;
-    return { ...location, source };
+    return { ...location, source, aliasContext, ownerUserId: aliasContext.ownerUserId };
 }
 
-async function getSharedMountContext(db, folderId, userId) {
-    let currentId = parseInt(folderId, 10);
-    const visited = new Set();
-    for (let depth = 0; Number.isInteger(currentId) && currentId > 0 && depth < 100; depth++) {
-        if (visited.has(currentId)) break;
-        visited.add(currentId);
-        const grant = await db.get(
-            `SELECT ms.shared_folder_id, ms.owner_user_id, owner.username AS owner_name
-             FROM mount_shares ms
-             JOIN users owner ON owner.id = ms.owner_user_id
-             WHERE ms.shared_user_id = ? AND ms.shared_folder_id = ?`,
-            [userId, currentId]
-        );
-        if (grant) return { rootFolderId: grant.shared_folder_id, ownerUserId: grant.owner_user_id, ownerName: grant.owner_name };
-        const folder = await db.get('SELECT parent_id FROM folders WHERE id = ? AND user_id = ?', [currentId, userId]);
-        if (!folder || folder.parent_id == null) break;
-        currentId = Number(folder.parent_id);
-    }
-    return null;
-}
-
-async function getOwnedMountShareContext(db, folderId, userId) {
-    let currentId = parseInt(folderId, 10);
-    const visited = new Set();
-    for (let depth = 0; Number.isInteger(currentId) && currentId > 0 && depth < 100; depth++) {
-        if (visited.has(currentId)) break;
-        visited.add(currentId);
-        const grant = await db.get(
-            `SELECT ms.owner_folder_id, ms.shared_user_id, recipient.username AS shared_user_name
-             FROM mount_shares ms
-             JOIN users recipient ON recipient.id = ms.shared_user_id
-             WHERE ms.owner_user_id = ? AND ms.owner_folder_id = ?`,
-            [userId, currentId]
-        );
-        if (grant) {
-            return {
-                rootFolderId: grant.owner_folder_id,
-                ownerUserId: userId,
-                sharedUserId: grant.shared_user_id,
-                sharedUserName: grant.shared_user_name,
-                isOwner: true
-            };
-        }
-        const folder = await db.get('SELECT parent_id FROM folders WHERE id = ? AND user_id = ?', [currentId, userId]);
-        if (!folder || folder.parent_id == null) break;
-        currentId = Number(folder.parent_id);
-    }
-    return null;
-}
-
-async function isMountShareContent(db, folderId, userId) {
-    return await getSharedMountContext(db, folderId, userId)
-        || await getOwnedMountShareContext(db, folderId, userId);
-}
-
-async function getMountShareInSubtree(db, folderId, userId, direction) {
-    const folderColumn = direction === 'owner' ? 'owner_folder_id' : 'shared_folder_id';
-    const userColumn = direction === 'owner' ? 'owner_user_id' : 'shared_user_id';
-    return await db.get(
-        `WITH RECURSIVE subtree(id) AS (
-             SELECT id FROM folders WHERE id = ? AND user_id = ?
-             UNION
-             SELECT f.id FROM folders f JOIN subtree s ON f.parent_id = s.id WHERE f.user_id = ?
-         )
-         SELECT ms.id, ms.owner_folder_id, ms.shared_user_id, ms.shared_folder_id
-         FROM mount_shares ms JOIN subtree s ON s.id = ms.${folderColumn}
-         WHERE ms.${userColumn} = ? LIMIT 1`,
-        [folderId, userId, userId, userId]
-    );
-}
-
-async function getShareableMountFolder(db, userId, folderId, config) {
-    const folder = await db.get(
-        'SELECT * FROM folders WHERE id = ? AND user_id = ? AND is_deleted = 0 AND deleted_at IS NULL',
-        [folderId, userId]
-    );
-    if (!folder || !folder.mount_source_id) return { error: '必须选择属于自己的挂载目录' };
-    const isSharedAlias = await db.get(
-        'SELECT 1 AS shared FROM mount_shares WHERE shared_folder_id = ? AND shared_user_id = ?',
-        [folder.id, userId]
-    );
-    if (isSharedAlias) return { error: '共享给你的挂载目录不能再次转授' };
-    const source = findStorage(config, folder.mount_source_id);
-    if (!source || source.type !== 'webdav') return { error: '目前仅支持共享 WebDAV 挂载目录' };
-    const path = normalizeMountPath(folder.mount_path || '/');
-    if (path === null) return { error: '挂载目录路径无效' };
-    return { folder, source, path };
-}
-
-async function purgeMountShareAlias(c, share) {
-    // 仅移除接收者侧的镜像行与授权记录；共享源上的文件和版本对象都保留。
-    return await data.removeMountShareAlias(c.get('db'), share);
-}
-
-// 删除被共享的 WebDAV 内容时，每个用户的本地镜像都要失效；被授权的版本对象也随内容永久删除。
-// 撤权/退出不调用此函数，相关版本对象仍由 purgeMountShareAlias 保留。
+// 全局挂载内容被永久删除后，清理所有用户指向同一远端对象的本地镜像。
 async function purgeWebDAVMirrorRecords(c, sourceId, fileKeys = [], folderPaths = []) {
-    if (!sourceId) return;
     const db = c.get('db');
     const config = c.get('config') || {};
     const storage = c.get('storage');
     const resolveStorage = (row) => resolveStorageForFile(row, config, c.env, storage);
-    const fileIdsByUser = new Map();
-    const folderIdsByUser = new Map();
-    const addIds = (map, userId, ids) => {
-        const key = String(userId);
-        if (!map.has(key)) map.set(key, new Set());
-        for (const id of ids) map.get(key).add(String(id));
-    };
-    const uniqueKeys = [...new Set(fileKeys.map(key => toSafeStorageKey(key || '')).filter(Boolean))];
-    const chunkSize = Math.max(1, Math.min(data.SQL_CHUNK_SIZE || 80, 90));
+    return data.purgeWebDAVMirrorRecords(db, sourceId, fileKeys, folderPaths, { storage, resolveStorage });
+}
 
-    for (let i = 0; i < uniqueKeys.length; i += chunkSize) {
-        const chunk = uniqueKeys.slice(i, i + chunkSize);
-        const placeholders = chunk.map(() => '?').join(',');
-        const rows = await db.all(
-            `SELECT ${data.SAFE_SELECT_MESSAGE_ID}, user_id, storage_id, storage_type, folder_id
-             FROM files
-             WHERE file_id IN (${placeholders})
-               AND (storage_id = ? OR (storage_id IS NULL AND storage_type = 'webdav'))`,
-            [...chunk, sourceId]
-        );
-        for (const row of rows) {
-            const sameSource = String(row.storage_id || '') === String(sourceId)
-                || (!row.storage_id && row.storage_type === 'webdav'
-                    && String(await lookupFolderStorageId(db, row.folder_id, config) || '') === String(sourceId));
-            if (sameSource) addIds(fileIdsByUser, row.user_id, [row.message_id]);
-        }
-    }
-
-    const normalizedPaths = [...new Set(folderPaths.map(path => normalizeMountPath(path)).filter(path => path !== null))];
-    for (const path of normalizedPaths) {
-        const rows = path === '/'
-            ? await db.all(
-                `SELECT id, user_id FROM folders
-                 WHERE storage_id = ? AND mount_source_id IS NULL AND mount_path IS NOT NULL`,
-                [sourceId]
-            )
-            : await db.all(
-                `SELECT id, user_id FROM folders
-                 WHERE storage_id = ? AND mount_source_id IS NULL AND mount_path IS NOT NULL
-                   AND (mount_path = ? OR substr(mount_path, 1, length(?) + 1) = ? || '/')`,
-                [sourceId, path, path, path]
-            );
-        for (const row of rows) addIds(folderIdsByUser, row.user_id, [row.id]);
-    }
-
-    for (const [userId, folderIds] of folderIdsByUser) {
-        const ids = [...folderIds];
-        for (let i = 0; i < ids.length; i += chunkSize) {
-            const chunk = ids.slice(i, i + chunkSize);
-            const placeholders = chunk.map(() => '?').join(',');
-            const files = await db.all(
-                `SELECT ${data.SAFE_SELECT_MESSAGE_ID} FROM files
-                 WHERE user_id = ? AND folder_id IN (${placeholders})
-                   AND (storage_id = ? OR (storage_id IS NULL AND storage_type = 'webdav'))`,
-                [userId, ...chunk, sourceId]
-            );
-            addIds(fileIdsByUser, userId, files.map(file => file.message_id));
-        }
-    }
-
-    for (const [userId, ids] of fileIdsByUser) {
-        const list = [...ids];
-        const versionRows = await versions.getVersionsForFiles(db, list, userId);
-        await data.removeStoredObjects(storage, versionRows, [], userId, resolveStorage);
-        await versions.deleteVersionsForFiles(db, list, userId);
-        await shares.deleteSharesForItems(db, 'file', list, userId);
-        for (let i = 0; i < list.length; i += chunkSize) {
-            const chunk = list.slice(i, i + chunkSize);
-            const placeholders = chunk.map(() => '?').join(',');
-            await db.run(`DELETE FROM files WHERE user_id = ? AND message_id IN (${placeholders})`, [userId, ...chunk]);
-        }
-    }
-
-    for (const [userId, ids] of folderIdsByUser) {
-        const list = [...ids];
-        await shares.deleteSharesForItems(db, 'folder', list, userId);
-        for (let i = 0; i < list.length; i += chunkSize) {
-            const chunk = list.slice(i, i + chunkSize);
-            const placeholders = chunk.map(() => '?').join(',');
-            await db.run(`DELETE FROM folders WHERE user_id = ? AND id IN (${placeholders})`, [userId, ...chunk]);
-        }
-    }
+async function removeGlobalMountAliasesForRequest(c, db, mountFolderId) {
+    const config = c.get('config') || {};
+    const storage = c.get('storage');
+    const resolveStorage = (row) => resolveStorageForFile(row, config, c.env, storage);
+    return data.removeGlobalMountAliases(db, mountFolderId, { storage, resolveStorage });
 }
 
 async function collectWebDAVDeleteTargets(db, userId, fileIds, folderIds, config) {
@@ -3408,19 +3296,56 @@ async function collectWebDAVDeleteTargets(db, userId, fileIds, folderIds, config
         return bySource.get(sourceId);
     };
 
-    for (const file of await data.getFilesByIds(db, fileIds, userId)) {
-        const context = await getWebDAVMountContext(db, file.folder_id, userId, config);
+    for (const file of await data.getFilesByIds(db, fileIds, userId, { includeDeleted: true })) {
+        const context = await getWebDAVMountContext(db, file.folder_id, userId, config, { includeDeleted: true });
         if (!context) continue;
         const key = toSafeStorageKey(file.file_id || joinMountedPath(context.path, file.fileName));
         if (key) getTarget(context.sourceId).fileKeys.add(key);
     }
     for (const folderId of folderIds) {
-        const folder = await data.getFolder(db, folderId, userId);
+        const folder = await db.get('SELECT id FROM folders WHERE id = ? AND user_id = ?', [folderId, userId]);
         if (!folder) continue;
-        const context = await getWebDAVMountContext(db, folderId, userId, config);
+        const context = await getWebDAVMountContext(db, folderId, userId, config, { includeDeleted: true });
         if (context) getTarget(context.sourceId).folderPaths.add(context.path);
     }
     return bySource;
+}
+
+// Do not discard mounted-item metadata until the upstream delete has been confirmed.
+// A failed or partially completed delete can safely be retried because 404 is idempotent.
+async function deleteWebDAVTargets(c, targetsBySource) {
+    const config = c.get('config') || {};
+    for (const [sourceId, targets] of targetsBySource) {
+        const source = findStorage(config, sourceId);
+        if (!source || source.type !== 'webdav') throw new Error('挂载对应的 WebDAV 存储源不可用');
+        const storage = getStorageById(sourceId, config, c.env);
+
+        const allPaths = [...new Set([...targets.folderPaths].map(path => normalizeMountPath(path)))];
+        if (allPaths.some(path => path === null || path === '/')) {
+            throw new Error('不能通过删除操作清空 WebDAV 源根目录');
+        }
+        const folderPaths = allPaths
+            .map(path => toSafeStorageKey(path))
+            .filter(Boolean)
+            .filter(path => !allPaths.some(parent => {
+                const parentKey = toSafeStorageKey(parent);
+                return parentKey && parentKey !== path && path.startsWith(`${parentKey}/`);
+            }))
+            .sort((a, b) => a.localeCompare(b));
+        for (const path of folderPaths) await storage.deleteDirectory(path);
+
+        const fileKeys = [...new Set([...targets.fileKeys].map(key => toSafeStorageKey(key)))];
+        if (fileKeys.some(key => !key)) throw new Error('WebDAV 对象路径无效，未删除本地镜像');
+        const standaloneKeys = fileKeys.filter(key => !folderPaths.some(prefix => key === prefix || key.startsWith(`${prefix}/`)));
+        for (let i = 0; i < standaloneKeys.length; i += 5) {
+            const chunk = standaloneKeys.slice(i, i + 5);
+            const results = await Promise.allSettled(chunk.map(key => storage.deleteObject(key)));
+            const failures = results.flatMap((result, index) => result.status === 'rejected'
+                ? [`${chunk[index]}: ${result.reason?.message || '未知错误'}`]
+                : []);
+            if (failures.length) throw new Error(`WebDAV 删除对象失败：${failures.join('；')}`);
+        }
+    }
 }
 
 function isLegacyWebDAVObjectKey(key) {
@@ -3459,6 +3384,10 @@ async function syncMountedWebDAVFolder(c, folder, userId = c.get('user').id) {
         );
         if (local && (local.is_deleted || local.deleted_at)) continue;
         if (local && local.mount_source_id) continue;
+        if (local) {
+            const existingContext = await getCachedMountedContext(local.id);
+            if (String(existingContext?.mountRootId || '') !== String(context.mountRootId)) local = null;
+        }
 
         if (!local) {
             local = await db.get(
@@ -3645,8 +3574,9 @@ async function moveWebDAVItems(c, fileIds, folderIds, targetId, userId, conflict
         if (!source || source.type !== 'webdav' || sourceId !== targetSourceId || folderSourceId !== targetSourceId) {
             throw new Error(`不能跨存储源移动：文件「${file.fileName}」与目标目录不属于同一个 WebDAV 存储源`);
         }
-        if (fileMount && fileMount.sourceId !== targetSourceId) {
-            throw new Error(`不能跨存储源移动：文件「${file.fileName}」与目标目录不属于同一个 WebDAV 存储源`);
+        if (fileMount && (fileMount.sourceId !== targetSourceId || !targetContext
+            || String(fileMount.aliasContext.aliasFolderId) !== String(targetContext.aliasContext.aliasFolderId))) {
+            throw new Error(`全局挂载内容只能在同一挂载别名内移动：文件「${file.fileName}」`);
         }
 
         const existing = await db.get(
@@ -3702,8 +3632,9 @@ async function moveWebDAVItems(c, fileIds, folderIds, targetId, userId, conflict
             continue; // 挂载点是本站的目录别名，不移动远端资源本身
         }
         if (!context && !targetContext) continue; // 普通目录沿用原来的元数据移动
-        if (!context || !targetContext || context.sourceId !== targetSourceId) {
-            throw new Error(`WebDAV 文件夹「${folder.name}」只能在同一 WebDAV 挂载结构中移动`);
+        if (!context || !targetContext || context.sourceId !== targetSourceId
+            || String(context.aliasContext.aliasFolderId) !== String(targetContext.aliasContext.aliasFolderId)) {
+            throw new Error(`WebDAV 文件夹「${folder.name}」只能在同一全局挂载别名内移动`);
         }
         if (String(folder.parent_id) === String(targetId)) continue;
         if (await data.isDescendant(db, folder.id, targetId, userId)) {
@@ -3936,9 +3867,14 @@ async function renameOwnedItem(c, type, id, rawName, userId, { batchValidation =
     if (!Number.isInteger(folderId)) throw new Error('无效的文件夹 ID');
     const folder = await data.getFolder(db, folderId, userId);
     if (!folder) throw new Error('文件夹不存在或无权操作');
+    const aliasContext = await data.getMountContext(db, folderId, userId);
+    if (aliasContext && String(aliasContext.aliasFolderId) === String(folderId)) {
+        const error = new Error('不能重命名全局挂载入口');
+        error.status = 403;
+        throw error;
+    }
     const mountContext = await getWebDAVMountContext(db, folderId, userId, config);
-    if (!mountContext || mountContext.isMountRoot) {
-        // 挂载点自身只是本站的入口别名；改名不应移动远端所挂载的目录。
+    if (!mountContext) {
         await data.renameFolder(db, c.get('storage'), folderId, name, userId);
         return name;
     }
@@ -4535,6 +4471,7 @@ app.post('/api/admin/storages', adminMiddleware, async (c) => {
         storages: list,
         defaultStorageId: config.defaultStorageId || candidate.id
     });
+    if (mountFolder) await data.ensureGlobalMountAliasesForAllUsers(c.get('db'));
     audit(c, 'storage_source_save', { userId: c.get('user').id, target: candidate.id, detail: `${type}` });
     return c.json({ success: true, id: candidate.id, ...(mountFolder ? { mountFolder } : {}) });
 });
@@ -4561,8 +4498,28 @@ app.post('/api/admin/storages/update', adminMiddleware, async (c) => {
     if (typeof body.enabled === 'boolean') {
         if (!body.enabled) {
             const db = c.get('db');
-            const files = (await db.get('SELECT COUNT(*) AS n FROM files WHERE storage_id = ?', [body.id]))?.n || 0;
-            const folders = (await db.get('SELECT COUNT(*) AS n FROM folders WHERE storage_id = ? OR mount_source_id = ?', [body.id, body.id]))?.n || 0;
+            const files = (await db.get(`
+                WITH RECURSIVE foreign_mount_folders(user_id, id) AS (
+                    SELECT user_id, alias_folder_id FROM mount_aliases WHERE owner_user_id != user_id
+                    UNION
+                    SELECT f.user_id, f.id FROM folders f
+                    JOIN foreign_mount_folders fm ON f.parent_id = fm.id AND f.user_id = fm.user_id
+                )
+                SELECT COUNT(*) AS n FROM files f
+                WHERE f.storage_id = ?
+                  AND NOT EXISTS (SELECT 1 FROM foreign_mount_folders fm WHERE fm.user_id = f.user_id AND fm.id = f.folder_id)
+            `, [body.id]))?.n || 0;
+            const folders = (await db.get(`
+                WITH RECURSIVE foreign_mount_folders(user_id, id) AS (
+                    SELECT user_id, alias_folder_id FROM mount_aliases WHERE owner_user_id != user_id
+                    UNION
+                    SELECT f.user_id, f.id FROM folders f
+                    JOIN foreign_mount_folders fm ON f.parent_id = fm.id AND f.user_id = fm.user_id
+                )
+                SELECT COUNT(*) AS n FROM folders f
+                WHERE (f.storage_id = ? OR f.mount_source_id = ?)
+                  AND NOT EXISTS (SELECT 1 FROM foreign_mount_folders fm WHERE fm.user_id = f.user_id AND fm.id = f.id)
+            `, [body.id, body.id]))?.n || 0;
             if (files > 0 || folders > 0) {
                 return c.json({
                     success: false,
@@ -4596,38 +4553,42 @@ app.delete('/api/admin/storages/:id', adminMiddleware, async (c) => {
     const sources = listStorages(config);
     const source = sources.find(item => item.id === id);
     if (!source) return c.json({ success: false, message: '存储源不存在' }, 404);
-    const activeMountShare = await db.get(
-        `SELECT ms.id FROM mount_shares ms
-         WHERE ms.owner_folder_id IN (SELECT id FROM folders WHERE mount_source_id = ?)
-            OR ms.shared_folder_id IN (SELECT id FROM folders WHERE mount_source_id = ?)
-         LIMIT 1`,
-        [id, id]
-    );
-    if (activeMountShare) {
-        return c.json({ success: false, message: '此存储源仍有挂载目录共享，请先撤销所有共享后再删除' }, 409);
-    }
-
     // 自动建出来的挂载目录不算「占用」：它本来就是随源一起生的，删除时一起走。
     // 手动挂的目录也不能拦住删除：挂载点只是个空壳，源没了它就是普通空目录，
     // 里面没有数据会丢。如果拿它当「占用」，用户会卡在「删不掉源、也没东西可清」的死角。
     // 真正要拦住的只有两类：源上还有文件，或者源上还挂着用户自己的子目录内容。
-    const explicitFiles = (await db.get(
-        'SELECT COUNT(*) AS n FROM files WHERE storage_id = ? AND is_deleted = 0 AND deleted_at IS NULL',
-        [id]
-    ))?.n || 0;
+    const countSourceFiles = async (column, value, legacyOnly = false) => (await db.get(`
+        WITH RECURSIVE foreign_mount_folders(user_id, id) AS (
+            SELECT user_id, alias_folder_id FROM mount_aliases WHERE owner_user_id != user_id
+            UNION
+            SELECT f.user_id, f.id FROM folders f
+            JOIN foreign_mount_folders fm ON f.parent_id = fm.id AND f.user_id = fm.user_id
+        )
+        SELECT COUNT(*) AS n FROM files fi
+        WHERE ${column} = ? AND fi.is_deleted = 0 AND fi.deleted_at IS NULL
+          ${legacyOnly ? 'AND fi.storage_id IS NULL' : ''}
+          AND NOT EXISTS (
+              SELECT 1 FROM foreign_mount_folders fm
+              WHERE fm.user_id = fi.user_id AND fm.id = fi.folder_id
+          )
+    `, [value]))?.n || 0;
+    const explicitFiles = await countSourceFiles('storage_id', id);
     // 旧版单源记录没有 storage_id，只靠 storage_type 定位后端；删除旧配置时也要保护它们。
     const legacyFiles = source.legacy || config.storageMode === source.type
-        ? (await db.get(
-            'SELECT COUNT(*) AS n FROM files WHERE storage_id IS NULL AND storage_type = ? AND is_deleted = 0 AND deleted_at IS NULL',
-            [source.type]
-        ))?.n || 0
+        ? await countSourceFiles('storage_type', source.type, true)
         : 0;
     const files = explicitFiles + legacyFiles;
-    const folders = (await db.get(
-        `SELECT COUNT(*) AS n FROM folders
-         WHERE storage_id = ? AND is_deleted = 0 AND deleted_at IS NULL`,
-        [id]
-    ))?.n || 0;
+    const folders = (await db.get(`
+        WITH RECURSIVE foreign_mount_folders(user_id, id) AS (
+            SELECT user_id, alias_folder_id FROM mount_aliases WHERE owner_user_id != user_id
+            UNION
+            SELECT f.user_id, f.id FROM folders f
+            JOIN foreign_mount_folders fm ON f.parent_id = fm.id AND f.user_id = fm.user_id
+        )
+        SELECT COUNT(*) AS n FROM folders f
+        WHERE f.storage_id = ? AND f.is_deleted = 0 AND f.deleted_at IS NULL
+          AND NOT EXISTS (SELECT 1 FROM foreign_mount_folders fm WHERE fm.user_id = f.user_id AND fm.id = f.id)
+    `, [id]))?.n || 0;
     if (files > 0 || folders > 0) {
         return c.json({
             success: false,
@@ -4638,28 +4599,41 @@ app.delete('/api/admin/storages/:id', adminMiddleware, async (c) => {
     // 添加源时自动建出来的挂载目录（空目录）随源一起清掉，
     // 否则用户会卡在「有目录挂着 → 删不掉源 → 目录又只能手动删」。
     const autoMounts = await db.all(
-        'SELECT id, name FROM folders WHERE mount_source_id = ? AND mount_auto_created = 1',
+        `SELECT f.id, f.name FROM folders f
+         WHERE f.mount_source_id = ? AND f.mount_auto_created = 1
+           AND NOT EXISTS (
+               SELECT 1 FROM mount_aliases ma
+               WHERE ma.alias_folder_id = f.id AND ma.user_id = f.user_id AND ma.mount_folder_id != f.id
+           )`,
         [id]
     );
     const removedMounts = [];
     for (const folder of autoMounts) {
         try {
+            await removeGlobalMountAliasesForRequest(c, db, folder.id);
             await db.run('DELETE FROM folders WHERE id = ?', [folder.id]);
             removedMounts.push(folder.name);
         } catch (e) {
             console.warn(`删除自动挂载目录失败（${folder.name}）:`, e.message);
+            return c.json({ success: false, message: `删除挂载镜像失败（${folder.name}），存储源未删除` }, 502);
         }
     }
 
     // 手动挂载的目录保留下来（用户可能在里面放了自己的东西，或者就是想留个空壳），
     // 只把挂载关系解开，免得指向一个已经不存在的源。
     const manualMounts = await db.all(
-        'SELECT id, name FROM folders WHERE mount_source_id = ? AND COALESCE(mount_auto_created, 0) = 0',
+        `SELECT f.id, f.name FROM folders f
+         WHERE f.mount_source_id = ? AND COALESCE(f.mount_auto_created, 0) = 0
+           AND NOT EXISTS (
+               SELECT 1 FROM mount_aliases ma
+               WHERE ma.alias_folder_id = f.id AND ma.user_id = f.user_id AND ma.mount_folder_id != f.id
+           )`,
         [id]
     );
     const unmounted = [];
     for (const folder of manualMounts) {
         try {
+            await removeGlobalMountAliasesForRequest(c, db, folder.id);
             await db.run(
                 'UPDATE folders SET mount_source_id = NULL, mount_path = NULL, storage_id = NULL WHERE id = ?',
                 [folder.id]
@@ -4667,6 +4641,7 @@ app.delete('/api/admin/storages/:id', adminMiddleware, async (c) => {
             unmounted.push(folder.name);
         } catch (e) {
             console.warn(`解除挂载失败（${folder.name}）:`, e.message);
+            return c.json({ success: false, message: `解除挂载镜像失败（${folder.name}），存储源未删除` }, 502);
         }
     }
 
@@ -4692,10 +4667,13 @@ app.get('/api/admin/mount-browser', adminMiddleware, async (c) => {
     const config = c.get('config') || {};
     const rows = await db.all(
         `SELECT f.id, f.user_id, f.name, f.parent_id, f.mount_source_id, f.mount_path,
-                u.username AS owner_name,
-                EXISTS(SELECT 1 FROM mount_shares ms WHERE ms.shared_folder_id = f.id AND ms.shared_user_id = f.user_id) AS is_shared_alias
+                u.username AS owner_name
          FROM folders f JOIN users u ON u.id = f.user_id
          WHERE f.mount_source_id IS NOT NULL AND f.is_deleted = 0 AND f.deleted_at IS NULL
+           AND NOT EXISTS (
+               SELECT 1 FROM mount_aliases ma
+               WHERE ma.alias_folder_id = f.id AND ma.user_id = f.user_id AND ma.mount_folder_id != f.id
+           )
          ORDER BY u.username COLLATE NOCASE, f.name COLLATE NOCASE, f.id`
     );
     return c.json({ mounts: rows.map(row => {
@@ -4708,10 +4686,82 @@ app.get('/api/admin/mount-browser', adminMiddleware, async (c) => {
             sourceId: row.mount_source_id,
             sourceName: source?.name || row.mount_source_id,
             sourceType: source?.type || 'unknown',
-            remotePath: normalizeMountPath(row.mount_path || '/') || '/',
-            isSharedAlias: !!row.is_shared_alias
+            remotePath: normalizeMountPath(row.mount_path || '/') || '/'
         };
     }) });
+});
+
+app.get('/api/admin/mount-hides', adminMiddleware, async (c) => {
+    const mountFolderId = parseInt(c.req.query('mountFolderId'), 10);
+    if (!Number.isInteger(mountFolderId) || mountFolderId <= 0) {
+        return c.json({ success: false, message: '挂载目录 ID 无效' }, 400);
+    }
+    const db = c.get('db');
+    const mount = await db.get(
+        `SELECT id, user_id, name FROM folders
+         WHERE id = ? AND mount_source_id IS NOT NULL AND is_deleted = 0 AND deleted_at IS NULL`,
+        [mountFolderId]
+    );
+    if (!mount) return c.json({ success: false, message: '挂载目录不存在' }, 404);
+    const context = await data.getMountContext(db, mountFolderId, mount.user_id);
+    if (!context || !context.isOwner || context.mountFolderId !== Number(mountFolderId)) {
+        return c.json({ success: false, message: '只能管理挂载所属用户的隐藏例外' }, 403);
+    }
+    const users = await db.all(
+        `SELECT u.id, u.username,
+                EXISTS(
+                    SELECT 1 FROM mount_folder_hides mh
+                    WHERE mh.mount_folder_id = ? AND mh.user_id = u.id
+                ) AS is_hidden
+         FROM users u WHERE u.id != ? ORDER BY u.username COLLATE NOCASE`,
+        [mountFolderId, mount.user_id]
+    );
+    return c.json({
+        mount: { folderId: Number(mount.id), ownerUserId: Number(mount.user_id), name: mount.name },
+        users: users.map(user => ({ id: Number(user.id), username: user.username, hidden: !!user.is_hidden }))
+    });
+});
+
+app.post('/api/admin/mount-hides', adminMiddleware, async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    const mountFolderId = parseInt(body.mountFolderId, 10);
+    const userId = parseInt(body.userId, 10);
+    if (!Number.isInteger(mountFolderId) || mountFolderId <= 0 || !Number.isInteger(userId) || userId <= 0
+        || typeof body.hidden !== 'boolean') {
+        return c.json({ success: false, message: '挂载目录、用户或可见状态无效' }, 400);
+    }
+    const db = c.get('db');
+    const mount = await db.get(
+        `SELECT id, user_id, name FROM folders
+         WHERE id = ? AND mount_source_id IS NOT NULL AND is_deleted = 0 AND deleted_at IS NULL`,
+        [mountFolderId]
+    );
+    if (!mount) return c.json({ success: false, message: '挂载目录不存在' }, 404);
+    const context = await data.getMountContext(db, mountFolderId, mount.user_id);
+    if (!context || !context.isOwner || context.mountFolderId !== Number(mountFolderId)) {
+        return c.json({ success: false, message: '只能管理挂载所属用户的隐藏例外' }, 403);
+    }
+    if (Number(mount.user_id) === userId) {
+        return c.json({ success: false, message: '不能隐藏挂载所属用户自己的目录' }, 400);
+    }
+    const target = await data.findUserById(db, userId);
+    if (!target) return c.json({ success: false, message: '用户不存在' }, 404);
+
+    if (body.hidden) {
+        await db.run(
+            `INSERT OR IGNORE INTO mount_folder_hides (mount_folder_id, user_id, hidden_by, created_at)
+             VALUES (?, ?, ?, ?)`,
+            [mountFolderId, userId, c.get('user').id, Date.now()]
+        );
+    } else {
+        await db.run('DELETE FROM mount_folder_hides WHERE mount_folder_id = ? AND user_id = ?', [mountFolderId, userId]);
+    }
+    audit(c, body.hidden ? 'mount_folder_hide' : 'mount_folder_unhide', {
+        userId: c.get('user').id,
+        target: String(userId),
+        detail: `mount=${mountFolderId}`
+    });
+    return c.json({ success: true, mountFolderId, userId, hidden: body.hidden });
 });
 
 app.get('/api/admin/mount-browser/:userId/:folderId', adminMiddleware, async (c) => {
@@ -4723,7 +4773,11 @@ app.get('/api/admin/mount-browser/:userId/:folderId', adminMiddleware, async (c)
     const db = c.get('db');
     const owner = await data.findUserById(db, userId);
     if (!owner) return c.json({ success: false, message: '目录所属用户不存在' }, 404);
-    const folder = await data.getFolder(db, folderId, userId);
+    const mountContext = await data.getMountContext(db, folderId, userId);
+    if (!mountContext || !mountContext.isOwner) {
+        return c.json({ success: false, message: '只能浏览挂载所属用户的目录' }, 403);
+    }
+    const folder = await data.getFolder(db, folderId, userId, { allowHiddenMounts: true });
     if (!folder) return c.json({ success: false, message: '目录不存在' }, 404);
     const location = await resolveMountedFolderPath(db, folderId, userId);
     if (!location) return c.json({ success: false, message: '只能浏览挂载目录及其子目录' }, 403);
@@ -4741,7 +4795,7 @@ app.get('/api/admin/mount-browser/:userId/:folderId', adminMiddleware, async (c)
         }
     }
 
-    const contents = await data.getFolderContents(db, folderId, userId);
+    const contents = await data.getFolderContents(db, folderId, userId, { allowHiddenMounts: true });
     if (remoteListing) {
         const baseKey = toSafeStorageKey(remoteListing.path);
         contents.files = contents.files.filter(file => {
@@ -4794,6 +4848,10 @@ app.get('/api/admin/mount-folders', adminMiddleware, async (c) => {
                 EXISTS(SELECT 1 FROM folders x WHERE x.parent_id = f.id AND x.user_id = f.user_id AND x.is_deleted = 0) AS has_folders
          FROM folders f
          WHERE f.user_id = ? AND f.is_deleted = 0 AND f.deleted_at IS NULL
+           AND NOT EXISTS (
+               SELECT 1 FROM mount_aliases ma
+               WHERE ma.alias_folder_id = f.id AND ma.user_id = f.user_id AND ma.mount_folder_id != f.id
+           )
          ORDER BY f.name COLLATE NOCASE, f.id`,
         [userId]
     );
@@ -4835,19 +4893,20 @@ app.post('/api/admin/mount', adminMiddleware, async (c) => {
     const folderId = parseInt(body.folderId, 10);
     if (!Number.isInteger(folderId)) return c.json({ success: false, message: '缺少目录 ID' }, 400);
 
-    const folder = await db.get('SELECT * FROM folders WHERE id = ? AND is_deleted = 0', [folderId]);
-    if (!folder) return c.json({ success: false, message: '目录不存在' }, 404);
-    const activeShare = await db.get(
-        `SELECT id FROM mount_shares
-         WHERE (owner_folder_id = ? AND owner_user_id = ?)
-            OR (shared_folder_id = ? AND shared_user_id = ?) LIMIT 1`,
-        [folderId, user.id, folderId, user.id]
+    const folder = await db.get(
+        'SELECT * FROM folders WHERE id = ? AND user_id = ? AND is_deleted = 0 AND deleted_at IS NULL',
+        [folderId, user.id]
     );
-    if (activeShare) return c.json({ success: false, message: '该挂载目录仍处于共享中，请先撤销共享或退出共享' }, 409);
+    if (!folder) return c.json({ success: false, message: '目录不存在或不属于当前管理员' }, 404);
+    const mountContext = await data.getMountContext(db, folderId, user.id);
+    if (mountContext && !mountContext.isOwner) {
+        return c.json({ success: false, message: '不能修改其他用户的全局挂载目录' }, 403);
+    }
 
-    // 解除挂载
+    // 解除挂载：先删除所有用户的别名/隐藏例外，再清除源关系。
     if (body.unmount) {
-        await db.run('UPDATE folders SET mount_source_id = NULL, mount_path = NULL, storage_id = NULL WHERE id = ?', [folderId]);
+        if (folder.mount_source_id) await removeGlobalMountAliasesForRequest(c, db, folderId);
+        await db.run('UPDATE folders SET mount_source_id = NULL, mount_path = NULL, storage_id = NULL WHERE id = ? AND user_id = ?', [folderId, user.id]);
         audit(c, 'storage_unmount', { userId: user.id, target: String(folderId) });
         return c.json({ success: true, unmounted: true });
     }
@@ -4889,159 +4948,18 @@ app.post('/api/admin/mount', adminMiddleware, async (c) => {
         return c.json({ success: false, message: `存储源不可用：${e.message}` }, 400);
     }
 
-    await db.run('UPDATE folders SET mount_source_id = ?, mount_path = ?, storage_id = NULL WHERE id = ?', [sourceId, mountPath, folderId]);
+    const currentMountPath = normalizeMountPath(folder.mount_path || '/');
+    if (folder.mount_source_id
+        && (String(folder.mount_source_id) !== String(sourceId) || currentMountPath !== mountPath)) {
+        await removeGlobalMountAliasesForRequest(c, db, folderId);
+    }
+    await db.run(
+        'UPDATE folders SET mount_source_id = ?, mount_path = ?, storage_id = NULL WHERE id = ? AND user_id = ?',
+        [sourceId, mountPath, folderId, user.id]
+    );
+    await data.ensureGlobalMountAliasesForAllUsers(db);
     audit(c, 'storage_mount', { userId: user.id, target: String(folderId), detail: `${sourceId}:${mountPath}` });
     return c.json({ success: true, folderId, sourceId, path: mountPath });
-});
-
-// 已授权用户的挂载点是独立的本地别名，出现在“共享给我”而非个人目录树。
-app.get('/api/mount-shares/received', async (c) => {
-    const userId = c.get('user').id;
-    const rows = await c.get('db').all(
-        `SELECT ms.id AS share_id, f.id, f.name, owner.username AS owner_name, ms.created_at
-         FROM mount_shares ms
-         JOIN folders f ON f.id = ms.shared_folder_id AND f.user_id = ms.shared_user_id
-         JOIN folders owner_folder ON owner_folder.id = ms.owner_folder_id AND owner_folder.user_id = ms.owner_user_id
-         JOIN users owner ON owner.id = ms.owner_user_id
-         WHERE ms.shared_user_id = ? AND f.is_deleted = 0 AND f.deleted_at IS NULL
-           AND owner_folder.is_deleted = 0 AND owner_folder.deleted_at IS NULL
-         ORDER BY ms.created_at DESC, f.name COLLATE NOCASE`,
-        [userId]
-    );
-    return c.json({ folders: rows.map(row => ({
-        id: row.id,
-        name: row.name,
-        type: 'folder',
-        encrypted_id: encrypt(row.id),
-        isSharedMount: true,
-        sharedBy: row.owner_name,
-        shareId: row.share_id,
-        createdAt: row.created_at
-    })) });
-});
-
-app.post('/api/mount-shares/leave', async (c) => {
-    const body = await c.req.json().catch(() => ({}));
-    const folderId = parseInt(body.sharedFolderId, 10);
-    const user = c.get('user');
-    if (!Number.isInteger(folderId)) return c.json({ success: false, message: '共享目录 ID 无效' }, 400);
-    const share = await c.get('db').get(
-        'SELECT * FROM mount_shares WHERE shared_folder_id = ? AND shared_user_id = ?',
-        [folderId, user.id]
-    );
-    if (!share) return c.json({ success: false, message: '共享目录不存在或已撤销' }, 404);
-    try {
-        await purgeMountShareAlias(c, share);
-        audit(c, 'mount_share_leave', { userId: user.id, target: String(share.owner_folder_id) });
-        return c.json({ success: true });
-    } catch (e) {
-        return c.json({ success: false, message: e.message || '退出共享失败' }, 400);
-    }
-});
-
-app.get('/api/admin/mount-shares', adminMiddleware, async (c) => {
-    const user = c.get('user');
-    const db = c.get('db');
-    const folderId = parseInt(c.req.query('folderId'), 10);
-    if (!Number.isInteger(folderId)) return c.json({ success: false, message: '挂载目录 ID 无效' }, 400);
-    const config = c.get('config') || {};
-    const shareable = await getShareableMountFolder(db, user.id, folderId, config);
-    if (shareable.error) return c.json({ success: false, message: shareable.error }, 400);
-
-    const [users, currentShares] = await Promise.all([
-        data.listAllUsers(db),
-        db.all(
-            `SELECT ms.id, ms.shared_user_id AS userId, u.username, ms.permission, ms.created_at AS createdAt
-             FROM mount_shares ms JOIN users u ON u.id = ms.shared_user_id
-             WHERE ms.owner_folder_id = ? AND ms.owner_user_id = ?
-             ORDER BY u.username COLLATE NOCASE`,
-            [folderId, user.id]
-        )
-    ]);
-    return c.json({
-        success: true,
-        folder: { id: shareable.folder.id, name: shareable.folder.name },
-        users: users.filter(target => target.id !== user.id),
-        shares: currentShares
-    });
-});
-
-app.post('/api/admin/mount-shares', adminMiddleware, async (c) => {
-    const body = await c.req.json().catch(() => ({}));
-    const user = c.get('user');
-    const db = c.get('db');
-    const config = c.get('config') || {};
-    const folderId = parseInt(body.folderId, 10);
-    const sharedUserId = parseInt(body.userId, 10);
-    if (!Number.isInteger(folderId) || !Number.isInteger(sharedUserId)) {
-        return c.json({ success: false, message: '挂载目录或用户 ID 无效' }, 400);
-    }
-    if (sharedUserId === user.id) return c.json({ success: false, message: '不能共享给自己' }, 400);
-    const shareable = await getShareableMountFolder(db, user.id, folderId, config);
-    if (shareable.error) return c.json({ success: false, message: shareable.error }, 400);
-    const targetUser = await data.findUserById(db, sharedUserId);
-    if (!targetUser) return c.json({ success: false, message: '指定用户不存在' }, 404);
-
-    const existing = await db.get(
-        'SELECT id, shared_folder_id FROM mount_shares WHERE owner_folder_id = ? AND owner_user_id = ? AND shared_user_id = ?',
-        [folderId, user.id, sharedUserId]
-    );
-    if (existing) return c.json({ success: true, alreadyShared: true, shareId: existing.id });
-
-    const root = await data.getRootFolder(db, sharedUserId);
-    if (!root) return c.json({ success: false, message: '目标用户没有可用的根目录' }, 400);
-    let aliasId = null;
-    try {
-        const baseName = data.sanitizeName(`${shareable.folder.name} - ${user.username}`) || '共享挂载目录';
-        let aliasName = baseName;
-        let suffix = 2;
-        while (await db.get(
-            'SELECT 1 FROM folders WHERE parent_id = ? AND user_id = ? AND name = ? AND is_deleted = 0 AND deleted_at IS NULL',
-            [root.id, sharedUserId, aliasName]
-        )) {
-            aliasName = `${baseName} (${suffix++})`;
-            if (suffix > 1001) throw new Error('无法生成唯一的共享目录名称');
-        }
-
-        const created = await data.createFolder(db, aliasName, root.id, sharedUserId, null);
-        aliasId = created?.id;
-        if (!aliasId) throw new Error('创建共享目录失败');
-        await db.run(
-            'UPDATE folders SET mount_source_id = ?, mount_path = ?, storage_id = NULL, mount_auto_created = 0 WHERE id = ? AND user_id = ?',
-            [shareable.folder.mount_source_id, shareable.path, aliasId, sharedUserId]
-        );
-        const result = await db.run(
-            `INSERT INTO mount_shares (owner_folder_id, owner_user_id, shared_user_id, shared_folder_id, permission, created_at)
-             VALUES (?, ?, ?, ?, 'full', ?)`,
-            [folderId, user.id, sharedUserId, aliasId, Date.now()]
-        );
-        audit(c, 'mount_share_create', { userId: user.id, target: String(sharedUserId), detail: `folder=${folderId}` });
-        return c.json({ success: true, shareId: result?.meta?.last_row_id || null, sharedUser: targetUser.username });
-    } catch (e) {
-        if (aliasId) {
-            try { await db.run('DELETE FROM folders WHERE id = ? AND user_id = ?', [aliasId, sharedUserId]); }
-            catch (cleanupError) { console.warn('共享目录回滚失败:', cleanupError.message); }
-        }
-        return c.json({ success: false, message: e.message || '共享挂载目录失败' }, 400);
-    }
-});
-
-app.delete('/api/admin/mount-shares/:shareId', adminMiddleware, async (c) => {
-    const shareId = parseInt(c.req.param('shareId'), 10);
-    const user = c.get('user');
-    if (!Number.isInteger(shareId)) return c.json({ success: false, message: '共享 ID 无效' }, 400);
-    const share = await c.get('db').get(
-        'SELECT * FROM mount_shares WHERE id = ? AND owner_user_id = ?',
-        [shareId, user.id]
-    );
-    if (!share) return c.json({ success: false, message: '共享不存在或无权撤销' }, 404);
-    try {
-        await purgeMountShareAlias(c, share);
-        audit(c, 'mount_share_revoke', { userId: user.id, target: String(share.shared_user_id), detail: `folder=${share.owner_folder_id}` });
-        return c.json({ success: true });
-    } catch (e) {
-        return c.json({ success: false, message: e.message || '撤销共享失败' }, 400);
-    }
 });
 
 // 浏览某个源上的路径（用于挂载时挑目录）
@@ -5435,9 +5353,11 @@ app.post('/api/admin/add-user', adminMiddleware, async (c) => {
         return c.json({ success: false, message: '用户已存在' }, 400);
     }
 
-    const created = await data.createUser(c.get('db'), username, bcrypt.hashSync(password, 10));
+    const db = c.get('db');
+    const created = await data.createUser(db, username, bcrypt.hashSync(password, 10));
     if (created && created.id) {
-        await data.createFolder(c.get('db'), '/', null, created.id);
+        await data.createFolder(db, '/', null, created.id);
+        await data.ensureGlobalMountAliasesForUser(db, created.id);
     }
     return c.json({ success: true, id: created?.id });
 });

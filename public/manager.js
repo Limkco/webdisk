@@ -76,11 +76,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // Shift 范围选择：记录上一次点击的项目
     let lastClickedId = null;
-    // 虚拟视图（收藏 / 最近 / 标签 / 共享给我）；为 null 时表示普通目录视图
+    // 虚拟视图（收藏 / 最近 / 标签）；为 null 时表示普通目录视图
     let virtualView = null;
-    let currentSharedMountRootId = null;
+    let currentMountRootId = null;
     let currentUserIsAdmin = false;
-    let currentMountShareFolderId = null;
 
     // --- DOM 引用 ---
     const itemGrid = document.getElementById('itemGrid');
@@ -145,14 +144,6 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const shareModal = document.getElementById('shareModal');
     const shareBtn = document.getElementById('shareBtn');
-    const mountShareBtn = document.getElementById('mountShareBtn');
-    const leaveMountShareBtn = document.getElementById('leaveMountShareBtn');
-    const mountShareModal = document.getElementById('mountShareModal');
-    const mountShareUserSelect = document.getElementById('mountShareUserSelect');
-    const mountShareCurrentList = document.getElementById('mountShareCurrentList');
-    const mountShareTargetName = document.getElementById('mountShareTargetName');
-    const mountShareStatus = document.getElementById('mountShareStatus');
-    const grantMountShareBtn = document.getElementById('grantMountShareBtn');
     const confirmShareBtn = document.getElementById('confirmShareBtn');
     const cancelShareBtn = document.getElementById('cancelShareBtn');
     const closeShareModalBtn = document.getElementById('closeShareModalBtn');
@@ -344,8 +335,8 @@ document.addEventListener('DOMContentLoaded', () => {
             [firstType] = parseItemId(idStr);
             selectedItem = items.find(item => getItemId(item) === idStr) || null;
         }
-        const inSharedMountList = !!(virtualView?.kind === 'sharedMounts' && selectedItem?.isSharedMount);
-        const inSharedMountContent = !!currentSharedMountRootId;
+        const inMountedContent = !!currentMountRootId;
+        const isMountedRoot = !!(isSingle && firstType === 'folder' && selectedItem?.mount_source_id);
 
         const globalActions = document.querySelectorAll('.global-action');
         const itemActions = document.querySelectorAll('.item-action');
@@ -383,26 +374,10 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         // ==========================================
-        // 2. “共享给我”只提供打开与退出，不能把挂载别名移动/删除为个人目录项目
+        // 2. 正常目录模式；挂载别名下仍允许完整读写远端内容
         // ==========================================
         trashItemActions.forEach(el => el.style.display = 'none');
         trashGlobalActions.forEach(el => el.style.display = 'none');
-        if (virtualView?.kind === 'sharedMounts') {
-            globalActions.forEach(el => el.style.display = 'none');
-            itemActions.forEach(el => el.style.display = 'none');
-            if (hasSelection && isSingle && selectedItem?.isSharedMount) {
-                const open = document.getElementById('openBtn');
-                const leave = document.getElementById('leaveMountShareBtn');
-                if (open) open.style.display = 'flex';
-                if (leave) leave.style.display = 'flex';
-            }
-            const infoEl = document.getElementById('selectionInfo');
-            if (infoEl) {
-                infoEl.style.display = count > 0 ? 'block' : 'none';
-                if (count > 0) infoEl.textContent = `已选中 ${count} 个项目`;
-            }
-            return;
-        }
 
         // ==========================================
         // 3. 正常文件模式逻辑
@@ -419,18 +394,16 @@ document.addEventListener('DOMContentLoaded', () => {
             setDisplay('openBtn', isSingle && firstType === 'folder');
             setDisplay('previewBtn', isSingle && firstType === 'file');
             setDisplay('editBtn', isSingle && firstType === 'file'); 
-            setDisplay('downloadBtn', !inSharedMountList);
-            setDisplay('renameBtn', isSingle && !inSharedMountList);
-            setDisplay('shareBtn', isSingle && !inSharedMountList && !inSharedMountContent);
-            setDisplay('mountShareBtn', isSingle && firstType === 'folder' && !!selectedItem?.mount_source_id && currentUserIsAdmin && !inSharedMountList && !inSharedMountContent);
-            setDisplay('leaveMountShareBtn', isSingle && inSharedMountList);
-            setDisplay('moveBtn', !inSharedMountList);
-            setDisplay('lockBtn', isSingle && firstType === 'folder' && !inSharedMountList && !inSharedMountContent);
-            setDisplay('batchRenameBtn', !isSingle && !inSharedMountList);
-            setDisplay('starBtn', !inSharedMountList);
-            setDisplay('tagsBtn', isSingle && firstType === 'file' && !inSharedMountList);
-            setDisplay('versionsBtn', isSingle && firstType === 'file' && !inSharedMountList);
-            setDisplay('deleteBtn', !inSharedMountList);
+            setDisplay('downloadBtn', true);
+            setDisplay('renameBtn', isSingle && !isMountedRoot);
+            setDisplay('shareBtn', isSingle);
+            setDisplay('moveBtn', !isMountedRoot);
+            setDisplay('lockBtn', isSingle && firstType === 'folder' && !inMountedContent && !isMountedRoot);
+            setDisplay('batchRenameBtn', !isSingle);
+            setDisplay('starBtn', true);
+            setDisplay('tagsBtn', isSingle && firstType === 'file');
+            setDisplay('versionsBtn', isSingle && firstType === 'file');
+            setDisplay('deleteBtn', !isMountedRoot);
 
             const starEl = document.getElementById('starBtn');
             if (starEl) {
@@ -713,7 +686,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!encryptedId && !isTrashMode) return;
         isTrashMode = false;
         virtualView = null;
-        currentSharedMountRootId = null;
+        currentMountRootId = null;
         lastClickedId = null;
         updateViewButtons();
         if(trashBanner) trashBanner.style.display = 'none';
@@ -724,7 +697,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const data = res.data;
             items = [...data.contents.folders, ...data.contents.files];
             currentPath = data.path;
-            currentSharedMountRootId = data.sharedMount?.rootFolderId || null;
+            currentMountRootId = data.mount?.rootFolderId || null;
             renderBreadcrumb();
             
             // 在渲染前应用排序
@@ -771,7 +744,7 @@ document.addEventListener('DOMContentLoaded', () => {
     async function loadTrash() {
         isTrashMode = true;
         virtualView = null;
-        currentSharedMountRootId = null;
+        currentMountRootId = null;
         lastClickedId = null;
         updateViewButtons();
         currentFolderId = null;
@@ -1047,7 +1020,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // 正常模式：移入回收站（按钮与 Delete 快捷键共用）
     async function executeSoftDelete() {
         if (selectedItems.size === 0) return;
-        if (!confirm(`确定要删除选中的 ${selectedItems.size} 个项目吗？\n\n若选择中包含共享挂载内容，该内容会立即从远端删除并影响所有共享者，不能通过个人回收站恢复。`)) return;
+        if (!confirm(`确定要删除选中的 ${selectedItems.size} 个项目吗？\n\n若选择中包含全局挂载内容，远端对象会立即删除，并同步影响所有可见该挂载的用户；不能通过个人回收站恢复。`)) return;
         const files = []; const folders = [];
         selectedItems.forEach(id => { 
             const [type, realId] = parseItemId(id); 
@@ -1401,107 +1374,6 @@ document.addEventListener('DOMContentLoaded', () => {
         updateContextMenuState(true); if(contextMenu) contextMenu.style.display = 'none';
     });
 
-    async function refreshMountShareDialog() {
-        if (!currentMountShareFolderId || !mountShareCurrentList || !mountShareUserSelect) return;
-        if (mountShareStatus) mountShareStatus.textContent = '';
-        mountShareCurrentList.textContent = '加载中...';
-        try {
-            const res = await axios.get(`/api/admin/mount-shares?folderId=${encodeURIComponent(currentMountShareFolderId)}`);
-            const body = res.data || {};
-            if (mountShareTargetName) mountShareTargetName.textContent = `挂载目录：${body.folder?.name || ''}`;
-            const sharesList = Array.isArray(body.shares) ? body.shares : [];
-            const sharedUserIds = new Set(sharesList.map(item => String(item.userId)));
-            mountShareUserSelect.replaceChildren(new Option('-- 选择用户 --', ''));
-            for (const target of body.users || []) {
-                if (sharedUserIds.has(String(target.id))) continue;
-                mountShareUserSelect.add(new Option(target.username, String(target.id)));
-            }
-
-            mountShareCurrentList.replaceChildren();
-            if (sharesList.length === 0) {
-                mountShareCurrentList.textContent = '尚未共享给任何用户';
-                return;
-            }
-            for (const share of sharesList) {
-                const row = document.createElement('div');
-                row.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:12px;padding:8px 0;border-bottom:1px solid #eee;';
-                const label = document.createElement('span');
-                label.textContent = `${share.username}（完全读写）`;
-                const revoke = document.createElement('button');
-                revoke.type = 'button';
-                revoke.className = 'btn danger-btn';
-                revoke.textContent = '撤销';
-                revoke.addEventListener('click', async () => {
-                    if (!window.confirm(`撤销 ${share.username} 的挂载目录访问权？远端文件不会被删除。`)) return;
-                    revoke.disabled = true;
-                    try {
-                        await axios.delete(`/api/admin/mount-shares/${encodeURIComponent(share.id)}`);
-                        await refreshMountShareDialog();
-                    } catch (e) {
-                        if (mountShareStatus) mountShareStatus.textContent = e.response?.data?.message || e.message || '撤销失败';
-                        revoke.disabled = false;
-                    }
-                });
-                row.append(label, revoke);
-                mountShareCurrentList.appendChild(row);
-            }
-        } catch (e) {
-            mountShareCurrentList.textContent = '加载失败';
-            if (mountShareStatus) mountShareStatus.textContent = e.response?.data?.message || e.message || '无法加载共享设置';
-        }
-    }
-
-    if (mountShareBtn) mountShareBtn.addEventListener('click', async () => {
-        const target = selectedEntries()[0]?.item;
-        if (!target || target.type !== 'folder' || !target.mount_source_id) return;
-        currentMountShareFolderId = target.id;
-        if (mountShareTargetName) mountShareTargetName.textContent = `挂载目录：${target.name}`;
-        if (mountShareStatus) mountShareStatus.textContent = '';
-        if (mountShareModal) mountShareModal.style.display = 'block';
-        await refreshMountShareDialog();
-    });
-
-    if (grantMountShareBtn) grantMountShareBtn.addEventListener('click', async () => {
-        const targetUserId = parseInt(mountShareUserSelect?.value, 10);
-        if (!currentMountShareFolderId || !Number.isInteger(targetUserId)) {
-            if (mountShareStatus) mountShareStatus.textContent = '请先选择用户';
-            return;
-        }
-        grantMountShareBtn.disabled = true;
-        if (mountShareStatus) mountShareStatus.textContent = '正在授权...';
-        try {
-            await axios.post('/api/admin/mount-shares', { folderId: currentMountShareFolderId, userId: targetUserId });
-            await refreshMountShareDialog();
-            if (mountShareStatus) mountShareStatus.textContent = '已授权完全读写';
-        } catch (e) {
-            if (mountShareStatus) mountShareStatus.textContent = e.response?.data?.message || e.message || '授权失败';
-        } finally {
-            grantMountShareBtn.disabled = false;
-        }
-    });
-
-    const closeMountShare = () => {
-        if (mountShareModal) mountShareModal.style.display = 'none';
-        currentMountShareFolderId = null;
-    };
-    const closeMountShareBtn = document.getElementById('closeMountShareBtn');
-    const cancelMountShareBtn = document.getElementById('cancelMountShareBtn');
-    if (closeMountShareBtn) closeMountShareBtn.addEventListener('click', closeMountShare);
-    if (cancelMountShareBtn) cancelMountShareBtn.addEventListener('click', closeMountShare);
-
-    if (leaveMountShareBtn) leaveMountShareBtn.addEventListener('click', async () => {
-        const target = selectedEntries()[0]?.item;
-        if (!target?.isSharedMount) return;
-        if (!window.confirm('退出后将无法继续访问此目录；远端文件不会被删除。确定退出？')) return;
-        try {
-            await axios.post('/api/mount-shares/leave', { sharedFolderId: target.id });
-            selectedItems.clear();
-            await loadVirtualView('sharedMounts');
-        } catch (e) {
-            alert(e.response?.data?.message || e.message || '退出共享失败');
-        }
-    });
-
     if(shareBtn) {
         shareBtn.addEventListener('click', () => {
             if (selectedItems.size !== 1) return alert('一次只能分享一个项目');
@@ -1585,23 +1457,6 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const res = await axios.get('/api/folders');
             let folders = res.data || [];
-            if (currentSharedMountRootId) {
-                const byParent = new Map();
-                for (const folder of folders) {
-                    const parent = folder.parent_id == null ? '' : String(folder.parent_id);
-                    if (!byParent.has(parent)) byParent.set(parent, []);
-                    byParent.get(parent).push(String(folder.id));
-                }
-                const allowed = new Set();
-                const queue = [String(currentSharedMountRootId)];
-                while (queue.length) {
-                    const current = queue.pop();
-                    if (allowed.has(current)) continue;
-                    allowed.add(current);
-                    queue.push(...(byParent.get(current) || []));
-                }
-                folders = folders.filter(folder => allowed.has(String(folder.id)));
-            }
             renderFolderTree(folders);
         } catch (e) {
             if(folderTree) folderTree.innerHTML = `<div style="color:red;padding:10px;">加载失败: ${e.message}</div>`;
@@ -2591,11 +2446,10 @@ document.addEventListener('keydown', (e) => {
         starred: { title: '收藏', icon: 'fas fa-star', url: '/api/items/starred' },
         recent: { title: '最近访问', icon: 'fas fa-clock', url: '/api/items/recent' },
         tag: { title: '标签', icon: 'fas fa-tags', url: '/api/items/tag' },
-        sharedMounts: { title: '共享给我', icon: 'fas fa-users', url: '/api/mount-shares/received' }
     };
 
     function updateViewButtons() {
-        const map = { starred: 'starredViewBtn', recent: 'recentViewBtn', tag: 'tagsViewBtn', sharedMounts: 'sharedMountsViewBtn' };
+        const map = { starred: 'starredViewBtn', recent: 'recentViewBtn', tag: 'tagsViewBtn' };
         Object.entries(map).forEach(([kind, id]) => {
             const el = document.getElementById(id);
             if (el) el.classList.toggle('active-view', !!virtualView && virtualView.kind === kind);
@@ -2612,7 +2466,7 @@ document.addEventListener('keydown', (e) => {
         isTrashMode = false;
         virtualView = { kind, tag };
         currentFolderId = null;
-        currentSharedMountRootId = null;
+        currentMountRootId = null;
         lastClickedId = null;
         selectedItems.clear();
         updateContextMenuState(false);
@@ -3205,8 +3059,6 @@ document.addEventListener('keydown', (e) => {
     if (recentViewBtn) recentViewBtn.addEventListener('click', () => loadVirtualView('recent'));
     const tagsViewBtn = document.getElementById('tagsViewBtn');
     if (tagsViewBtn) tagsViewBtn.addEventListener('click', openTagList);
-    const sharedMountsViewBtn = document.getElementById('sharedMountsViewBtn');
-    if (sharedMountsViewBtn) sharedMountsViewBtn.addEventListener('click', () => loadVirtualView('sharedMounts'));
 
     const bindClose = (buttonId, modalId) => {
         const button = document.getElementById(buttonId);

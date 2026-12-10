@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createTestApp, startFakeWebDAV } from './helpers/test-app.mjs';
+import { createTestApp, startFakeWebDAV, FileCtor } from './helpers/test-app.mjs';
 import { getSingleSourceUsage } from '../src/data.js';
 
 async function setup(t) {
@@ -45,346 +45,331 @@ async function setup(t) {
         [app.accounts.admin.id, source.id]
     )[0];
     assert.ok(mount);
-
     return { app, webdav, requestAs, jsonAs, sourceId: source.id, mount };
 }
 
-async function shareWith(app, jsonAs, mountId, username) {
-    const settingsResponse = await app.request(`/api/admin/mount-shares?folderId=${mountId}`, {
-        headers: { cookie: `remember_me=${app.accounts.admin.token}` }
-    });
-    assert.equal(settingsResponse.status, 200);
-    const settings = await settingsResponse.json();
-    const target = settings.users.find(user => user.username === username);
-    assert.ok(target, `expected ${username} in share target list`);
-    const response = await jsonAs('admin', '/api/admin/mount-shares', { folderId: mountId, userId: target.id });
-    assert.equal(response.status, 200);
-    return response.json();
+function folderUrl(app, id) {
+    return `/api/folder/${encodeURIComponent(app.encryptId(id))}`;
 }
 
-test('挂载目录可按用户授权完全读写，撤销只移除别名不删除远端文件', async (t) => {
-    const { app, webdav, requestAs, jsonAs, sourceId, mount } = await setup(t);
-
-    const createdShare = await shareWith(app, jsonAs, mount.id, 'alice');
-    assert.equal(createdShare.success, true);
-    const aliceSharesResponse = await requestAs('alice', '/api/mount-shares/received');
-    assert.equal(aliceSharesResponse.status, 200);
-    const aliceShares = await aliceSharesResponse.json();
-    assert.equal(aliceShares.folders.length, 1);
-    assert.equal(aliceShares.folders[0].sharedBy, 'admin');
-    const aliasId = aliceShares.folders[0].id;
-
-    const normalRoot = await requestAs('alice', `/api/folder/${encodeURIComponent(app.encryptId(app.accounts.alice.rootId))}`);
-    assert.equal(normalRoot.status, 200);
-    assert.ok(!normalRoot.headers.get('content-type')?.includes('text/html'));
-    assert.equal((await normalRoot.json()).contents.folders.some(folder => folder.id === aliasId), false,
-        '共享挂载别名只出现在“共享给我”，不应重复显示在个人目录树');
-
-    const bobShares = await (await requestAs('bob', '/api/mount-shares/received')).json();
-    assert.deepEqual(bobShares.folders, [], '未获授权的用户看不到共享目录');
-    const forbiddenFolder = await requestAs('bob', `/api/folder/${encodeURIComponent(app.encryptId(aliasId))}`);
-    assert.equal(forbiddenFolder.status, 404, '共享目录别名属于 Alice，Bob 不能直接猜 ID 访问');
-
-    // 访问共享目录时，从同一 WebDAV 路径同步内容到接收者的个人镜像记录。
-    const adminListing = await requestAs('admin', `/api/folder/${encodeURIComponent(app.encryptId(mount.id))}`);
-    assert.equal(adminListing.status, 200);
-    const aliceListing = await requestAs('alice', `/api/folder/${encodeURIComponent(app.encryptId(aliasId))}`);
-    assert.equal(aliceListing.status, 200);
-    const aliceContents = (await aliceListing.json()).contents;
-    const seed = aliceContents.files.find(file => file.name === 'seed.txt');
-    assert.ok(seed, '共享用户应看到远端已有文件');
-
-    const quota = await (await requestAs('alice', '/api/user/quota')).json();
-    assert.equal(quota.used, 0, '共享镜像内容不重复计入接收者的个人配额');
-    const sourceUsage = await getSingleSourceUsage(app.db, sourceId, sourceId);
-    assert.equal(sourceUsage.files, 1, '同一物理 WebDAV 对象不能因多个用户的镜像记录而重复计入源用量');
-    assert.equal(sourceUsage.bytes, 4);
-
-    const seedRow = app.d1.query(
-        'SELECT CAST(message_id AS TEXT) AS message_id FROM files WHERE user_id = ? AND folder_id = ? AND fileName = ?',
-        [app.accounts.alice.id, aliasId, 'seed.txt']
+function aliasFor(app, userId, mountFolderId) {
+    return app.d1.query(
+        `SELECT f.id, f.name, f.parent_id, f.mount_source_id, f.mount_path
+         FROM mount_aliases ma JOIN folders f ON f.id = ma.alias_folder_id AND f.user_id = ma.user_id
+         WHERE ma.mount_folder_id = ? AND ma.user_id = ?`,
+        [mountFolderId, userId]
     )[0];
-    const savedSeed = await jsonAs('alice', '/api/file/save', { id: seedRow.message_id, content: 'edited by Alice' });
-    assert.equal(savedSeed.status, 200);
-    const seedVersion = app.d1.query(
-        'SELECT file_id FROM file_versions WHERE user_id = ? AND message_id = ?',
-        [app.accounts.alice.id, seedRow.message_id]
-    )[0];
-    assert.ok(seedVersion);
-    const remoteVersionKey = `/${String(seedVersion.file_id).replace(/^\/+/, '')}`;
-    assert.ok(webdav.objects.has(remoteVersionKey), '共享挂载上的在线编辑会将旧版本保存在同一 WebDAV 源');
+}
 
-    // 完全读写：上传文件、新建子目录、重命名和删除都落在共享的同一路径。
+async function uploadAs(requestAs, username, app, folderId, name, content) {
     const form = new FormData();
-    form.append('files', new File(['from alice'], 'alice.txt', { type: 'text/plain' }), 'alice.txt');
-    const uploaded = await requestAs('alice', `/upload?folderId=${encodeURIComponent(app.encryptId(aliasId))}&conflictMode=rename`, {
+    form.append('files', new FileCtor([content], name, { type: 'text/plain' }), name);
+    return requestAs(username, `/upload?folderId=${encodeURIComponent(app.encryptId(folderId))}&conflictMode=rename`, {
         method: 'POST', body: form
     });
-    assert.equal(uploaded.status, 200);
-    assert.equal((await uploaded.json()).results[0].success, true);
-    assert.ok([...webdav.objects.keys()].some(key => key.endsWith('/alice.txt')));
-    const ownerAfterUpload = await requestAs('admin', `/api/folder/${encodeURIComponent(app.encryptId(mount.id))}`);
-    assert.ok((await ownerAfterUpload.json()).contents.files.some(file => file.name === 'alice.txt'),
-        '拥有者能看到共享者上传的文件');
+}
 
-    const createdFolder = await jsonAs('alice', '/api/folder/create', {
-        name: 'docs', parentId: app.encryptId(aliasId)
-    });
-    assert.equal(createdFolder.status, 200);
-    assert.equal((await createdFolder.json()).success, true);
-    assert.ok([...webdav.directories].some(path => path.endsWith('/docs')));
-
-    const aliceFile = app.d1.query(
-        'SELECT CAST(message_id AS TEXT) AS message_id FROM files WHERE user_id = ? AND folder_id = ? AND fileName = ?',
-        [app.accounts.alice.id, aliasId, 'alice.txt']
+function fileRow(app, userId, folderId, name) {
+    return app.d1.query(
+        `SELECT CAST(message_id AS TEXT) AS message_id, file_id, fileName, size
+         FROM files WHERE user_id = ? AND folder_id = ? AND fileName = ? AND is_deleted = 0 AND deleted_at IS NULL
+         ORDER BY id LIMIT 1`,
+        [userId, folderId, name]
     )[0];
-    assert.ok(aliceFile);
-    const renamed = await jsonAs('alice', '/api/rename', {
-        type: 'file', id: aliceFile.message_id, name: 'renamed.txt'
-    });
-    assert.equal(renamed.status, 200);
-    assert.equal((await renamed.json()).success, true);
-    assert.ok([...webdav.objects.keys()].some(key => key.endsWith('/renamed.txt')));
+}
 
-    const moveOut = await jsonAs('alice', '/api/move', {
-        files: [aliceFile.message_id], folders: [], targetFolderId: app.encryptId(app.accounts.alice.rootId)
-    });
-    assert.equal(moveOut.status, 403, '共享内容不能通过移动逃离授权的远端目录');
+test('全局挂载默认向所有用户开放完整读写，并保留公开分享与远端删除清理', async (t) => {
+    const { app, webdav, requestAs, jsonAs, sourceId, mount } = await setup(t);
 
-    const aliceDocs = app.d1.query(
-        'SELECT id FROM folders WHERE user_id = ? AND parent_id = ? AND name = ?',
-        [app.accounts.alice.id, aliasId, 'docs']
-    )[0];
-    const moveWithinShare = await jsonAs('alice', '/api/move', {
-        files: [aliceFile.message_id], folders: [], targetFolderId: app.encryptId(aliceDocs.id)
-    });
-    assert.equal(moveWithinShare.status, 200, '完全读写允许在同一授权挂载目录内移动内容');
-    assert.ok([...webdav.objects.keys()].some(key => key.endsWith('/docs/renamed.txt')));
-
-    const ownerAfterRename = await requestAs('admin', `/api/folder/${encodeURIComponent(app.encryptId(mount.id))}`);
-    assert.equal(ownerAfterRename.status, 200);
-    const ownerAfterRenameBody = await ownerAfterRename.json();
-    assert.ok(!ownerAfterRenameBody.contents.files.some(file => file.name === 'alice.txt'), '旧文件名不会在拥有者视图中继续保留');
-    const ownerDocsFolder = ownerAfterRenameBody.contents.folders.find(folder => folder.name === 'docs');
-    assert.ok(ownerDocsFolder, '拥有者能看到共享者新建的子目录');
-    const ownerDocsListing = await requestAs('admin', `/api/folder/${encodeURIComponent(app.encryptId(ownerDocsFolder.id))}`);
-    assert.equal(ownerDocsListing.status, 200);
-    assert.ok((await ownerDocsListing.json()).contents.files.some(file => file.name === 'renamed.txt'), '拥有者能看到共享者的重命名和目录内移动');
-    const staleRenameRows = app.d1.query(
-        'SELECT user_id, folder_id, file_id, fileName FROM files WHERE fileName = ? AND user_id IN (?, ?)',
-        ['alice.txt', app.accounts.admin.id, app.accounts.alice.id]
+    const aliases = app.d1.query(
+        'SELECT user_id, alias_folder_id FROM mount_aliases WHERE mount_folder_id = ? ORDER BY user_id',
+        [mount.id]
     );
-    assert.equal(staleRenameRows.length, 0, `远端重命名后，各用户镜像不能继续保留旧路径记录：${JSON.stringify(staleRenameRows)}`);
+    assert.equal(aliases.length, 3, '挂载创建时应为现有每个用户建立别名');
+    const aliceAlias = aliasFor(app, app.accounts.alice.id, mount.id);
+    const bobAlias = aliasFor(app, app.accounts.bob.id, mount.id);
+    assert.ok(aliceAlias && bobAlias);
+    assert.equal(bobAlias.mount_source_id, sourceId);
+    assert.equal(bobAlias.mount_path, '/');
 
-    const publicShare = await jsonAs('alice', '/api/share/create', {
-        itemType: 'file', itemId: aliceFile.message_id
-    });
-    assert.equal(publicShare.status, 403, '指定用户的共享授权不能被接收者升级为公开链接');
+    const bobRoot = await (await requestAs('bob', folderUrl(app, app.accounts.bob.rootId))).json();
+    assert.ok(bobRoot.contents.folders.some(folder => String(folder.id) === String(bobAlias.id)),
+        '全局挂载别名直接显示在普通目录树中，无需逐用户授权');
+    const bobListingResponse = await requestAs('bob', folderUrl(app, bobAlias.id));
+    assert.equal(bobListingResponse.status, 200);
+    const bobListing = await bobListingResponse.json();
+    const seed = bobListing.contents.files.find(file => file.name === 'seed.txt');
+    assert.ok(seed, '所有未隐藏用户都能浏览同一份远端内容');
+    const download = await requestAs('bob', `/download/proxy/${encodeURIComponent(seed.message_id)}`);
+    assert.equal(download.status, 200);
+    assert.equal(await download.text(), 'seed');
 
-    const deleteAliasRoot = await jsonAs('alice', '/api/delete', {
-        files: [], folders: [aliasId], permanent: true
-    });
-    assert.equal(deleteAliasRoot.status, 403, '共享根目录只能退出共享，不能误删远端挂载目录');
-    assert.ok([...webdav.objects.keys()].some(key => key.endsWith('/renamed.txt')));
-
-    const deleted = await jsonAs('alice', '/api/delete', {
-        files: [aliceFile.message_id], folders: [], permanent: false
-    });
-    assert.equal(deleted.status, 200);
-    assert.ok(![...webdav.objects.keys()].some(key => key.endsWith('/renamed.txt')),
-        '共享内容使用普通“删除”操作也应立即作用于真实远端对象');
-    const trash = await (await requestAs('alice', '/api/trash')).json();
-    assert.ok(!trash.files.some(file => file.name === 'renamed.txt'), '全局共享删除不应只留下当前用户可见的回收站副本');
-    const ownerAfterDelete = await requestAs('admin', `/api/folder/${encodeURIComponent(app.encryptId(mount.id))}`);
-    assert.ok(!(await ownerAfterDelete.json()).contents.files.some(file => file.name === 'renamed.txt'),
-        '共享者删除文件后，拥有者也不再看到该远端对象');
-    assert.equal(app.d1.query(
-        'SELECT COUNT(*) AS count FROM files WHERE fileName = ? AND user_id IN (?, ?)',
-        ['renamed.txt', app.accounts.admin.id, app.accounts.alice.id]
-    )[0].count, 0, '共享删除应立即清除各用户的陈旧镜像记录');
-
-    const shareRow = app.d1.query(
-        'SELECT id FROM mount_shares WHERE owner_folder_id = ? AND shared_user_id = ?',
-        [mount.id, app.accounts.alice.id]
-    )[0];
-    assert.ok(shareRow);
-    const revoked = await requestAs('admin', `/api/admin/mount-shares/${shareRow.id}`, { method: 'DELETE' });
-    assert.equal(revoked.status, 200);
-    assert.ok(webdav.objects.has('/seed.txt'), '撤销授权不会删除远端原文件');
-    assert.ok(webdav.objects.has(remoteVersionKey), '撤销授权不会删除共享源上的历史版本对象');
-    assert.equal((await (await requestAs('alice', '/api/mount-shares/received')).json()).folders.length, 0);
-    const noLongerAccessible = await requestAs('alice', `/api/folder/${encodeURIComponent(app.encryptId(aliasId))}`);
-    assert.equal(noLongerAccessible.status, 404);
-    await app.settle();
-});
-
-test('用户离开共享或账号被删除时，不会删除共享源上的数据', async (t) => {
-    const { app, webdav, requestAs, jsonAs, mount } = await setup(t);
-    await shareWith(app, jsonAs, mount.id, 'alice');
-    const received = await (await requestAs('alice', '/api/mount-shares/received')).json();
-    const aliasId = received.folders[0].id;
-    const listing = await requestAs('alice', `/api/folder/${encodeURIComponent(app.encryptId(aliasId))}`);
-    assert.equal(listing.status, 200);
-    assert.ok((await listing.json()).contents.files.some(file => file.name === 'seed.txt'));
-
-    const leave = await jsonAs('alice', '/api/mount-shares/leave', { sharedFolderId: aliasId });
-    assert.equal(leave.status, 200);
-    assert.ok(webdav.objects.has('/seed.txt'));
-
-    await shareWith(app, jsonAs, mount.id, 'bob');
-    const bobFolder = (await (await requestAs('bob', '/api/mount-shares/received')).json()).folders[0];
-    const bobListing = await requestAs('bob', `/api/folder/${encodeURIComponent(app.encryptId(bobFolder.id))}`);
-    assert.equal(bobListing.status, 200);
-    const bobFile = (await bobListing.json()).contents.files.find(file => file.name === 'seed.txt');
-    assert.ok(bobFile);
-    const bobSave = await jsonAs('bob', '/api/file/save', { id: String(bobFile.message_id), content: 'edited by Bob' });
-    assert.equal(bobSave.status, 200);
-    const bobVersion = app.d1.query(
-        'SELECT file_id FROM file_versions WHERE user_id = ? AND message_id = ?',
-        [app.accounts.bob.id, String(bobFile.message_id)]
-    )[0];
-    assert.ok(bobVersion);
-    const bobRemoteVersionKey = `/${String(bobVersion.file_id).replace(/^\/+/, '')}`;
-    assert.ok(webdav.objects.has(bobRemoteVersionKey));
-
-    const deletedUser = await jsonAs('admin', '/api/admin/delete-user', { userId: app.accounts.bob.id });
-    assert.equal(deletedUser.status, 200);
-    assert.ok(webdav.objects.has('/seed.txt'), '删除接收者账号不能把共享挂载中的远端对象一起删除');
-    assert.ok(webdav.objects.has(bobRemoteVersionKey), '删除接收者账号不能删除共享 WebDAV 源上的历史版本对象');
-    assert.equal(app.d1.query('SELECT COUNT(*) AS count FROM mount_shares WHERE shared_user_id = ?', [app.accounts.bob.id])[0].count, 0);
-    assert.equal(app.d1.query('SELECT COUNT(*) AS count FROM folders WHERE id = ? AND user_id = ?', [bobFolder.id, app.accounts.bob.id])[0].count, 0,
-        '删除接收者账号要清除其共享挂载别名，避免留下失去授权记录的目录');
-    const deletedAliasAccess = await requestAs('bob', `/api/folder/${encodeURIComponent(app.encryptId(bobFolder.id))}`);
-    assert.notEqual(deletedAliasAccess.status, 200, '删除后的用户会话不能继续访问该别名');
-    await app.settle();
-});
-
-test('挂载目录拥有者删除共享内容时，远端对象和所有接收者镜像都会同步失效', async (t) => {
-    const { app, webdav, requestAs, jsonAs, mount } = await setup(t);
-    await shareWith(app, jsonAs, mount.id, 'alice');
-    const alias = (await (await requestAs('alice', '/api/mount-shares/received')).json()).folders[0];
-
-    const ownerListing = await requestAs('admin', `/api/folder/${encodeURIComponent(app.encryptId(mount.id))}`);
-    assert.equal(ownerListing.status, 200);
-    const aliceListing = await requestAs('alice', `/api/folder/${encodeURIComponent(app.encryptId(alias.id))}`);
-    assert.equal(aliceListing.status, 200);
-    const ownerFile = app.d1.query(
-        'SELECT CAST(message_id AS TEXT) AS message_id FROM files WHERE user_id = ? AND folder_id = ? AND fileName = ?',
-        [app.accounts.admin.id, mount.id, 'seed.txt']
-    )[0];
-    assert.ok(ownerFile);
-    const aliceFile = app.d1.query(
-        'SELECT CAST(message_id AS TEXT) AS message_id FROM files WHERE user_id = ? AND folder_id = ? AND fileName = ?',
-        [app.accounts.alice.id, alias.id, 'seed.txt']
-    )[0];
-    const edited = await jsonAs('alice', '/api/file/save', { id: aliceFile.message_id, content: 'shared edit' });
-    assert.equal(edited.status, 200);
+    // 挂载内容属于共享源，不占用每个用户的个人配额；源级配额仍然由系统检查。
+    await app.db.run('UPDATE users SET max_storage_bytes = 1 WHERE id = ?', [app.accounts.bob.id]);
+    assert.equal((await (await requestAs('bob', '/api/user/quota')).json()).used, 0);
+    const edit = await jsonAs('bob', '/api/file/save', { id: seed.message_id, content: 'edited by Bob' });
+    assert.equal(edit.status, 200, '超过个人配额不应阻断对全局挂载文件的写入');
     const version = app.d1.query(
         'SELECT file_id FROM file_versions WHERE user_id = ? AND message_id = ?',
-        [app.accounts.alice.id, aliceFile.message_id]
+        [app.accounts.bob.id, seed.message_id]
     )[0];
+    assert.ok(version);
     const versionKey = `/${String(version.file_id).replace(/^\/+/, '')}`;
-    assert.ok(webdav.objects.has(versionKey));
+    assert.ok(webdav.objects.has(versionKey), '挂载文件在线编辑保留 WebDAV 版本历史');
 
-    const moveOut = await jsonAs('admin', '/api/move', {
-        files: [ownerFile.message_id], folders: [], targetFolderId: app.encryptId(app.accounts.admin.rootId)
-    });
-    assert.equal(moveOut.status, 403, '拥有者也不能把共享内容移出授权挂载范围');
-
-    const deleted = await jsonAs('admin', '/api/delete', {
-        files: [ownerFile.message_id], folders: [], permanent: false
-    });
-    assert.equal(deleted.status, 200);
-    assert.equal(webdav.objects.has('/seed.txt'), false, '拥有者在共享挂载内删除也要删除唯一远端对象');
-    assert.equal(webdav.objects.has(versionKey), false, '全局永久删除共享文件时，其他用户的历史版本也应同步清除');
-    assert.equal(app.d1.query(
-        'SELECT COUNT(*) AS count FROM files WHERE fileName = ? AND user_id IN (?, ?)',
-        ['seed.txt', app.accounts.admin.id, app.accounts.alice.id]
-    )[0].count, 0, '拥有者删除后，接收者不能残留指向旧对象的镜像');
-    const aliceAfterDelete = await requestAs('alice', `/api/folder/${encodeURIComponent(app.encryptId(alias.id))}`);
-    assert.equal(aliceAfterDelete.status, 200);
-    assert.equal((await aliceAfterDelete.json()).contents.files.length, 0);
-    await app.settle();
-});
-
-test('删除共享子目录会递归清理其他用户及重叠别名的镜像', async (t) => {
-    const { app, webdav, requestAs, jsonAs, mount } = await setup(t);
-    await shareWith(app, jsonAs, mount.id, 'alice');
-    const alias = (await (await requestAs('alice', '/api/mount-shares/received')).json()).folders[0];
-
-    const createdFolder = await jsonAs('admin', '/api/folder/create', {
-        name: 'docs', parentId: app.encryptId(mount.id)
-    });
-    assert.equal(createdFolder.status, 200);
-    const ownerDocs = (await createdFolder.json()).folder;
-    const ownerListing = await requestAs('admin', `/api/folder/${encodeURIComponent(app.encryptId(mount.id))}`);
-    assert.equal(ownerListing.status, 200);
-    const aliceListing = await requestAs('alice', `/api/folder/${encodeURIComponent(app.encryptId(alias.id))}`);
-    assert.equal(aliceListing.status, 200);
-    const aliceDocs = (await aliceListing.json()).contents.folders.find(folder => folder.name === 'docs');
-    assert.ok(aliceDocs);
-
-    const form = new FormData();
-    form.append('files', new File(['nested'], 'nested.txt', { type: 'text/plain' }), 'nested.txt');
-    const upload = await requestAs('alice', `/upload?folderId=${encodeURIComponent(app.encryptId(aliceDocs.id))}&conflictMode=rename`, {
-        method: 'POST', body: form
-    });
+    const upload = await uploadAs(requestAs, 'bob', app, bobAlias.id, 'shared.txt', 'shared content');
     assert.equal(upload.status, 200);
     assert.equal((await upload.json()).results[0].success, true);
-    await requestAs('admin', `/api/folder/${encodeURIComponent(app.encryptId(ownerDocs.id))}`);
+    assert.equal(webdav.objects.get('/shared.txt').toString(), 'shared content');
 
-    const deleted = await jsonAs('alice', '/api/delete', {
-        files: [], folders: [aliceDocs.id], permanent: false
+    const createdFolder = await jsonAs('bob', '/api/folder/create', {
+        name: 'docs', parentId: app.encryptId(bobAlias.id)
     });
-    assert.equal(deleted.status, 200);
-    assert.ok(![...webdav.objects.keys()].some(key => key.includes('/docs/nested.txt')));
+    assert.equal(createdFolder.status, 200);
+    const docsId = (await createdFolder.json()).folder.id;
+    assert.ok(webdav.directories.has('/docs'));
+
+    const uploadedRow = fileRow(app, app.accounts.bob.id, bobAlias.id, 'shared.txt');
+    assert.ok(uploadedRow);
+    const renamed = await jsonAs('bob', '/api/rename', {
+        type: 'file', id: uploadedRow.message_id, name: 'renamed.txt'
+    });
+    assert.equal(renamed.status, 200);
+    assert.equal(webdav.objects.has('/shared.txt'), false);
+    assert.equal(webdav.objects.get('/renamed.txt').toString(), 'shared content');
+
+    const movedOut = await jsonAs('bob', '/api/move', {
+        files: [uploadedRow.message_id], folders: [], targetFolderId: app.encryptId(app.accounts.bob.rootId)
+    });
+    assert.equal(movedOut.status, 400, '不能把远端内容移出全局挂载边界');
+    const moveWithinMount = await jsonAs('bob', '/api/move', {
+        files: [uploadedRow.message_id], folders: [], targetFolderId: app.encryptId(docsId)
+    });
+    assert.equal(moveWithinMount.status, 200, '同一挂载别名内可完整移动远端内容');
+    assert.equal(webdav.objects.get('/docs/renamed.txt').toString(), 'shared content');
+
+    const publicShare = await jsonAs('bob', '/api/share/create', {
+        itemType: 'file', itemId: uploadedRow.message_id, expiresIn: '7d'
+    });
+    assert.equal(publicShare.status, 200, '全局挂载内容保留既有公开分享功能');
+    const publicShareBody = await publicShare.json();
+    const publicInfo = await app.anonymous(`/api/public/share/${publicShareBody.token}`);
+    assert.equal(publicInfo.status, 200);
+    assert.equal((await publicInfo.json()).name, 'renamed.txt');
+
+    // 另一用户看到与自己独立的镜像，但远端名称与路径完全同步。
+    const ownerListing = await (await requestAs('admin', folderUrl(app, mount.id))).json();
+    const ownerDocs = ownerListing.contents.folders.find(folder => folder.name === 'docs');
+    assert.ok(ownerDocs);
+    const ownerDocsListing = await (await requestAs('admin', folderUrl(app, ownerDocs.id))).json();
+    assert.ok(ownerDocsListing.contents.files.some(file => file.name === 'renamed.txt'));
+
+    const sourceUsage = await getSingleSourceUsage(app.db, sourceId, sourceId);
+    assert.equal(sourceUsage.files, 2, '同一路径的多个用户镜像只按物理对象计一次');
+
+    // 普通删除在全局挂载中直接删除远端对象，清除所有用户的镜像、版本和分享记录。
+    await requestAs('alice', folderUrl(app, aliceAlias.id));
+    const deleteSeed = fileRow(app, app.accounts.alice.id, aliceAlias.id, 'seed.txt');
+    assert.ok(deleteSeed);
+    const deletedSeed = await jsonAs('alice', '/api/delete', { files: [deleteSeed.message_id] });
+    assert.equal(deletedSeed.status, 200);
+    assert.equal(webdav.objects.has('/seed.txt'), false);
+    assert.equal(webdav.objects.has(versionKey), false);
     assert.equal(app.d1.query(
-        'SELECT COUNT(*) AS count FROM folders WHERE name = ? AND user_id IN (?, ?)',
-        ['docs', app.accounts.admin.id, app.accounts.alice.id]
-    )[0].count, 0, '共享子目录及其各别名镜像应同时移除');
+        'SELECT COUNT(*) AS n FROM files WHERE fileName = ? AND user_id IN (?, ?, ?)',
+        ['seed.txt', app.accounts.admin.id, app.accounts.alice.id, app.accounts.bob.id]
+    )[0].n, 0);
     assert.equal(app.d1.query(
-        'SELECT COUNT(*) AS count FROM files WHERE fileName = ? AND user_id IN (?, ?)',
-        ['nested.txt', app.accounts.admin.id, app.accounts.alice.id]
-    )[0].count, 0, '递归删除共享子目录后不得留下嵌套文件镜像');
-    await app.settle();
+        'SELECT COUNT(*) AS n FROM file_versions WHERE message_id = ?',
+        [seed.message_id]
+    )[0].n, 0);
+
+    const deleteDocs = await jsonAs('bob', '/api/delete', { folders: [docsId] });
+    assert.equal(deleteDocs.status, 200);
+    assert.equal(webdav.objects.has('/docs/renamed.txt'), false);
+    assert.equal(webdav.directories.has('/docs'), false);
+    assert.equal((await app.anonymous(`/api/public/share/${publicShareBody.token}`)).status, 404,
+        '公开链接在其目标远端对象删除后自然失效');
+    assert.equal(app.d1.query(
+        'SELECT COUNT(*) AS n FROM folders WHERE name = ? AND user_id IN (?, ?, ?)',
+        ['docs', app.accounts.admin.id, app.accounts.alice.id, app.accounts.bob.id]
+    )[0].n, 0, '目录删除同步清理所有别名的目录镜像');
 });
 
-test('共享授权范围内可移动子目录，且不能移出或跨到另一个授权别名', async (t) => {
+test('解除全局挂载前回收所有别名私有版本；失败时保持挂载可重试', async (t) => {
+    const { app, webdav, requestAs, jsonAs, mount } = await setup(t);
+    const bobAlias = aliasFor(app, app.accounts.bob.id, mount.id);
+    assert.ok(bobAlias);
+    await requestAs('bob', folderUrl(app, bobAlias.id));
+    const bobFile = fileRow(app, app.accounts.bob.id, bobAlias.id, 'seed.txt');
+    assert.ok(bobFile);
+    const edit = await jsonAs('bob', '/api/file/save', { id: bobFile.message_id, content: 'versioned by Bob' });
+    assert.equal(edit.status, 200);
+    const version = app.d1.query(
+        'SELECT id, file_id FROM file_versions WHERE message_id = ? AND user_id = ?',
+        [bobFile.message_id, app.accounts.bob.id]
+    )[0];
+    assert.ok(version);
+    const versionKey = `/${version.file_id}`;
+
+    webdav.failNext('DELETE', versionKey, 503);
+    const failedUnmount = await jsonAs('admin', '/api/admin/mount', { folderId: mount.id, unmount: true });
+    assert.equal(failedUnmount.status, 500);
+    assert.equal(app.d1.query('SELECT COUNT(*) AS n FROM mount_aliases WHERE mount_folder_id = ?', [mount.id])[0].n, 3,
+        '远端版本清理失败时不能先删除别名映射');
+    assert.ok(app.d1.query('SELECT id FROM file_versions WHERE id = ?', [version.id]).length);
+    assert.ok(webdav.objects.has('/seed.txt'));
+
+    const retry = await jsonAs('admin', '/api/admin/mount', { folderId: mount.id, unmount: true });
+    assert.equal(retry.status, 200);
+    assert.equal(app.d1.query('SELECT COUNT(*) AS n FROM mount_aliases WHERE mount_folder_id = ?', [mount.id])[0].n, 0);
+    assert.equal(app.d1.query('SELECT COUNT(*) AS n FROM file_versions WHERE id = ?', [version.id])[0].n, 0);
+    assert.equal(webdav.objects.has(versionKey), false);
+    assert.equal(webdav.objects.get('/seed.txt').toString(), 'versioned by Bob', '解除挂载只清理镜像与私有版本，不删除共享源内容');
+});
+
+test('跨别名镜像清理遇到用户版本删除失败时保留整组行并可重试', async (t) => {
+    const { app, webdav, requestAs, jsonAs, mount } = await setup(t);
+    const aliases = Object.fromEntries(['admin', 'alice', 'bob'].map(username => [
+        username, aliasFor(app, app.accounts[username].id, mount.id)
+    ]));
+    for (const [username, alias] of Object.entries(aliases)) {
+        assert.ok(alias);
+        assert.equal((await requestAs(username, folderUrl(app, alias.id))).status, 200);
+    }
+
+    const bobFile = fileRow(app, app.accounts.bob.id, aliases.bob.id, 'seed.txt');
+    assert.ok(bobFile);
+    const edit = await jsonAs('bob', '/api/file/save', { id: bobFile.message_id, content: 'new shared text' });
+    assert.equal(edit.status, 200);
+    const bobVersion = app.d1.query(
+        'SELECT id, file_id FROM file_versions WHERE message_id = ? AND user_id = ?',
+        [bobFile.message_id, app.accounts.bob.id]
+    )[0];
+    assert.ok(bobVersion);
+    const versionKey = `/${bobVersion.file_id}`;
+
+    const aliceFile = fileRow(app, app.accounts.alice.id, aliases.alice.id, 'seed.txt');
+    assert.ok(aliceFile);
+    webdav.failNext('DELETE', versionKey, 503);
+    const failed = await jsonAs('alice', '/api/delete', { files: [aliceFile.message_id] });
+    assert.equal(failed.status, 400);
+    assert.equal(webdav.objects.has('/seed.txt'), false, '远端 DELETE 已完成，但版本清理未完成');
+    assert.equal(app.d1.query(
+        'SELECT COUNT(*) AS n FROM files WHERE fileName = ? AND user_id IN (?, ?, ?)',
+        ['seed.txt', app.accounts.admin.id, app.accounts.alice.id, app.accounts.bob.id]
+    )[0].n, 3, '任何别名行都不应在其他用户版本对象删除失败时提前清除');
+    assert.ok(app.d1.query('SELECT id FROM file_versions WHERE id = ?', [bobVersion.id]).length);
+
+    const retried = await jsonAs('alice', '/api/delete', { files: [aliceFile.message_id] });
+    assert.equal(retried.status, 200);
+    assert.equal(app.d1.query(
+        'SELECT COUNT(*) AS n FROM files WHERE fileName = ? AND user_id IN (?, ?, ?)',
+        ['seed.txt', app.accounts.admin.id, app.accounts.alice.id, app.accounts.bob.id]
+    )[0].n, 0);
+    assert.equal(app.d1.query('SELECT COUNT(*) AS n FROM file_versions WHERE id = ?', [bobVersion.id])[0].n, 0);
+    assert.equal(webdav.objects.has(versionKey), false);
+});
+
+test('管理员可按用户隐藏全局挂载并重新开放；新用户也自动获得默认别名', async (t) => {
+    const { app, webdav, requestAs, jsonAs, mount } = await setup(t);
+    const aliceAlias = aliasFor(app, app.accounts.alice.id, mount.id);
+    const bobAlias = aliasFor(app, app.accounts.bob.id, mount.id);
+    assert.ok(aliceAlias && bobAlias);
+
+    const settings = await requestAs('admin', `/api/admin/mount-hides?mountFolderId=${mount.id}`);
+    assert.equal(settings.status, 200);
+    const initial = await settings.json();
+    assert.equal(initial.users.length, 2);
+    assert.ok(initial.users.every(user => !user.hidden));
+    assert.equal(initial.mount.ownerUserId, app.accounts.admin.id);
+
+    const ownerHide = await jsonAs('admin', '/api/admin/mount-hides', {
+        mountFolderId: mount.id, userId: app.accounts.admin.id, hidden: true
+    });
+    assert.equal(ownerHide.status, 400, '挂载所属用户始终可见');
+    const denied = await requestAs('bob', `/api/admin/mount-hides?mountFolderId=${mount.id}`);
+    assert.equal(denied.status, 403, '隐藏例外只能由管理员管理');
+
+    const hidden = await jsonAs('admin', '/api/admin/mount-hides', {
+        mountFolderId: mount.id, userId: app.accounts.bob.id, hidden: true
+    });
+    assert.equal(hidden.status, 200);
+    assert.equal((await hidden.json()).hidden, true);
+    const bobRoot = await (await requestAs('bob', folderUrl(app, app.accounts.bob.rootId))).json();
+    assert.ok(!bobRoot.contents.folders.some(folder => String(folder.id) === String(bobAlias.id)));
+    assert.equal((await requestAs('bob', folderUrl(app, bobAlias.id))).status, 404);
+
+    const auth = `Basic ${Buffer.from('bob:password123').toString('base64')}`;
+    const davHidden = await app.anonymous(`/dav/${encodeURIComponent(bobAlias.name)}/`, {
+        method: 'PROPFIND',
+        headers: { Authorization: auth, Depth: '1' }
+    });
+    assert.equal(davHidden.status, 404, '隐藏例外也应阻止 WebDAV 协议访问');
+
+    const aliceListing = await requestAs('alice', folderUrl(app, aliceAlias.id));
+    assert.equal(aliceListing.status, 200, '隐藏一个用户不影响其他用户');
+    const settingsAfterHide = await (await requestAs('admin', `/api/admin/mount-hides?mountFolderId=${mount.id}`)).json();
+    assert.equal(settingsAfterHide.users.find(user => user.id === app.accounts.bob.id).hidden, true);
+
+    const reopened = await jsonAs('admin', '/api/admin/mount-hides', {
+        mountFolderId: mount.id, userId: app.accounts.bob.id, hidden: false
+    });
+    assert.equal(reopened.status, 200);
+    const bobAfterReopen = await (await requestAs('bob', folderUrl(app, app.accounts.bob.rootId))).json();
+    assert.ok(bobAfterReopen.contents.folders.some(folder => String(folder.id) === String(bobAlias.id)));
+
+    const added = await jsonAs('admin', '/api/admin/add-user', { username: 'charlie', password: 'password123' });
+    assert.equal(added.status, 200);
+    const charlie = await app.db.get('SELECT id FROM users WHERE username = ?', ['charlie']);
+    const charlieRoot = await app.db.get('SELECT id FROM folders WHERE user_id = ? AND parent_id IS NULL', [charlie.id]);
+    const charlieAlias = aliasFor(app, charlie.id, mount.id);
+    assert.ok(charlieAlias, '新建用户时应自动建立所有全局挂载别名');
+    assert.equal(charlieAlias.parent_id, charlieRoot.id);
+    assert.ok(webdav.directories.has('/'));
+});
+
+test('删除接收用户只移除其别名与镜像，不删除其他用户使用的远端对象', async (t) => {
+    const { app, webdav, requestAs, jsonAs, mount } = await setup(t);
+    const bobAlias = aliasFor(app, app.accounts.bob.id, mount.id);
+    assert.ok(bobAlias);
+    const upload = await uploadAs(requestAs, 'bob', app, bobAlias.id, 'keep-on-source.txt', 'remote stays');
+    assert.equal(upload.status, 200);
+    assert.equal(webdav.objects.get('/keep-on-source.txt').toString(), 'remote stays');
+
+    const adminListing = await requestAs('admin', folderUrl(app, mount.id));
+    assert.equal(adminListing.status, 200);
+    const ownerMirror = fileRow(app, app.accounts.admin.id, mount.id, 'keep-on-source.txt');
+    assert.ok(ownerMirror, '其他用户浏览后会有自己的镜像行');
+
+    const privateUpload = await uploadAs(requestAs, 'bob', app, app.accounts.bob.rootId, 'bob-private.txt', 'private data');
+    assert.equal(privateUpload.status, 200);
+    const privateFile = fileRow(app, app.accounts.bob.id, app.accounts.bob.rootId, 'bob-private.txt');
+    assert.ok(privateFile);
+    const privateKey = `/${privateFile.file_id}`;
+    webdav.failNext('DELETE', privateKey, 503);
+
+    const failedRemoval = await jsonAs('admin', '/api/admin/delete-user', { userId: app.accounts.bob.id });
+    assert.equal(failedRemoval.status, 400, '个人对象删除失败时应中止账号清理');
+    assert.ok(await app.db.get('SELECT id FROM users WHERE id = ?', [app.accounts.bob.id]), '失败后用户记录应保留');
+    assert.ok(await app.db.get('SELECT id FROM files WHERE message_id = ? AND user_id = ?', [privateFile.message_id, app.accounts.bob.id]),
+        '失败后个人文件记录应保留供重试');
+    assert.equal(app.d1.query('SELECT COUNT(*) AS n FROM mount_aliases WHERE user_id = ?', [app.accounts.bob.id])[0].n, 1,
+        '存储失败时不应提前移除用户的全局挂载别名');
+    assert.ok(webdav.objects.has(privateKey));
+
+    const removed = await jsonAs('admin', '/api/admin/delete-user', { userId: app.accounts.bob.id });
+    assert.equal(removed.status, 200);
+    assert.equal(webdav.objects.get('/keep-on-source.txt').toString(), 'remote stays');
+    assert.equal(webdav.objects.has(privateKey), false);
+    assert.equal(app.d1.query('SELECT COUNT(*) AS n FROM mount_aliases WHERE user_id = ?', [app.accounts.bob.id])[0].n, 0);
+    assert.equal(app.d1.query('SELECT COUNT(*) AS n FROM files WHERE user_id = ?', [app.accounts.bob.id])[0].n, 0);
+    assert.ok(app.d1.query('SELECT id FROM files WHERE message_id = ? AND user_id = ?', [ownerMirror.message_id, app.accounts.admin.id]).length,
+        '删除一个用户不会移除其他别名仍在使用的镜像');
+});
+
+test('同一用户的重叠别名分别保留镜像，但不能跨别名移动内容', async (t) => {
     const { app, webdav, requestAs, jsonAs, sourceId, mount } = await setup(t);
-    await shareWith(app, jsonAs, mount.id, 'alice');
-    const alias = (await (await requestAs('alice', '/api/mount-shares/received')).json()).folders[0];
-
-    const workspaceResponse = await jsonAs('alice', '/api/folder/create', {
-        name: 'workspace', parentId: app.encryptId(alias.id)
-    });
-    assert.equal(workspaceResponse.status, 200);
-    const workspaceId = (await workspaceResponse.json()).folder.id;
-    const archiveResponse = await jsonAs('alice', '/api/folder/create', {
-        name: 'archive', parentId: app.encryptId(alias.id)
-    });
-    assert.equal(archiveResponse.status, 200);
-    const archiveId = (await archiveResponse.json()).folder.id;
-
-    const form = new FormData();
-    form.append('files', new File(['nested'], 'nested.txt', { type: 'text/plain' }), 'nested.txt');
-    const uploaded = await requestAs('alice', `/upload?folderId=${encodeURIComponent(app.encryptId(workspaceId))}&conflictMode=rename`, {
-        method: 'POST', body: form
-    });
-    assert.equal(uploaded.status, 200);
-    assert.equal((await uploaded.json()).results[0].success, true);
-
-    const moveFolder = await jsonAs('alice', '/api/move', {
-        files: [], folders: [workspaceId], targetFolderId: app.encryptId(archiveId)
-    });
-    assert.equal(moveFolder.status, 200, '授权用户可以在同一共享根内移动子目录');
-    assert.ok(webdav.directories.has('/archive/workspace'));
-    assert.ok(webdav.objects.has('/archive/workspace/nested.txt'));
-
-    const moveFolderOut = await jsonAs('alice', '/api/move', {
-        files: [], folders: [workspaceId], targetFolderId: app.encryptId(app.accounts.alice.rootId)
-    });
-    assert.equal(moveFolderOut.status, 403, '共享子目录不能移动到个人目录');
-
     const secondFolder = await jsonAs('admin', '/api/folder/create', {
         name: 'Second alias', parentId: app.encryptId(app.accounts.admin.rootId)
     });
@@ -394,82 +379,28 @@ test('共享授权范围内可移动子目录，且不能移出或跨到另一�
         folderId: secondOwnerFolderId, sourceId, path: '/'
     });
     assert.equal(mounted.status, 200);
-    await shareWith(app, jsonAs, secondOwnerFolderId, 'alice');
-    const received = (await (await requestAs('alice', '/api/mount-shares/received')).json()).folders;
-    const secondAlias = received.find(folder => folder.id !== alias.id);
-    assert.ok(secondAlias);
 
-    const nestedFile = app.d1.query(
-        'SELECT CAST(message_id AS TEXT) AS message_id FROM files WHERE user_id = ? AND folder_id = ? AND fileName = ?',
-        [app.accounts.alice.id, workspaceId, 'nested.txt']
-    )[0];
-    const moveAcrossShares = await jsonAs('alice', '/api/move', {
-        files: [nestedFile.message_id], folders: [], targetFolderId: app.encryptId(secondAlias.id)
-    });
-    assert.equal(moveAcrossShares.status, 403, '即使两个别名映射到同一源路径，也不能跨授权根移动');
+    const firstAlias = aliasFor(app, app.accounts.alice.id, mount.id);
+    const secondAlias = aliasFor(app, app.accounts.alice.id, secondOwnerFolderId);
+    assert.ok(firstAlias && secondAlias);
+    const firstListing = await requestAs('alice', folderUrl(app, firstAlias.id));
+    const secondListing = await requestAs('alice', folderUrl(app, secondAlias.id));
+    assert.equal(firstListing.status, 200);
+    assert.equal(secondListing.status, 200);
+    assert.ok((await firstListing.json()).contents.files.some(file => file.name === 'seed.txt'));
+    assert.ok((await secondListing.json()).contents.files.some(file => file.name === 'seed.txt'));
 
-    const ownerRoot = await requestAs('admin', `/api/folder/${encodeURIComponent(app.encryptId(mount.id))}`);
-    assert.equal(ownerRoot.status, 200);
-    const ownerArchive = (await ownerRoot.json()).contents.folders.find(folder => folder.name === 'archive');
-    assert.ok(ownerArchive, '拥有者应看到共享者新建的目标目录');
-    const ownerArchiveListing = await requestAs('admin', `/api/folder/${encodeURIComponent(app.encryptId(ownerArchive.id))}`);
-    assert.equal(ownerArchiveListing.status, 200);
-    const ownerWorkspace = (await ownerArchiveListing.json()).contents.folders.find(folder => folder.name === 'workspace');
-    assert.ok(ownerWorkspace, '拥有者应看到共享者移动后的目录结构');
-    const ownerWorkspaceListing = await requestAs('admin', `/api/folder/${encodeURIComponent(app.encryptId(ownerWorkspace.id))}`);
-    assert.equal(ownerWorkspaceListing.status, 200);
-    assert.ok((await ownerWorkspaceListing.json()).contents.files.some(file => file.name === 'nested.txt'),
-        '拥有者应看到移动后目录中的共享文件');
-
-    await app.settle();
-});
-
-test('同一用户收到两个重叠的 WebDAV 共享别名时，各自保留镜像且源用量只计一次', async (t) => {
-    const { app, webdav, requestAs, jsonAs, sourceId, mount } = await setup(t);
-    await shareWith(app, jsonAs, mount.id, 'alice');
-
-    const created = await jsonAs('admin', '/api/folder/create', {
-        name: 'Team second alias', parentId: app.encryptId(app.accounts.admin.rootId)
-    });
-    assert.equal(created.status, 200);
-    const secondOwnerFolderId = (await created.json()).folder.id;
-    const mounted = await jsonAs('admin', '/api/admin/mount', {
-        folderId: secondOwnerFolderId, sourceId, path: '/'
-    });
-    assert.equal(mounted.status, 200);
-
-    await shareWith(app, jsonAs, secondOwnerFolderId, 'alice');
-    const received = (await (await requestAs('alice', '/api/mount-shares/received')).json()).folders;
-    assert.equal(received.length, 2);
-    for (const sharedFolder of received) {
-        const listing = await requestAs('alice', `/api/folder/${encodeURIComponent(app.encryptId(sharedFolder.id))}`);
-        assert.equal(listing.status, 200);
-        assert.ok((await listing.json()).contents.files.some(file => file.name === 'seed.txt'));
-    }
-
-    const mirroredRows = app.d1.query(
-        'SELECT id FROM files WHERE user_id = ? AND fileName = ? AND folder_id IN (?, ?)',
-        [app.accounts.alice.id, 'seed.txt', received[0].id, received[1].id]
+    const mirrors = app.d1.query(
+        'SELECT CAST(message_id AS TEXT) AS message_id FROM files WHERE user_id = ? AND fileName = ? AND folder_id IN (?, ?)',
+        [app.accounts.alice.id, 'seed.txt', firstAlias.id, secondAlias.id]
     );
-    assert.equal(mirroredRows.length, 2, '同步第二个别名不能把第一个别名中的文件记录搬走');
-    const sourceUsage = await getSingleSourceUsage(app.db, sourceId, sourceId);
-    assert.equal(sourceUsage.files, 1, '相同 WebDAV 路径只按一个物理对象统计');
-    assert.equal(sourceUsage.bytes, 4);
-    assert.equal((await (await requestAs('alice', '/api/user/quota')).json()).used, 0);
+    assert.equal(mirrors.length, 2, '两个别名各自维持目录树镜像');
+    assert.equal((await getSingleSourceUsage(app.db, sourceId, sourceId)).files, 1,
+        '同一个 WebDAV 对象仍然只计一次源用量');
 
-    const seedMirror = app.d1.query(
-        'SELECT CAST(message_id AS TEXT) AS message_id FROM files WHERE user_id = ? AND fileName = ? AND folder_id = ? LIMIT 1',
-        [app.accounts.alice.id, 'seed.txt', received[0].id]
-    )[0];
-    const deleted = await jsonAs('alice', '/api/delete', {
-        files: [seedMirror.message_id], folders: [], permanent: false
+    const crossAliasMove = await jsonAs('alice', '/api/move', {
+        files: [mirrors[0].message_id], folders: [], targetFolderId: app.encryptId(secondAlias.id)
     });
-    assert.equal(deleted.status, 200);
-    assert.equal(webdav.objects.has('/seed.txt'), false);
-    assert.equal(app.d1.query(
-        'SELECT COUNT(*) AS count FROM files WHERE user_id = ? AND fileName = ?',
-        [app.accounts.alice.id, 'seed.txt']
-    )[0].count, 0, '同一用户的重叠别名不能在共享对象删除后留下失效镜像');
-    assert.deepEqual(await getSingleSourceUsage(app.db, sourceId, sourceId), { bytes: 0, files: 0 });
-    await app.settle();
+    assert.equal(crossAliasMove.status, 400, '禁止跨全局挂载别名移动，即使它们指向同一远端路径');
+    assert.equal(webdav.objects.get('/seed.txt').toString(), 'seed');
 });
