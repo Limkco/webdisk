@@ -716,26 +716,44 @@ const redirectToSetupIfUninstalled = async (c, next) => {
 // 关键：缓存值必须带上结构版本号。以前只存一个时间戳，导致升级后再加了新列也
 // 永远不会补——老部署会直接报「no such column」。现在版本号一变就会重跑迁移。
 const SCHEMA_VERSION = '3';
+const schemaInitByBinding = new WeakMap();
 async function ensureSchema(c, db) {
-    const kv = c.env.CONFIG_KV;
-    const key = 'schema_ready_v1';
-    if (kv) {
-        try {
-            const cached = await kv.get(key);
-            if (cached && String(cached).startsWith(`v${SCHEMA_VERSION}:`)) return db;
-        } catch (e) { /* KV 不可用时退化为直接建表 */ }
+    const binding = c.env && c.env.DB;
+    const cacheable = binding && (typeof binding === 'object' || typeof binding === 'function');
+    const existing = cacheable ? schemaInitByBinding.get(binding) : null;
+    if (existing) {
+        await existing;
+        return db;
     }
-    const originalLog = console.log;
-    console.log = () => {}; // initDB 的补列日志在这里没有意义
+
+    const initialization = (async () => {
+        const kv = c.env.CONFIG_KV;
+        const key = 'schema_ready_v1';
+        if (kv) {
+            try {
+                const cached = await kv.get(key);
+                if (cached && String(cached).startsWith(`v${SCHEMA_VERSION}:`)) return;
+            } catch (e) { /* KV 不可用时退化为直接建表 */ }
+        }
+
+        // 不要临时覆盖全局 console.log：并发冷启动请求会互相覆盖/恢复 logger，
+        // 甚至把它永久留成 no-op。只静默这一次数据库初始化自身的普通日志。
+        await db.initDB({ silent: true });
+        if (kv) {
+            try { await kv.put(key, `v${SCHEMA_VERSION}:${Date.now()}`); } catch (e) { /* 忽略 */ }
+        }
+    })();
+    if (cacheable) schemaInitByBinding.set(binding, initialization);
+
     try {
-        await db.initDB();
-    } finally {
-        console.log = originalLog;
+        await initialization;
+        return db;
+    } catch (e) {
+        if (cacheable && schemaInitByBinding.get(binding) === initialization) {
+            schemaInitByBinding.delete(binding);
+        }
+        throw e;
     }
-    if (kv) {
-        try { await kv.put(key, `v${SCHEMA_VERSION}:${Date.now()}`); } catch (e) { /* 忽略 */ }
-    }
-    return db;
 }
 
 app.get('/login', redirectToSetupIfUninstalled, c => servePage(c, 'login.html'));

@@ -3,7 +3,8 @@ export default class Database {
         this.d1 = d1;
     }
 
-    async initDB() {
+    async initDB({ silent = false } = {}) {
+        const log = silent ? () => {} : (...args) => console.log(...args);
         // ---------------------------------------------------------------------
         // 表结构（新安装）
         // ---------------------------------------------------------------------
@@ -187,7 +188,7 @@ export default class Database {
 
             try {
                 await this.run(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
-                console.log(`Migration: added ${table}.${column}`);
+                log(`Migration: added ${table}.${column}`);
             } catch (e) {
                 const message = String(e.message || '');
                 if (!/duplicate|exists/i.test(message)) {
@@ -227,7 +228,7 @@ export default class Database {
             if (legacyFiles.length > 0 || legacyFolders.length > 0) {
                 await this.run(`UPDATE files SET share_token = NULL, share_expires_at = NULL, share_password = NULL WHERE share_token IS NOT NULL`);
                 await this.run(`UPDATE folders SET share_token = NULL, share_expires_at = NULL, share_password = NULL WHERE share_token IS NOT NULL`);
-                console.log(`Migration: 已迁移 ${legacyFiles.length + legacyFolders.length} 条旧版分享链接`);
+                log(`Migration: 已迁移 ${legacyFiles.length + legacyFolders.length} 条旧版分享链接`);
             }
         } catch (e) {
             console.warn('Migration Warning (legacy shares):', e.message);
@@ -265,7 +266,7 @@ export default class Database {
             }
         }
 
-        console.log('Database initialized.');
+        log('Database initialized.');
     }
 
     // 封装 D1 的 prepare 和 bind
