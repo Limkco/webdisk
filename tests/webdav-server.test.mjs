@@ -25,6 +25,10 @@ test('认证：未提供或错误的 Basic 凭据返回 401 + WWW-Authenticate',
     assert.equal(options.headers.get('dav'), '1, 2');
     assert.match(options.headers.get('allow') || '', /PROPFIND/);
 
+    const unsupported = await app.anonymous('/dav/', { method: 'LOCK' });
+    assert.equal(unsupported.status, 405);
+    assert.match(unsupported.headers.get('allow') || '', /PROPFIND/);
+
     const anonymous = await app.anonymous('/dav/', { method: 'PROPFIND' });
     assert.equal(anonymous.status, 401);
     assert.match(anonymous.headers.get('www-authenticate') || '', /^Basic/);
@@ -128,10 +132,14 @@ test('加密目录无法通过 WebDAV 访问；配额超限时 PUT 返回 507', 
     t.after(() => webdav.server.close());
     const app = await createTestApp({
         config: { storageMode: 'webdav', webdav: { endpoint: webdav.endpoint } },
-        users: [{ username: 'tester', password: 'password123', isAdmin: true, session: 'test-token', quota: 10 }]
+        users: [{ username: 'tester', password: 'password123', session: 'test-token', quota: 10 }]
     });
     t.after(() => app.d1.close());
 
+    await app.db.run(
+        'UPDATE users SET permissions = ? WHERE username = ?',
+        [JSON.stringify({ viewHidden: true, passwordBypass: false, write: true, rename: true, move: true, copy: true, delete: true, webdavRead: true, webdavManage: true, share: true }), 'tester']
+    );
     await app.json('/api/folder/create', { name: 'secret', parentId: app.encryptedRootId });
     const secretId = app.d1.query(`SELECT id FROM folders WHERE name = 'secret'`)[0].id;
     const lock = await app.json('/api/folder/lock', { folderId: app.encryptId(secretId), password: 'pw' });
@@ -141,6 +149,27 @@ test('加密目录无法通过 WebDAV 访问；配额超限时 PUT 返回 507', 
     assert.equal(locked.status, 403);
     const lockedPut = await dav(app, '/dav/secret/x.txt', { method: 'PUT', body: 'x' });
     assert.equal(lockedPut.status, 403);
+
+    const parentResult = await app.json('/api/folder/create', { name: 'parent-with-locked-child', parentId: app.encryptedRootId });
+    assert.equal(parentResult.status, 200, await parentResult.clone().text());
+    const parentId = (await parentResult.json()).folder.id;
+    const childResult = await app.json('/api/folder/create', {
+        name: 'locked-child', parentId: app.encryptId(parentId)
+    });
+    assert.equal(childResult.status, 200, await childResult.clone().text());
+    const childId = (await childResult.json()).folder.id;
+    const targetResult = await app.json('/api/folder/create', { name: 'move-target', parentId: app.encryptedRootId });
+    assert.equal(targetResult.status, 200, await targetResult.clone().text());
+    const lockChild = await app.json('/api/folder/lock', { folderId: app.encryptId(childId), password: 'pw' });
+    assert.equal(lockChild.status, 200);
+
+    const deleteParent = await dav(app, '/dav/parent-with-locked-child/', { method: 'DELETE' });
+    assert.equal(deleteParent.status, 403, 'WebDAV DELETE 不能通过父目录间接删除受密码保护的子目录');
+    const moveParent = await dav(app, '/dav/parent-with-locked-child/', {
+        method: 'MOVE',
+        headers: { Destination: '/dav/move-target/parent-with-locked-child/' }
+    });
+    assert.equal(moveParent.status, 403, 'WebDAV MOVE 不能通过父目录间接移动受密码保护的子目录');
 
     // 配额 10 字节：写入 11 字节应被拒绝
     const tooBig = await dav(app, '/dav/big.txt', { method: 'PUT', body: '01234567890' });

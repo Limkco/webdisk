@@ -47,7 +47,7 @@ test('旧 schema 标记不会阻止挂载别名迁移与旧 mount_shares 清理'
     await app.env.CONFIG_KV.put('schema_ready_v1', `v5:${Date.now()}`);
     assert.ok(!app.d1.query('PRAGMA table_info(folders)').some(column => column.name === 'mount_auto_created'));
 
-    // 任意一次请求都会走 ensureSchema；v5 标记与当前 v6 不匹配，应当执行迁移。
+    // 任意一次请求都会走 ensureSchema；旧标记与当前 v7 不匹配，应当执行迁移。
     const response = await app.request('/api/admin/storages');
     assert.equal(response.status, 200, '不应因为旧 schema 结构而 500');
 
@@ -65,8 +65,15 @@ test('旧 schema 标记不会阻止挂载别名迁移与旧 mount_shares 清理'
     assert.equal(app.d1.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'mount_shares'").length, 0,
         '旧逐用户授权表应在迁移后删除');
 
+    const permissionColumns = app.d1.query('PRAGMA table_info(users)').map(column => column.name);
+    assert.ok(permissionColumns.includes('permissions'), '用户表应新增权限 JSON 列');
+    assert.ok(permissionColumns.includes('is_disabled'), '用户表应新增停用状态列');
+    const defaults = app.d1.query('SELECT permissions, is_disabled FROM users WHERE id = ?', [alice.id])[0];
+    assert.equal(JSON.parse(defaults.permissions).webdavManage, true, '迁移前已存在的账号应默认保留现有能力');
+    assert.equal(defaults.is_disabled, 0);
+
     const marker = await app.env.CONFIG_KV.get('schema_ready_v1');
-    assert.match(String(marker), /^v6:/, `标记应升级到 v6，实际是 ${marker}`);
+    assert.match(String(marker), /^v7:/, `标记应升级到 v7，实际是 ${marker}`);
 });
 
 test('并发首次请求共享 schema 迁移，不污染全局 console', async (t) => {
@@ -115,8 +122,11 @@ test('迁移完成后，涉及新列的接口都能正常工作', async (t) => {
     const source = list.storages.find(s => s.id === body.id);
     assert.equal(source.mounts.length, 1);
 
-    // 删除（用到 mount_auto_created 的占用判断）
-    const del = await app.request(`/api/admin/storages/${body.id}`, { method: 'DELETE' });
+    // 空挂载根也会提示管理员；明确 force 后按 mount_auto_created 规则移除目录。
+    const inspect = await app.request(`/api/admin/storages/${body.id}`, { method: 'DELETE' });
+    assert.equal(inspect.status, 409);
+    assert.equal((await inspect.json()).requiresForce, true);
+    const del = await app.request(`/api/admin/storages/${body.id}?force=true`, { method: 'DELETE' });
     assert.equal(del.status, 200);
     assert.deepEqual((await del.json()).removedMounts, ['目录']);
 });

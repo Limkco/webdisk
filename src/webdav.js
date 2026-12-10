@@ -14,6 +14,7 @@ import * as data from './data.js';
 import { resolveStorageForFile, findStorage, defaultStorageId, lookupFolderStorageId, getStorageById } from './storage/index.js';
 import { buildObjectKey, normalizeMountPath, toSafeStorageKey } from './storage/keys.js';
 import { sha256Hex } from './twofa.js';
+import { hasUserPermission } from './permissions.js';
 
 const DAV_PREFIX = '/dav';
 const MAX_PUT_BYTES = 95 * 1024 * 1024;
@@ -116,14 +117,14 @@ async function authenticate(c) {
         const cached = await kv.get(cacheKey);
         if (cached) {
             const cachedUser = await data.findUserById(db, Number(cached));
-            if (cachedUser) return cachedUser;
+            if (cachedUser && !cachedUser.is_disabled) return cachedUser;
         }
     } catch (e) {
         // 缓存读取失败不影响正常认证
     }
 
     const user = await data.findUserByName(db, username);
-    if (!user || !bcrypt.compareSync(password, user.password)) return null;
+    if (!user || user.is_disabled || !bcrypt.compareSync(password, user.password)) return null;
 
     try {
         await kv.put(cacheKey, String(user.id), { expirationTtl: AUTH_CACHE_TTL });
@@ -146,7 +147,7 @@ async function resolveOwnedMountPath(db, folderId, userId, mountContext) {
     let currentId = folderId;
     const suffix = [];
     const visited = new Set();
-    for (let depth = 0; currentId != null && depth < 100; depth++) {
+    while (currentId != null) {
         if (visited.has(String(currentId))) return null;
         visited.add(String(currentId));
         const row = await db.get(
@@ -170,10 +171,10 @@ async function resolveOwnedMountPath(db, folderId, userId, mountContext) {
     return null;
 }
 
-async function getMountState(db, folderId, userId, config = {}, env = {}) {
+async function getMountState(db, folderId, userId, config = {}, env = {}, { allowHiddenMounts = false } = {}) {
     const context = await data.getMountContext(db, folderId, userId);
     if (!context) return null;
-    if (context.isHidden) return { forbidden: 'hidden', context };
+    if (context.isHidden && !allowHiddenMounts) return { forbidden: 'hidden', context };
     const source = findStorage(config, context.sourceId);
     if (!source || source.enabled === false) return { forbidden: 'missing-source', context };
     const path = await resolveOwnedMountPath(db, folderId, userId, context);
@@ -188,8 +189,8 @@ async function getMountState(db, folderId, userId, config = {}, env = {}) {
     };
 }
 
-async function syncOwnedWebDAVFolder(db, folder, userId, config, env) {
-    const mount = await getMountState(db, folder.id, userId, config, env);
+async function syncOwnedWebDAVFolder(db, folder, userId, config, env, allowHiddenMounts = false) {
+    const mount = await getMountState(db, folder.id, userId, config, env, { allowHiddenMounts });
     if (!mount || mount.forbidden || !mount.isWebDAV) return mount;
     const listing = await mount.storage.listDirectory(mount.path);
     const now = Date.now();
@@ -251,7 +252,7 @@ async function syncOwnedWebDAVFolder(db, folder, userId, config, env) {
         if (local && (local.is_deleted || local.deleted_at)) continue;
         if (local) {
             const localMount = await data.getMountContext(db, local.folder_id, userId);
-            if (!localMount || localMount.isHidden
+            if (!localMount || (localMount.isHidden && !allowHiddenMounts)
                 || String(localMount.aliasFolderId) !== String(mount.context.aliasFolderId)) {
                 local = null;
             }
@@ -374,13 +375,16 @@ async function resolvePath(c, db, userId, segments) {
     if (!root) return { type: 'error', message: '根目录不存在' };
 
     const config = c.get('config') || {};
+    const user = c.get('davUser');
+    const allowHiddenMounts = hasUserPermission(user, 'viewHidden');
+    const bypassFolderPasswords = hasUserPermission(user, 'passwordBypass');
     let current = { id: root.id, name: '/', parent_id: null };
     const trail = [];
 
     for (let i = 0; i < segments.length; i++) {
         const name = segments[i];
         const isLast = i === segments.length - 1;
-        const parentMount = await syncOwnedWebDAVFolder(db, current, userId, config, c.env);
+        const parentMount = await syncOwnedWebDAVFolder(db, current, userId, config, c.env, allowHiddenMounts);
         if (parentMount?.forbidden) {
             return { type: parentMount.forbidden === 'hidden' ? 'hidden' : 'foreignMount', name };
         }
@@ -391,11 +395,11 @@ async function resolvePath(c, db, userId, segments) {
             [current.id, name, userId]
         );
         if (folder) {
-            const mount = await getMountState(db, folder.id, userId, config, c.env);
+            const mount = await getMountState(db, folder.id, userId, config, c.env, { allowHiddenMounts });
             if (mount?.forbidden) {
                 return { type: mount.forbidden === 'hidden' ? 'hidden' : 'foreignMount', name: folder.name };
             }
-            if (folder.password) return { type: 'locked', name: folder.name };
+            if (folder.password && !bypassFolderPasswords) return { type: 'locked', name: folder.name };
             current = folder;
             trail.push(name);
             continue;
@@ -414,7 +418,7 @@ async function resolvePath(c, db, userId, segments) {
         return { type: 'missing', parent: current, name, trail, parentMissing: true };
     }
 
-    const mount = await getMountState(db, current.id, userId, config, c.env);
+    const mount = await getMountState(db, current.id, userId, config, c.env, { allowHiddenMounts });
     if (mount?.forbidden) {
         return { type: mount.forbidden === 'hidden' ? 'hidden' : 'foreignMount', name: current.name };
     }
@@ -423,9 +427,10 @@ async function resolvePath(c, db, userId, segments) {
 
 async function listChildren(c, db, folderId, userId) {
     const config = c.get('config') || {};
+    const allowHiddenMounts = hasUserPermission(c.get('davUser'), 'viewHidden');
     const folder = await db.get('SELECT id FROM folders WHERE id = ? AND user_id = ?', [folderId, userId]);
     if (folder) {
-        const mount = await syncOwnedWebDAVFolder(db, folder, userId, config, c.env);
+        const mount = await syncOwnedWebDAVFolder(db, folder, userId, config, c.env, allowHiddenMounts);
         if (mount?.forbidden) return { folders: [], files: [] };
     }
     const children = await db.all(
@@ -433,10 +438,10 @@ async function listChildren(c, db, folderId, userId) {
          WHERE parent_id = ? AND user_id = ? AND is_deleted = 0 AND deleted_at IS NULL ORDER BY name ASC`,
         [folderId, userId]
     );
-    const parentMount = await getMountState(db, folderId, userId, config, c.env);
+    const parentMount = await getMountState(db, folderId, userId, config, c.env, { allowHiddenMounts });
     const folders = [];
     for (const child of children) {
-        const mount = await getMountState(db, child.id, userId, config, c.env);
+        const mount = await getMountState(db, child.id, userId, config, c.env, { allowHiddenMounts });
         if (mount?.forbidden === 'hidden') continue;
         folders.push(child);
     }
@@ -492,6 +497,8 @@ export function createWebDavHandler({ rateLimit, clientIp }) {
         const method = c.req.method.toUpperCase();
 
         if (method === 'OPTIONS') {
+            // Keep OPTIONS unauthenticated for DAV-client compatibility. Actual access is guarded
+            // below on every method that reads or mutates a resource.
             return new Response(null, {
                 status: 200,
                 headers: {
@@ -500,6 +507,9 @@ export function createWebDavHandler({ rateLimit, clientIp }) {
                     'MS-Author-Via': 'DAV'
                 }
             });
+        }
+        if (!['GET', 'HEAD', 'PROPFIND', 'PUT', 'DELETE', 'MKCOL', 'MOVE', 'COPY'].includes(method)) {
+            return davError(405, 'Method Not Allowed', { 'Allow': 'OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, MKCOL, MOVE, COPY' });
         }
 
         const ip = clientIp(c);
@@ -511,6 +521,27 @@ export function createWebDavHandler({ rateLimit, clientIp }) {
             return davError(401, 'Unauthorized', { 'WWW-Authenticate': 'Basic realm="WebDisk"' });
         }
         c.set('davUser', user);
+        const allowHiddenMounts = hasUserPermission(user, 'viewHidden');
+
+        if (['GET', 'HEAD', 'PROPFIND'].includes(method) && !hasUserPermission(user, 'webdavRead')) {
+            return davError(403, '当前账号没有 WebDAV 读取权限');
+        }
+        if (['PUT', 'DELETE', 'MKCOL', 'MOVE', 'COPY'].includes(method)
+            && !hasUserPermission(user, 'webdavManage')) {
+            return davError(403, '当前账号没有 WebDAV 管理权限');
+        }
+        if (['PUT', 'MKCOL'].includes(method) && !hasUserPermission(user, 'write')) {
+            return davError(403, '当前账号没有写入权限');
+        }
+        if (method === 'DELETE' && !hasUserPermission(user, 'delete')) {
+            return davError(403, '当前账号没有删除权限');
+        }
+        if (method === 'MOVE' && !hasUserPermission(user, 'move') && !hasUserPermission(user, 'rename')) {
+            return davError(403, '当前账号没有移动或重命名权限');
+        }
+        if (method === 'COPY' && !hasUserPermission(user, 'copy')) {
+            return davError(403, '当前账号没有复制权限');
+        }
 
         const db = c.get('db');
         const url = new URL(c.req.url);
@@ -524,6 +555,12 @@ export function createWebDavHandler({ rateLimit, clientIp }) {
         if (resolved.type === 'hidden') return davError(404, 'Not Found');
         if (resolved.type === 'foreignMount') return davError(403, '挂载目录不可用或路径无效');
         if (resolved.type === 'locked') return davError(403, `目录 "${resolved.name}" 已加密，无法通过 WebDAV 访问`);
+        if (!hasUserPermission(user, 'passwordBypass')
+            && ['DELETE', 'MOVE'].includes(method)
+            && resolved.type === 'folder'
+            && await data.findLockedDescendantName(db, [resolved.folder.id], user.id)) {
+            return davError(403, '目录中包含受密码保护的内容，无法通过 WebDAV 修改');
+        }
 
         // ---------------------------------------------------------------- PROPFIND
         if (method === 'PROPFIND') {
@@ -615,7 +652,7 @@ export function createWebDavHandler({ rateLimit, clientIp }) {
             const parent = resolved.parent;
             if (!parent) return davError(409, 'Conflict');
             const config = c.get('config') || {};
-            const mount = await getMountState(db, parent.id, user.id, config, c.env);
+            const mount = await getMountState(db, parent.id, user.id, config, c.env, { allowHiddenMounts });
             if (mount?.forbidden) return davError(mount.forbidden === 'hidden' ? 404 : 403, '目标挂载目录不可访问');
             if (mount && !mount.isWebDAV) return davError(403, '当前挂载源不支持通过 WebDAV 写入');
 
@@ -703,8 +740,8 @@ export function createWebDavHandler({ rateLimit, clientIp }) {
             try {
                 const config = c.get('config') || {};
                 const mount = resolved.type === 'file'
-                    ? await getMountState(db, resolved.parent.id, user.id, config, c.env)
-                    : await getMountState(db, resolved.folder.id, user.id, config, c.env);
+                    ? await getMountState(db, resolved.parent.id, user.id, config, c.env, { allowHiddenMounts })
+                    : await getMountState(db, resolved.folder.id, user.id, config, c.env, { allowHiddenMounts });
                 if (mount?.forbidden) return davError(mount.forbidden === 'hidden' ? 404 : 403, '挂载目录不可访问');
                 if (mount?.isMountRoot) return davError(403, '不能删除全局挂载入口');
                 if (mount?.isWebDAV) {
@@ -720,9 +757,9 @@ export function createWebDavHandler({ rateLimit, clientIp }) {
                         await purgeRemoteMirrors(c, mount.source.id, [], [remotePath]);
                     }
                 } else if (resolved.type === 'file') {
-                    await data.softDeleteItems(db, [resolved.file.message_id], [], user.id);
+                    await data.softDeleteItems(db, [resolved.file.message_id], [], user.id, { allowLocked: hasUserPermission(user, 'passwordBypass'), allowHiddenMounts });
                 } else {
-                    await data.softDeleteItems(db, [], [resolved.folder.id], user.id);
+                    await data.softDeleteItems(db, [], [resolved.folder.id], user.id, { allowLocked: hasUserPermission(user, 'passwordBypass'), allowHiddenMounts });
                 }
                 return new Response(null, { status: 204 });
             } catch (e) {
@@ -740,7 +777,7 @@ export function createWebDavHandler({ rateLimit, clientIp }) {
             if (data.sanitizeName(resolved.name) !== resolved.name) return davError(400, '目录名包含不支持的字符');
             try {
                 const config = c.get('config') || {};
-                const mount = await getMountState(db, resolved.parent.id, user.id, config, c.env);
+                const mount = await getMountState(db, resolved.parent.id, user.id, config, c.env, { allowHiddenMounts });
                 if (mount?.forbidden) return davError(mount.forbidden === 'hidden' ? 404 : 403, '目标挂载目录不可访问');
                 if (mount?.isWebDAV) {
                     const remotePath = joinMountedPath(mount.path, resolved.name);
@@ -780,6 +817,17 @@ export function createWebDavHandler({ rateLimit, clientIp }) {
             const destParent = dest.type === 'folder' ? dest.folder : dest.parent;
             if (!destParent) return davError(409, 'Conflict');
             if (dest.type !== 'missing' && !overwrite) return davError(412, 'Precondition Failed');
+            if (dest.type !== 'missing' && overwrite && !hasUserPermission(user, 'delete')) {
+                return davError(403, '覆盖现有项目需要删除权限');
+            }
+            if (method === 'MOVE') {
+                const sourceParentId = resolved.type === 'file' ? resolved.parent?.id : resolved.folder.parent_id;
+                const isRename = String(sourceParentId) === String(destParent.id);
+                const permission = isRename ? 'rename' : 'move';
+                if (!hasUserPermission(user, permission)) {
+                    return davError(403, isRename ? '当前账号没有重命名权限' : '当前账号没有移动权限');
+                }
+            }
             // 不能用文件覆盖目录，也不能用目录覆盖文件
             if ((dest.type === 'folder' && resolved.type === 'file') || (dest.type === 'file' && resolved.type === 'folder')) {
                 return davError(409, '源与目标的资源类型不一致');
@@ -792,11 +840,11 @@ export function createWebDavHandler({ rateLimit, clientIp }) {
 
                 const config = c.get('config') || {};
                 const sourceMount = resolved.type === 'file'
-                    ? await getMountState(db, resolved.parent.id, user.id, config, c.env)
-                    : await getMountState(db, resolved.folder.id, user.id, config, c.env);
+                    ? await getMountState(db, resolved.parent.id, user.id, config, c.env, { allowHiddenMounts })
+                    : await getMountState(db, resolved.folder.id, user.id, config, c.env, { allowHiddenMounts });
                 const targetMount = dest.type === 'folder'
-                    ? await getMountState(db, dest.folder.id, user.id, config, c.env)
-                    : await getMountState(db, destParent.id, user.id, config, c.env);
+                    ? await getMountState(db, dest.folder.id, user.id, config, c.env, { allowHiddenMounts })
+                    : await getMountState(db, destParent.id, user.id, config, c.env, { allowHiddenMounts });
                 if ((resolved.type === 'folder' && sourceMount?.isMountRoot)
                     || (dest.type === 'folder' && targetMount?.isMountRoot)) {
                     return davError(403, '不能移动或覆盖全局挂载入口');
@@ -863,9 +911,9 @@ export function createWebDavHandler({ rateLimit, clientIp }) {
                     // 覆盖：先把目标位置已有的同名资源移入回收站。
                     // 目录名有唯一约束，软删除后必须改名，否则源目录无法占用同名。
                     if (dest.type === 'file') {
-                        await data.softDeleteItems(db, [dest.file.message_id], [], user.id);
+                        await data.softDeleteItems(db, [dest.file.message_id], [], user.id, { allowLocked: hasUserPermission(user, 'passwordBypass'), allowHiddenMounts });
                     } else if (dest.type === 'folder') {
-                        await data.softDeleteItems(db, [], [dest.folder.id], user.id);
+                        await data.softDeleteItems(db, [], [dest.folder.id], user.id, { allowLocked: hasUserPermission(user, 'passwordBypass'), allowHiddenMounts });
                         await db.run(
                             `UPDATE folders SET name = ? WHERE id = ? AND user_id = ?`,
                             [`${dest.folder.name}_deleted_${Date.now()}`, dest.folder.id, user.id]
@@ -892,8 +940,8 @@ export function createWebDavHandler({ rateLimit, clientIp }) {
 
             // COPY：挂载 WebDAV 之间支持远端复制，目录复制仍返回 501。
             if (resolved.type === 'folder') return davError(501, 'Not Implemented');
-            const sourceMount = await getMountState(db, resolved.parent.id, user.id, c.get('config') || {}, c.env);
-            const copyTargetMount = await getMountState(db, destParent.id, user.id, c.get('config') || {}, c.env);
+            const sourceMount = await getMountState(db, resolved.parent.id, user.id, c.get('config') || {}, c.env, { allowHiddenMounts });
+            const copyTargetMount = await getMountState(db, destParent.id, user.id, c.get('config') || {}, c.env, { allowHiddenMounts });
             if (sourceMount?.isWebDAV || copyTargetMount?.isWebDAV) {
                 if (!sourceMount?.isWebDAV || !copyTargetMount?.isWebDAV
                     || String(sourceMount.source.id) !== String(copyTargetMount.source.id)
@@ -943,7 +991,7 @@ export function createWebDavHandler({ rateLimit, clientIp }) {
             }
 
             try {
-                if (dest.type === 'file') await data.softDeleteItems(db, [dest.file.message_id], [], user.id);
+                if (dest.type === 'file') await data.softDeleteItems(db, [dest.file.message_id], [], user.id, { allowLocked: hasUserPermission(user, 'passwordBypass'), allowHiddenMounts });
                 const sourceStorage = storageFor(c, source);
                 const targetStorage = c.get('storage');
                 if (!sourceStorage || !targetStorage) return davError(500, 'Storage Not Configured');

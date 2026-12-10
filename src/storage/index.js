@@ -182,10 +182,14 @@ export function resolveStorageForFile(file, config, env = {}, fallback = null) {
 
     const sourceId = file && file.storage_id;
     if (sourceId) {
+        const source = findStorage(config, sourceId);
+        if (source?.enabled === false) {
+            throw new Error(`存储源「${source.name || source.id}」已停用。`);
+        }
         try {
             return getStorageById(sourceId, config, env);
         } catch (e) {
-            // 源被删除/停用：仍按 storage_type 模式尝试（老配置切换后端时会发生）
+            // 源配置被删除或无法初始化时，旧文件仍可按 storage_type 模式尝试回退。
             console.warn(`无法为文件 ${file.message_id || ''} 初始化存储源 ${sourceId}，尝试按存储类型回退:`, e.message);
         }
     }
@@ -219,8 +223,11 @@ export function resolveStorageForFile(file, config, env = {}, fallback = null) {
  */
 export function resolveStorageIdForFolder(folder, config = {}) {
     let node = folder;
-    let guard = 0;
-    while (node && guard++ < 64) {
+    const visited = new Set();
+    while (node) {
+        const key = node.id == null ? node : `id:${node.id}`;
+        if (visited.has(key)) break;
+        visited.add(key);
         if (node.storage_id) return node.storage_id;
         node = node.parent || null;
     }
@@ -233,8 +240,11 @@ export function resolveStorageIdForFolder(folder, config = {}) {
  */
 export async function lookupFolderStorageId(db, folderId, config = {}) {
     let current = folderId;
-    let guard = 0;
-    while (current != null && guard++ < 64) {
+    const visited = new Set();
+    while (current != null) {
+        const key = String(current);
+        if (visited.has(key)) break;
+        visited.add(key);
         const row = await db.get('SELECT id, parent_id, storage_id, mount_source_id FROM folders WHERE id = ?', [current]);
         if (!row) break;
         if (row.mount_source_id) return row.mount_source_id;

@@ -239,26 +239,59 @@
         }
     }
 
-    // 这个源在文件管理器里挂在哪些目录下
+    // 只显示配置的挂载根；自动生成的用户别名不会计入挂载点数量。
     function renderSourceMounts(s) {
         const mounts = s.mounts || [];
         if (mounts.length === 0) {
             return '<br><span style="font-size:0.75rem;color:#999;">未挂载目录（只作默认源用）</span>';
         }
-        return mounts.map(m => `<br><span style="font-size:0.75rem;color:#0a7;">
-            <i class="fas fa-folder"></i> ${esc(m.name)}
-            <span style="color:#999;">→ ${esc(m.path)}</span>
-        </span>`).join('');
+        const duplicateWarning = mounts.length > 1
+            ? `<br><span style="font-size:0.75rem;color:#b45309;">检测到旧数据中有 ${mounts.length} 个配置挂载根（不含用户别名）；请管理员逐个解除多余挂载，系统不会自动删除。</span>`
+            : '';
+        return duplicateWarning + mounts.map(m => {
+            const owner = m.ownerName ? ` · 所属管理员：${esc(m.ownerName)}` : '';
+            const renameControl = m.ownedByCurrentUser
+                ? `<button type="button" class="btn btn-sm" data-mount-rename="${esc(m.id)}" data-mount-name="${esc(m.name)}"
+                    style="padding:1px 5px;font-size:0.7rem;margin-left:4px;">改名</button>`
+                : '';
+            const unmountControl = `<button type="button" class="btn btn-sm" data-mount-unmount="${esc(m.id)}" data-mount-name="${esc(m.name)}"
+                style="padding:1px 5px;font-size:0.7rem;margin-left:3px;">解除</button>`;
+            const controls = renameControl + unmountControl;
+            return `<br><span style="font-size:0.75rem;color:#0a7;">
+                <i class="fas fa-folder"></i> ${esc(m.name)}
+                <span style="color:#999;">→ ${esc(m.path)}</span>${owner}
+                ${controls}
+            </span>`;
+        }).join('');
     }
 
-    // 每个源的「记录占用」：实时统计，只算未删除且不在回收站的文件
-    // （版本历史与回收站不计入，所以这里不叫「已用空间」）
+    function sourceContentCounts(source) {
+        const value = source?.contents || {};
+        return {
+            files: Math.max(0, Number(value.files) || 0),
+            folders: Math.max(0, Number(value.folders) || 0),
+            mounts: Math.max(0, Number(value.mounts) || 0, Number(source?.mounts?.length) || 0),
+            versions: Math.max(0, Number(value.versions) || 0)
+        };
+    }
+
+    function hasSourceContent(counts) {
+        return counts.files > 0 || counts.folders > 0 || counts.mounts > 0 || counts.versions > 0;
+    }
+
+    function sourceContentSummary(counts) {
+        return `${counts.files} 个文件、${counts.folders} 个目录、${counts.mounts} 个配置挂载点和 ${counts.versions} 个私有版本`;
+    }
+
+    // 每个源的「记录占用」与操作影响：记录占用只统计当前文件，不含历史版本和回收站。
     function renderSourceUsage(s) {
         const usage = s.usage || { bytes: 0, files: 0, percent: null };
+        const counts = sourceContentCounts(s);
+        const impact = `<div style="font-size:0.72rem;color:#666;">索引检查：${counts.files} 个文件 · ${counts.folders} 个目录 · ${counts.mounts} 个挂载点</div>`;
         const used = formatSize(usage.bytes || 0);
         if (!s.quotaBytes) {
             return `<div>${used}</div>
-                <div style="font-size:0.75rem;color:#999;">${usage.files || 0} 个文件 · 不限容量</div>`;
+                <div style="font-size:0.75rem;color:#999;">${usage.files || 0} 个文件 · 不限容量</div>${impact}`;
         }
         const percent = usage.percent == null ? 0 : usage.percent;
         const shown = Math.min(100, Math.max(0, percent));
@@ -268,7 +301,7 @@
                 <div style="height:100%;width:${shown.toFixed(1)}%;background:${color};"></div>
             </div>
             <div style="font-size:0.75rem;color:${percent > 95 ? '#dc3545' : '#999'};">
-                ${percent.toFixed(1)}% · ${usage.files || 0} 个文件</div>`;
+                ${percent.toFixed(1)}% · ${usage.files || 0} 个文件</div>${impact}`;
     }
 
     function onNewStorageTypeChange() {
@@ -305,6 +338,7 @@
     // ---------------------------------------------------------------------
     const STORAGE_QUOTA_GB_BYTES = 1024 ** 3;
     let editingStorageId = '';
+    let editingStorageMount = null;
 
     function formatQuotaInputGb(quotaBytes) {
         const bytes = Number(quotaBytes);
@@ -323,18 +357,37 @@
         setStorageField('newStorageType', source ? source.type : 'webdav');
         setStorageField('newStorageName', source ? source.name : '');
         setStorageField('newStorageQuota', source ? formatQuotaInputGb(source.quotaBytes) : '');
-        // 挂载目录只在新增时可填
-        setStorageField('newStorageMountName', '');
+        // 单个挂载入口可随源配置一起改名；多个入口则通过列表中的独立按钮逐个修改。
+        const mounts = Array.isArray(source?.mounts) ? source.mounts : [];
+        editingStorageMount = source && mounts.length === 1 && mounts[0].ownedByCurrentUser
+            ? { id: mounts[0].id, name: mounts[0].name }
+            : null;
+        setStorageField('newStorageMountName', editingStorageMount?.name || '');
         setStorageField('newStorageMountPath', '/');
         const mountNameEl = document.getElementById('newStorageMountName');
         if (mountNameEl) {
-            mountNameEl.disabled = !!source;
+            mountNameEl.disabled = !!source && !editingStorageMount;
             mountNameEl.placeholder = source
-                ? '编辑时可改；要加目录请用下面的「挂到已有目录」'
+                ? editingStorageMount ? '修改后点击「保存修改」同步更新目录名称' : '请在存储源列表中选择要改名的目录'
                 : '例如：家里 NAS（留空则不建目录）';
         }
         const mountPathEl = document.getElementById('newStorageMountPath');
-        if (mountPathEl) mountPathEl.disabled = !!source;
+        if (mountPathEl) {
+            mountPathEl.disabled = !!source;
+            mountPathEl.placeholder = source ? '仅新增时填写远端路径' : '/';
+        }
+        const mountHelp = document.getElementById('newStorageMountHelp');
+        if (mountHelp) {
+            mountHelp.textContent = !source
+                ? '填写「挂载目录名称」会在你的根目录下创建同名文件夹并挂载到此源；之后可直接往该文件夹上传。留空则此源只作为默认源，不创建目录。'
+                : editingStorageMount
+                    ? '修改后保存存储源时，会同步重命名此挂载入口及其他用户的别名；远端路径和文件不会改变。'
+                    : mounts.length > 1
+                        ? '检测到此源存在多个配置挂载根（自动生成的用户别名不计入）；这是旧数据重复挂载。请使用存储源列表中的「解除」按钮逐个处理，系统不会静默删除。'
+                        : mounts.length === 1
+                            ? `此挂载根属于「${mounts[0].ownerName || '其他管理员'}」；改名仅由所属管理员执行，管理员均可解除。`
+                            : '此源当前没有挂载入口。编辑配置不会自动创建目录；要新增挂载，请使用下方目录挂载功能。';
+        }
         const cfg = (source && source.config) || {};
         setStorageField('newStorageWebdavEndpoint', cfg.endpoint);
         setStorageField('newStorageWebdavUser', cfg.username);
@@ -396,7 +449,15 @@
         const mountPath = document.getElementById('newStorageMountPath')?.value?.trim() || '/';
         const payload = { type, name, config: collectNewStorageConfig(type), quotaBytes };
         if (editingStorageId) payload.id = editingStorageId;
-        // 新增时才建挂载目录；编辑时不动已有目录
+        // 编辑时对唯一挂载入口改名；多个入口由列表里的独立按钮逐个修改。
+        if (editingStorageId && editingStorageMount) {
+            if (!mountName) return showMsg('挂载目录名称不能为空', 'error');
+            if (mountName !== editingStorageMount.name) {
+                payload.mountFolderId = Number(editingStorageMount.id);
+                payload.mountFolderName = mountName;
+            }
+        }
+        // 新增时才建挂载目录。
         if (!editingStorageId && mountName) {
             payload.mountFolder = mountName;
             payload.mountPath = mountPath;
@@ -406,8 +467,9 @@
             const res = await axios.post('/api/admin/storages', payload);
             const isEdit = !!editingStorageId;
             const madeMount = res.data && res.data.mountFolder;
+            const renamedMount = res.data && res.data.renamedMount;
             showMsg(isEdit
-                ? `已保存${name ? '「' + name + '」' : ''}`
+                ? `已保存${name ? '「' + name + '」' : ''}${renamedMount ? `；挂载目录已改为「${renamedMount.name}」` : ''}`
                 : madeMount
                     ? `已添加存储源${name ? '「' + name + '」' : ''}，并建好挂载目录「${madeMount.name}」`
                     : `已添加存储源${name ? '「' + name + '」' : ''}`);
@@ -455,11 +517,46 @@
         }
     }
 
+    function forceStorageWarning(operation, counts, sourceName = '该存储源') {
+        const summary = sourceContentSummary(counts);
+        if (operation === 'disable') {
+            return `${sourceName}当前关联 ${summary}。强制停用只会停用源配置；数据、文件记录与挂载设置全部保留，但停用期间无法访问，重新启用后可恢复。是否强制停用？`;
+        }
+        return `${sourceName}当前关联 ${summary}。强制删除会清理本地索引、相关分享和私有版本对象并解除挂载，但不会删除远端实时文件；之后可重新添加源并扫描导入。确定强制删除？`;
+    }
+
+    function needsForceConfirmation(error) {
+        return error?.response?.status === 409 && error.response.data?.requiresForce === true;
+    }
+
     async function toggleStorageSource(id, enabled) {
+        const source = storageSources.find(item => item.id === id);
+        const counts = sourceContentCounts(source);
+        const hasData = hasSourceContent(counts);
+        let force = !enabled && hasData;
+        if (!enabled) {
+            const prompt = hasData
+                ? forceStorageWarning('disable', counts, `「${source?.name || id}」`)
+                : `停用「${source?.name || id}」后，其挂载暂时无法访问；数据与挂载设置会保留，重新启用后可恢复。确定停用吗？`;
+            if (!confirm(prompt)) return;
+        }
         try {
-            await axios.post('/api/admin/storages/update', { id, enabled });
-            showMsg(enabled ? '已启用该存储源' : '已停用该存储源');
+            let res;
+            try {
+                res = await axios.post('/api/admin/storages/update', { id, enabled, ...(force ? { force: true } : {}) });
+            } catch (e) {
+                if (!enabled && !force && needsForceConfirmation(e)) {
+                    const serverCounts = sourceContentCounts({ contents: e.response.data.contents });
+                    if (!confirm(forceStorageWarning('disable', serverCounts, `「${source?.name || id}」`))) return;
+                    force = true;
+                    res = await axios.post('/api/admin/storages/update', { id, enabled, force: true });
+                } else {
+                    throw e;
+                }
+            }
+            showMsg(enabled ? '已启用该存储源' : '已停用该存储源；数据与挂载保留，重新启用后可恢复');
             await loadStorageSources();
+            return res;
         } catch (e) {
             showMsg(e.response?.data?.message || e.message, 'error');
         }
@@ -476,22 +573,71 @@
     }
 
     async function deleteStorageSource(id) {
-        if (!confirm('删除这个存储源？该源上不能还有文件或目录。')) return;
+        const source = storageSources.find(item => item.id === id);
+        const counts = sourceContentCounts(source);
+        let force = hasSourceContent(counts);
+        const prompt = force
+            ? forceStorageWarning('delete', counts, `「${source?.name || id}」`)
+            : `删除「${source?.name || id}」的配置？这会解除挂载并清理本地索引、相关分享和私有版本对象，但不会删除远端实时文件；之后可重新添加源并扫描导入。`;
+        if (!confirm(prompt)) return;
+        const url = `/api/admin/storages/${encodeURIComponent(id)}`;
         try {
-            await axios.delete(`/api/admin/storages/${encodeURIComponent(id)}`);
-            showMsg('已删除');
+            let res;
+            try {
+                res = await axios.delete(force ? `${url}?force=true` : url);
+            } catch (e) {
+                if (!force && needsForceConfirmation(e)) {
+                    const serverCounts = sourceContentCounts({ contents: e.response.data.contents });
+                    if (!confirm(forceStorageWarning('delete', serverCounts, `「${source?.name || id}」`))) return;
+                    force = true;
+                    res = await axios.delete(`${url}?force=true`);
+                } else {
+                    throw e;
+                }
+            }
+            const removed = res.data?.removedMounts || [];
+            const unmounted = res.data?.unmountedMounts || [];
+            const purged = res.data?.purged || {};
+            showMsg(`已删除存储源；清理 ${purged.files || 0} 个文件索引和 ${purged.versions || 0} 个私有版本${removed.length ? `；移除挂载目录：${removed.join('、')}` : ''}${unmounted.length ? `；保留空目录：${unmounted.join('、')}` : ''}；远端实时文件保留`);
             await loadStorageSources();
         } catch (e) {
             showMsg(e.response?.data?.message || e.message, 'error');
         }
     }
 
+    async function renameMountedFolder(folderId, currentName) {
+        const requestedName = window.prompt('输入新的挂载目录名称', currentName || '');
+        if (requestedName === null) return;
+        const name = requestedName.trim();
+        if (!name) return showMsg('挂载目录名称不能为空', 'error');
+        try {
+            await axios.post('/api/admin/mount/rename', { folderId: Number(folderId), name });
+            showMsg(`已将挂载目录改名为「${name}」`);
+            await loadStorageSources();
+        } catch (e) {
+            showMsg('改名失败: ' + (e.response?.data?.message || e.message), 'error');
+        }
+    }
+
+    async function unmountSourceFolder(folderId, name) {
+        if (!confirm(`解除「${name || '该挂载目录'}」会清理本地镜像、相关分享和私有版本对象，但保留远端实时文件。自动创建的目录会按原规则移除，手动目录会保留为空目录。确定继续？`)) return;
+        try {
+            await axios.post('/api/admin/mount', { folderId: Number(folderId), unmount: true });
+            showMsg(`已解除挂载「${name || ''}」；远端实时文件保留`);
+            await loadStorageSources();
+        } catch (e) {
+            showMsg('解除失败: ' + (e.response?.data?.message || e.message), 'error');
+        }
+    }
+
     // 点击源列表里的操作按钮（表格是动态渲染的，用委托）
     document.addEventListener('click', (e) => {
         const target = e.target instanceof Element
-            ? e.target.closest('[data-storage-default],[data-storage-toggle],[data-storage-delete],[data-storage-edit],[data-storage-test]')
+            ? e.target.closest('[data-storage-default],[data-storage-toggle],[data-storage-delete],[data-storage-edit],[data-storage-test],[data-mount-rename],[data-mount-unmount]')
             : null;
         if (!target) return;
+        if (target.dataset.mountRename) return renameMountedFolder(target.dataset.mountRename, target.dataset.mountName);
+        if (target.dataset.mountUnmount) return unmountSourceFolder(target.dataset.mountUnmount, target.dataset.mountName);
         if (target.dataset.storageDefault) return setDefaultStorageSource(target.dataset.storageDefault);
         if (target.dataset.storageEdit) return editStorageSource(target.dataset.storageEdit);
         if (target.dataset.storageTest) return testStorageSource(target.dataset.storageTest);
