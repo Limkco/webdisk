@@ -36,6 +36,7 @@ export default class Database {
                 share_token TEXT,
                 share_expires_at INTEGER,
                 share_password TEXT,
+                remote_sync_token TEXT,
                 created_at INTEGER DEFAULT (strftime('%s', 'now') * 1000),
                 UNIQUE(name, parent_id, user_id)
             );
@@ -55,6 +56,7 @@ export default class Database {
                 folder_id INTEGER,
                 user_id INTEGER NOT NULL,
                 storage_type TEXT,
+                remote_sync_token TEXT,
                 is_deleted INTEGER DEFAULT 0,
                 deleted_at INTEGER,
                 share_token TEXT,
@@ -126,6 +128,29 @@ export default class Database {
                 hidden_by INTEGER NOT NULL,
                 created_at INTEGER NOT NULL,
                 PRIMARY KEY(mount_folder_id, user_id)
+            );
+        `);
+        await this.run(`
+            CREATE TABLE IF NOT EXISTS mounted_folder_sync_state (
+                user_id INTEGER NOT NULL,
+                folder_id INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'idle',
+                active_token TEXT,
+                completed_token TEXT,
+                started_at INTEGER,
+                completed_at INTEGER,
+                PRIMARY KEY(user_id, folder_id)
+            );
+        `);
+        await this.run(`
+            CREATE TABLE IF NOT EXISTS mounted_folder_sync_snapshots (
+                user_id INTEGER NOT NULL,
+                folder_id INTEGER NOT NULL,
+                sync_token TEXT NOT NULL,
+                folders_json TEXT NOT NULL,
+                files_json TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY(user_id, folder_id, sync_token)
             );
         `);
         // Reserve one canonical mount root per source. User aliases remain separate rows in folders
@@ -209,7 +234,9 @@ export default class Database {
             // 多存储源：记录对象/目录实际所属的源（id 见 config.storages[].id）。
             // 老数据为 NULL，读取时回落到 storage_type 或默认源。
             ['files', 'storage_id', 'TEXT'],
+            ['files', 'remote_sync_token', 'TEXT'],
             ['folders', 'storage_id', 'TEXT'],
+            ['folders', 'remote_sync_token', 'TEXT'],
             ['file_versions', 'storage_id', 'TEXT'],
             // 挂载点：这个目录本身不在存储后端里，内容是某个源上某个路径的映射
             ['folders', 'mount_source_id', 'TEXT'],

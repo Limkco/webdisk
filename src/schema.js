@@ -28,6 +28,7 @@ export const initSQL = `
         share_token TEXT,
         share_expires_at INTEGER,
         share_password TEXT,
+        remote_sync_token TEXT,
         
         FOREIGN KEY(parent_id) REFERENCES folders(id),
         FOREIGN KEY(user_id) REFERENCES users(id),
@@ -46,6 +47,7 @@ export const initSQL = `
         folder_id INTEGER,
         user_id INTEGER NOT NULL,
         storage_type TEXT,           -- 存储类型标记 (如 imported)
+        remote_sync_token TEXT,
         
         -- 新增字段：回收站逻辑
         is_deleted INTEGER DEFAULT 0,
@@ -67,6 +69,27 @@ export const initSQL = `
         token TEXT UNIQUE NOT NULL,
         expires_at INTEGER NOT NULL,
         FOREIGN KEY(user_id) REFERENCES users(id)
+    );
+
+    CREATE TABLE IF NOT EXISTS mounted_folder_sync_state (
+        user_id INTEGER NOT NULL,
+        folder_id INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'idle',
+        active_token TEXT,
+        completed_token TEXT,
+        started_at INTEGER,
+        completed_at INTEGER,
+        PRIMARY KEY(user_id, folder_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS mounted_folder_sync_snapshots (
+        user_id INTEGER NOT NULL,
+        folder_id INTEGER NOT NULL,
+        sync_token TEXT NOT NULL,
+        folders_json TEXT NOT NULL,
+        files_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY(user_id, folder_id, sync_token)
     );
     
     -- 索引优化

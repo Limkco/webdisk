@@ -47,7 +47,7 @@ test('large mounted WebDAV listings sync with bounded database statements and st
     t.after(() => { app.d1.prepare = originalPrepare; });
     const propfindsBeforeBrowse = dav.requests.filter(request => request.method === 'PROPFIND').length;
 
-    const first = await app.request(folderUrl(app, created.folder.id));
+    const first = await app.request(`${folderUrl(app, created.folder.id)}?syncNow=1`);
     assert.equal(first.status, 200, await first.clone().text());
     const firstBody = await first.json();
     assert.equal(firstBody.contents.files.length, 120);
@@ -62,7 +62,7 @@ test('large mounted WebDAV listings sync with bounded database statements and st
     dav.objects.set('/library/new-item.txt', Buffer.from('new remote file'));
 
     statementCount = 0;
-    const second = await app.request(folderUrl(app, created.folder.id));
+    const second = await app.request(`${folderUrl(app, created.folder.id)}?syncNow=1`);
     assert.equal(second.status, 200, await second.clone().text());
     const secondBody = await second.json();
     assert.equal(secondBody.contents.files.length, 120);

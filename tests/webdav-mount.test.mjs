@@ -42,7 +42,7 @@ function postJson(app, path, body, init = {}) {
 }
 
 function folderUrl(app, id) {
-    return `/api/folder/${encodeURIComponent(app.encryptId(id))}`;
+    return `/api/folder/${encodeURIComponent(app.encryptId(id))}?syncNow=1`;
 }
 
 function apiPath(app, id) {

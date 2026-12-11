@@ -56,6 +56,7 @@ document.addEventListener('DOMContentLoaded', () => {
     
     // --- 变量声明 ---
     let currentFolderId = null; 
+    let folderLoadGeneration = 0;
     let currentPath = [];       
     let items = [];             
     let selectedItems = new Set(); 
@@ -682,8 +683,50 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
+    function applyFolderResponse(encryptedId, data, { pushHistory = true, clearSearch = false } = {}) {
+        items = [...data.contents.folders, ...data.contents.files];
+        currentPath = data.path;
+        currentMountRootId = data.mount?.rootFolderId || null;
+        renderBreadcrumb();
+        applySort();
+        updateFolderSelectForUpload(data.contents.folders);
+        const newUrl = `/view/${encryptedId}`;
+        if (pushHistory && window.location.pathname !== newUrl) {
+            window.history.pushState({ id: encryptedId }, '', newUrl);
+        }
+        currentFolderId = encryptedId;
+        if (clearSearch && searchInput) searchInput.value = '';
+    }
+
+    async function refreshFolderAfterBackgroundSync(encryptedId, generation) {
+        let pollDelay = 500;
+        for (let attempt = 0; attempt < 120; attempt++) {
+            await new Promise(resolve => setTimeout(resolve, pollDelay));
+            if (generation !== folderLoadGeneration || currentFolderId !== encryptedId || isTrashMode || virtualView) return;
+            try {
+                const response = await axios.get(`/api/folder/${encryptedId}?localOnly=1&t=${Date.now()}`);
+                if (generation !== folderLoadGeneration || currentFolderId !== encryptedId || isTrashMode || virtualView) return;
+                const data = response.data;
+                if (data.sync?.pending) {
+                    pollDelay = Math.min(1500, pollDelay + 250);
+                    continue;
+                }
+                if (data.sync?.failed) {
+                    console.warn('WebDAV 后台同步失败，当前继续显示本地镜像');
+                    return;
+                }
+                applyFolderResponse(encryptedId, data, { pushHistory: false });
+                return;
+            } catch (error) {
+                console.warn('读取 WebDAV 后台同步结果失败:', error);
+                return;
+            }
+        }
+    }
+
     async function loadFolder(encryptedId) {
         if (!encryptedId && !isTrashMode) return;
+        const generation = ++folderLoadGeneration;
         isTrashMode = false;
         virtualView = null;
         currentMountRootId = null;
@@ -693,24 +736,15 @@ document.addEventListener('DOMContentLoaded', () => {
         selectedItems.clear();
         updateContextMenuState(false);
         try {
-            const res = await axios.get(`/api/folder/${encryptedId}?t=${Date.now()}`);
+            const res = await axios.get(`/api/folder/${encryptedId}?t=${Date.now()}&backgroundSync=1`);
+            if (generation !== folderLoadGeneration) return;
             const data = res.data;
-            items = [...data.contents.folders, ...data.contents.files];
-            currentPath = data.path;
-            currentMountRootId = data.mount?.rootFolderId || null;
-            renderBreadcrumb();
-            
-            // 在渲染前应用排序
-            applySort();
-
-            updateFolderSelectForUpload(data.contents.folders);
-            const newUrl = `/view/${encryptedId}`;
-            if (window.location.pathname !== newUrl) {
-                window.history.pushState({ id: encryptedId }, '', newUrl);
+            applyFolderResponse(encryptedId, data, { pushHistory: true, clearSearch: true });
+            if (data.sync?.pending) {
+                void refreshFolderAfterBackgroundSync(encryptedId, generation);
             }
-            currentFolderId = encryptedId;
-            if (searchInput) searchInput.value = '';
         } catch (error) {
+            if (generation !== folderLoadGeneration) return;
             // --- 核心修复：捕获 403 锁定错误 ---
             if (error.response && error.response.status === 403 && error.response.data.error === 'LOCKED') {
                 pendingUnlockFolderId = encryptedId;
@@ -742,6 +776,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     async function loadTrash() {
+        folderLoadGeneration++;
         isTrashMode = true;
         virtualView = null;
         currentMountRootId = null;
@@ -2460,6 +2495,7 @@ document.addEventListener('keydown', (e) => {
     }
 
     async function loadVirtualView(kind, tag = null) {
+        folderLoadGeneration++;
         const view = VIRTUAL_VIEWS[kind];
         if (!view) return;
 

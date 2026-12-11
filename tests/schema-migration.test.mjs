@@ -50,12 +50,20 @@ test('旧 schema 标记不会阻止挂载别名迁移与旧 mount_shares 清理'
     await app.env.CONFIG_KV.put('schema_ready_v1', `v5:${Date.now()}`);
     assert.ok(!app.d1.query('PRAGMA table_info(folders)').some(column => column.name === 'mount_auto_created'));
 
-    // 任意一次请求都会走 ensureSchema；旧标记与当前 v8 不匹配，应当执行迁移。
+    // 任意一次请求都会走 ensureSchema；旧标记与当前 v10 不匹配，应当执行迁移。
     const response = await app.request('/api/admin/storages', { headers: { cookie: 'remember_me=test-token' } });
     assert.equal(response.status, 200, '不应因为旧 schema 结构而 500');
 
     assert.ok(app.d1.query('PRAGMA table_info(folders)').some(column => column.name === 'mount_auto_created'),
         '缺失列应被补上');
+    assert.ok(app.d1.query('PRAGMA table_info(folders)').some(column => column.name === 'remote_sync_token'),
+        '文件夹应新增远端同步快照标记');
+    assert.ok(app.d1.query('PRAGMA table_info(files)').some(column => column.name === 'remote_sync_token'),
+        '文件应新增远端同步快照标记');
+    assert.ok(app.d1.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'mounted_folder_sync_state'").length,
+        '应创建挂载目录后台同步状态表');
+    assert.ok(app.d1.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'mounted_folder_sync_snapshots'").length,
+        '应创建挂载目录已发布快照表');
     const mappings = app.d1.query(
         'SELECT user_id, alias_folder_id FROM mount_aliases WHERE mount_folder_id = ? ORDER BY user_id',
         [mountFolderId]
@@ -81,7 +89,7 @@ test('旧 schema 标记不会阻止挂载别名迁移与旧 mount_shares 清理'
     assert.equal(defaults.is_disabled, 0);
 
     const marker = await app.env.CONFIG_KV.get('schema_ready_v1');
-    assert.match(String(marker), /^v8:/, `标记应升级到 v8，实际是 ${marker}`);
+    assert.match(String(marker), /^v10:/, `标记应升级到 v10，实际是 ${marker}`);
 });
 
 test('并发首次请求共享 schema 迁移，不污染全局 console', async (t) => {

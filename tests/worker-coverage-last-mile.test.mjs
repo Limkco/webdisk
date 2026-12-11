@@ -207,7 +207,7 @@ test('new WebDAV sources roll back empty roots for invalid, reserved, remote, an
 
     const originalRun = Database.prototype.run;
     Database.prototype.run = async function (sql, params) {
-        if (String(sql).includes('INSERT INTO folders (name, parent_id, user_id, storage_id, is_deleted)')
+        if (String(sql).includes('INSERT INTO folders')
             && params?.[0] === 'Insert failure') throw new Error('simulated mount-folder insert failure');
         return originalRun.call(this, sql, params);
     };

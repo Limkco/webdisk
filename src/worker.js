@@ -755,7 +755,7 @@ const redirectToSetupIfUninstalled = async (c, next) => {
 //
 // 关键：缓存值必须带上结构版本号。以前只存一个时间戳，导致升级后再加了新列也
 // 永远不会补——老部署会直接报「no such column」。现在版本号一变就会重跑迁移。
-const SCHEMA_VERSION = '8';
+const SCHEMA_VERSION = '10';
 const schemaInitByBinding = new WeakMap();
 async function ensureSchema(c, db) {
     const binding = c.env && c.env.DB;
@@ -1871,38 +1871,72 @@ app.get('/api/folder/:encryptedId', async (c) => {
             }, 403);
         }
 
+        const localOnly = c.req.query('localOnly') === '1';
+        const syncNow = c.req.query('syncNow') === '1';
         let remoteListing = null;
-        try {
-            remoteListing = await syncMountedWebDAVFolder(c, folder);
-        } catch (e) {
-            console.error('Sync mounted WebDAV folder failed:', e);
-            return c.json({ success: false, message: `读取 WebDAV 挂载目录失败：${e.message}` }, 502);
+        let mountedSyncState = null;
+        let mountedSyncContext = null;
+        if (syncNow) {
+            try {
+                remoteListing = await syncMountedWebDAVFolder(c, folder);
+            } catch (e) {
+                console.error('Sync mounted WebDAV folder failed:', e);
+                return c.json({ success: false, message: `读取 WebDAV 挂载目录失败：${e.message}` }, 502);
+            }
+        } else {
+            try {
+                mountedSyncContext = await getWebDAVMountContext(c, db, id, user.id, c.get('config') || {});
+                if (mountedSyncContext) {
+                    if (localOnly) {
+                        mountedSyncState = await getMountedWebDAVSyncState(db, user.id, id);
+                        if (mountedSyncState.pending
+                            && mountedSyncState.startedAt < Date.now() - MOUNTED_WEBDAV_SYNC_LOCK_MS) {
+                            mountedSyncState = await scheduleMountedWebDAVFolderSync(c, folder, user.id, mountedSyncContext);
+                        }
+                    } else {
+                        mountedSyncState = await scheduleMountedWebDAVFolderSync(c, folder, user.id, mountedSyncContext);
+                    }
+                }
+            } catch (e) {
+                console.error('Start mounted WebDAV background sync failed:', e);
+                try {
+                    mountedSyncState = mountedSyncContext
+                        ? await getMountedWebDAVSyncState(db, user.id, id)
+                        : null;
+                } catch { /* keep a local-only response even if sync-state lookup failed */ }
+                if (!mountedSyncState) {
+                    mountedSyncState = { status: 'failed', pending: false, failed: true, revision: '', completedAt: 0 };
+                }
+            }
         }
 
-        const res = await data.getFolderContents(db, id, user.id, userFolderOptions(c));
+        const publishedSnapshot = mountedSyncContext && mountedSyncState?.revision
+            ? await getMountedWebDAVSyncSnapshot(db, user.id, id, mountedSyncState.revision)
+            : null;
+        let res = await data.getFolderContents(db, id, user.id, {
+            ...userFolderOptions(c),
+            includeRemoteSyncToken: !!publishedSnapshot || !!mountedSyncState?.pending
+        });
         if (remoteListing) {
-            const baseKey = toSafeStorageKey(remoteListing.path);
-            res.files = res.files.filter(file => {
-                const key = toSafeStorageKey(file.file_id || '');
-                if (!key) return true;
-                const underMount = !baseKey || key === baseKey || key.startsWith(`${baseKey}/`);
-                if (!underMount) return true;
-                const relative = baseKey ? key.slice(baseKey.length).replace(/^\/+/, '') : key;
-                if (isLegacyWebDAVObjectKey(relative)) return true;
-                return remoteListing.files.has(key);
-            });
-            res.folders = res.folders.filter(child => {
-                if (!child.storage_id || child.storage_id !== remoteListing.sourceId || !child.mount_path || child.mount_source_id) return true;
-                if (!mountPathHasChild(remoteListing.path, child.mount_path)) return true;
-                return remoteListing.folders.has(normalizeMountPath(child.mount_path));
-            });
+            res = filterMountedWebDAVContents(res, remoteListing);
+        } else if (publishedSnapshot) {
+            res = mergeMountedWebDAVSnapshot(publishedSnapshot, res, mountedSyncState.revision);
+        } else if (mountedSyncContext && mountedSyncState?.pending) {
+            res = filterUnpublishedMountedWebDAVContents(res, mountedSyncContext);
         }
+        res = stripRemoteSyncTokens(res);
+
         const path = await data.getFolderPath(db, id, user.id);
         const mountContext = await data.getMountContext(db, id, user.id);
         return c.json({
             contents: res,
             path,
-            mount: mountContext ? { rootFolderId: mountContext.aliasFolderId } : null
+            mount: mountContext ? { rootFolderId: mountContext.aliasFolderId } : null,
+            sync: mountedSyncState ? {
+                pending: mountedSyncState.pending,
+                failed: mountedSyncState.failed,
+                completedAt: mountedSyncState.completedAt
+            } : null
         });
     } catch (e) {
         console.error('Load folder failed:', e);
@@ -3472,7 +3506,228 @@ function isLegacyWebDAVObjectKey(key) {
     return /^\d+\/\d+\/[0-9a-f-]{20,}(?:\.[A-Za-z0-9]{1,10})?$/i.test(String(key || ''));
 }
 
-async function syncMountedWebDAVFolder(c, folder, userId = c.get('user').id) {
+function filterMountedWebDAVContents(contents, remoteListing, { preserveUnversioned = false } = {}) {
+    const baseKey = toSafeStorageKey(remoteListing.path);
+    contents.files = contents.files.filter(file => {
+        const key = toSafeStorageKey(file.file_id || '');
+        if (!key) return true;
+        const underMount = !baseKey || key === baseKey || key.startsWith(`${baseKey}/`);
+        if (!underMount) return true;
+        const belongsToMountedSource = file.storage_id === remoteListing.sourceId
+            || (!file.storage_id && file.storage_type === 'webdav');
+        if (!belongsToMountedSource) return true;
+        const relative = baseKey ? key.slice(baseKey.length).replace(/^\/+/, '') : key;
+        if (isLegacyWebDAVObjectKey(relative) || (preserveUnversioned && file.remote_sync_token == null)) return true;
+        return remoteListing.files.has(key);
+    });
+    contents.folders = contents.folders.filter(child => {
+        if (!child.storage_id || child.storage_id !== remoteListing.sourceId || !child.mount_path || child.mount_source_id) return true;
+        if (!mountPathHasChild(remoteListing.path, child.mount_path)) return true;
+        if (preserveUnversioned && child.remote_sync_token == null) return true;
+        return remoteListing.folders.has(normalizeMountPath(child.mount_path));
+    });
+    return contents;
+}
+
+function stripRemoteSyncTokens(contents) {
+    for (const file of contents.files || []) delete file.remote_sync_token;
+    for (const folder of contents.folders || []) delete folder.remote_sync_token;
+    return contents;
+}
+
+async function buildMountedWebDAVSyncSnapshot(c, folder, userId, remoteListing) {
+    const contents = await data.getFolderContents(c.get('db'), folder.id, userId, {
+        ...userFolderOptions(c),
+        includeRemoteSyncToken: true
+    });
+    return stripRemoteSyncTokens(filterMountedWebDAVContents(contents, remoteListing, { preserveUnversioned: true }));
+}
+
+async function getMountedWebDAVSyncSnapshot(db, userId, folderId, syncToken) {
+    if (!syncToken) return null;
+    const row = await db.get(
+        `SELECT folders_json, files_json FROM mounted_folder_sync_snapshots
+         WHERE user_id = ? AND folder_id = ? AND sync_token = ?`,
+        [userId, folderId, syncToken]
+    );
+    if (!row) return null;
+    try {
+        const folders = JSON.parse(row.folders_json);
+        const files = JSON.parse(row.files_json);
+        if (!Array.isArray(folders) || !Array.isArray(files)) return null;
+        return { folders, files };
+    } catch (error) {
+        console.error('读取挂载目录已发布快照失败:', error);
+        return null;
+    }
+}
+
+async function ensureMountedWebDAVSyncSnapshot(c, folder, userId) {
+    const db = c.get('db');
+    const state = await db.get(
+        `SELECT completed_token FROM mounted_folder_sync_state WHERE user_id = ? AND folder_id = ?`,
+        [userId, folder.id]
+    );
+    const token = state?.completed_token || `baseline-${userId}-${folder.id}`;
+    if (await getMountedWebDAVSyncSnapshot(db, userId, folder.id, token)) return token;
+
+    // Adopt the existing local mirror as the first complete snapshot before a background
+    // reconciliation is allowed to mark any rows as in-progress.
+    const contents = await data.getFolderContents(db, folder.id, userId, {
+        ...userFolderOptions(c),
+        includeRemoteSyncToken: true
+    });
+    stripRemoteSyncTokens(contents);
+    const now = Date.now();
+    await db.runBatch([
+        {
+            sql: `INSERT OR IGNORE INTO mounted_folder_sync_snapshots
+                      (user_id, folder_id, sync_token, folders_json, files_json, created_at)
+                  VALUES (?, ?, ?, ?, ?, ?)`,
+            params: [userId, folder.id, token, JSON.stringify(contents.folders), JSON.stringify(contents.files), now]
+        },
+        {
+            sql: `INSERT INTO mounted_folder_sync_state
+                      (user_id, folder_id, status, completed_token, completed_at)
+                  VALUES (?, ?, 'idle', ?, ?)
+                  ON CONFLICT(user_id, folder_id) DO UPDATE SET
+                      completed_token = COALESCE(mounted_folder_sync_state.completed_token, excluded.completed_token),
+                      completed_at = CASE WHEN mounted_folder_sync_state.completed_token IS NULL
+                                          THEN excluded.completed_at ELSE mounted_folder_sync_state.completed_at END`,
+            params: [userId, folder.id, token, now]
+        }
+    ]);
+    const publishedState = await db.get(
+        `SELECT completed_token FROM mounted_folder_sync_state WHERE user_id = ? AND folder_id = ?`,
+        [userId, folder.id]
+    );
+    return publishedState?.completed_token || token;
+}
+
+function filterUnpublishedMountedWebDAVContents(contents, context) {
+    const baseKey = toSafeStorageKey(context.path);
+    contents.files = contents.files.filter(file => {
+        const key = toSafeStorageKey(file.file_id || '');
+        if (!key) return true;
+        const underMount = !baseKey || key === baseKey || key.startsWith(`${baseKey}/`);
+        if (!underMount) return true;
+        const belongsToMountedSource = file.storage_id === context.sourceId
+            || (!file.storage_id && file.storage_type === 'webdav');
+        if (!belongsToMountedSource) return true;
+        const relative = baseKey ? key.slice(baseKey.length).replace(/^\/+/, '') : key;
+        if (isLegacyWebDAVObjectKey(relative)) return true;
+        return file.remote_sync_token == null;
+    });
+    contents.folders = contents.folders.filter(child => {
+        if (!child.storage_id || child.storage_id !== context.sourceId || !child.mount_path || child.mount_source_id) return true;
+        if (!mountPathHasChild(context.path, child.mount_path)) return true;
+        return child.remote_sync_token == null;
+    });
+    return contents;
+}
+
+function mergeMountedWebDAVSnapshot(snapshot, current, revision) {
+    const foldersById = new Map((current.folders || []).map(folder => [String(folder.id), folder]));
+    const filesById = new Map((current.files || []).map(file => [String(file.message_id || file.id), file]));
+    const includedFolders = new Set();
+    const includedFiles = new Set();
+
+    const folders = [];
+    for (const published of snapshot.folders || []) {
+        const id = String(published.id);
+        const live = foldersById.get(id);
+        if (!live) continue;
+        includedFolders.add(id);
+        folders.push(live.remote_sync_token == null || live.remote_sync_token === revision
+            ? live
+            : { ...published, encrypted_id: live.encrypted_id, is_locked: live.is_locked });
+    }
+    for (const live of current.folders || []) {
+        const id = String(live.id);
+        if (!includedFolders.has(id) && live.remote_sync_token == null) folders.push(live);
+    }
+
+    const files = [];
+    for (const published of snapshot.files || []) {
+        const id = String(published.message_id || published.id);
+        const live = filesById.get(id);
+        if (!live) continue;
+        includedFiles.add(id);
+        files.push(live.remote_sync_token == null || live.remote_sync_token === revision ? live : published);
+    }
+    for (const live of current.files || []) {
+        const id = String(live.message_id || live.id);
+        if (!includedFiles.has(id) && live.remote_sync_token == null) files.push(live);
+    }
+
+    folders.sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
+    files.sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
+    return { folders, files };
+}
+
+async function publishMountedWebDAVSyncSnapshot(db, userId, folderId, syncToken, contents) {
+    const now = Date.now();
+    const results = await db.runBatch([
+        {
+            sql: `INSERT INTO mounted_folder_sync_snapshots
+                      (user_id, folder_id, sync_token, folders_json, files_json, created_at)
+                  VALUES (?, ?, ?, ?, ?, ?)
+                  ON CONFLICT(user_id, folder_id, sync_token) DO UPDATE SET
+                      folders_json = excluded.folders_json,
+                      files_json = excluded.files_json,
+                      created_at = excluded.created_at`,
+            params: [userId, folderId, syncToken, JSON.stringify(contents.folders), JSON.stringify(contents.files), now]
+        },
+        {
+            sql: `UPDATE mounted_folder_sync_state
+                  SET status = 'complete', active_token = NULL, completed_token = ?, completed_at = ?
+                  WHERE user_id = ? AND folder_id = ? AND active_token = ?`,
+            params: [syncToken, now, userId, folderId, syncToken]
+        },
+        {
+            sql: `DELETE FROM mounted_folder_sync_snapshots
+                  WHERE user_id = ? AND folder_id = ? AND sync_token != ?
+                    AND EXISTS (
+                        SELECT 1 FROM mounted_folder_sync_state
+                        WHERE user_id = ? AND folder_id = ? AND completed_token = ?
+                    )`,
+            params: [userId, folderId, syncToken, userId, folderId, syncToken]
+        }
+    ]);
+    return Number(results?.[1]?.meta?.changes) > 0;
+}
+
+async function markMountedWebDAVSyncFailed(db, userId, folderId, syncToken) {
+    await db.run(
+        `UPDATE mounted_folder_sync_state
+         SET status = 'failed', active_token = NULL
+         WHERE user_id = ? AND folder_id = ? AND active_token = ?`,
+        [userId, folderId, syncToken]
+    );
+}
+
+async function invalidateMountedWebDAVSyncSnapshot(db, userId, folderId) {
+    await db.run(
+        `UPDATE mounted_folder_sync_state
+         SET status = 'idle', active_token = NULL, completed_token = NULL, completed_at = NULL
+         WHERE user_id = ? AND folder_id = ? AND status != 'running'`,
+        [userId, folderId]
+    );
+}
+
+async function markRemoteSyncRows(db, table, keyColumn, userId, ids, token) {
+    if (!ids.length) return;
+    const chunkSize = Math.max(1, data.SQL_CHUNK_SIZE - 2);
+    for (let i = 0; i < ids.length; i += chunkSize) {
+        const chunk = ids.slice(i, i + chunkSize);
+        await db.run(
+            `UPDATE ${table} SET remote_sync_token = ? WHERE user_id = ? AND ${keyColumn} IN (${chunk.map(() => '?').join(',')})`,
+            [token, userId, ...chunk]
+        );
+    }
+}
+
+async function syncMountedWebDAVFolder(c, folder, userId = c.get('user').id, syncToken = null) {
     const db = c.get('db');
     const config = c.get('config') || {};
     const context = await getWebDAVMountContext(c, db, folder.id, userId, config);
@@ -3481,7 +3736,26 @@ async function syncMountedWebDAVFolder(c, folder, userId = c.get('user').id) {
     const storage = getStorageById(context.sourceId, config, c.env);
     if (typeof storage.listDirectory !== 'function') return null;
     const listing = await storage.listDirectory(context.path);
+    if (syncToken) {
+        const state = await db.get(
+            'SELECT active_token FROM mounted_folder_sync_state WHERE user_id = ? AND folder_id = ?',
+            [userId, folder.id]
+        );
+        if (state?.active_token !== syncToken) return null;
+    }
     const folderPaths = new Set();
+    const folderIds = new Set();
+    const remoteFileKeys = new Set();
+    for (const remote of listing.files || []) {
+        const key = toSafeStorageKey(remote.fileId || '');
+        if (key && data.sanitizeName(remote.name)) remoteFileKeys.add(key);
+    }
+    const remoteFolderPaths = new Set();
+    for (const remote of listing.folders || []) {
+        const name = data.sanitizeName(remote.name);
+        const path = name ? normalizeMountPath(remote.path || joinMountedPath(context.path, remote.name)) : null;
+        if (path) remoteFolderPaths.add(path);
+    }
     const now = Date.now();
     const mountedFolderCache = new Map();
     const getCachedMountedContext = (folderId) => {
@@ -3491,6 +3765,43 @@ async function syncMountedWebDAVFolder(c, folder, userId = c.get('user').id) {
         }
         return mountedFolderCache.get(key);
     };
+
+    if (syncToken) {
+        const pendingToken = `pending:${syncToken}`;
+        const baseKey = toSafeStorageKey(context.path);
+        const existingFiles = await db.all(
+            `SELECT ${data.SAFE_SELECT_MESSAGE_ID}, file_id FROM files
+             WHERE folder_id = ? AND user_id = ?
+               AND (storage_id = ? OR (storage_id IS NULL AND storage_type = 'webdav'))`,
+            [folder.id, userId, context.sourceId]
+        );
+        const staleFileIds = [];
+        const currentFileIds = [];
+        for (const file of existingFiles) {
+            const key = toSafeStorageKey(file.file_id || '');
+            const underMount = !!key && (!baseKey || key === baseKey || key.startsWith(`${baseKey}/`));
+            if (!underMount) continue;
+            (remoteFileKeys.has(key) ? currentFileIds : staleFileIds).push(file.message_id);
+        }
+        await markRemoteSyncRows(db, 'files', 'message_id', userId, staleFileIds, pendingToken);
+        await markRemoteSyncRows(db, 'files', 'message_id', userId, currentFileIds, syncToken);
+
+        const existingFolders = await db.all(
+            `SELECT id, mount_path FROM folders
+             WHERE parent_id = ? AND user_id = ? AND storage_id = ? AND mount_source_id IS NULL
+               AND mount_path IS NOT NULL AND is_deleted = 0 AND deleted_at IS NULL`,
+            [folder.id, userId, context.sourceId]
+        );
+        const staleFolderIds = [];
+        const currentFolderIds = [];
+        for (const child of existingFolders) {
+            const path = normalizeMountPath(child.mount_path);
+            if (!path || !mountPathHasChild(context.path, path)) continue;
+            (remoteFolderPaths.has(path) ? currentFolderIds : staleFolderIds).push(child.id);
+        }
+        await markRemoteSyncRows(db, 'folders', 'id', userId, staleFolderIds, pendingToken);
+        await markRemoteSyncRows(db, 'folders', 'id', userId, currentFolderIds, syncToken);
+    }
 
     for (const remote of listing.folders || []) {
         const path = normalizeMountPath(remote.path || joinMountedPath(context.path, remote.name));
@@ -3518,10 +3829,19 @@ async function syncMountedWebDAVFolder(c, folder, userId = c.get('user').id) {
                 await db.run('UPDATE folders SET storage_id = ?, mount_path = ? WHERE id = ? AND user_id = ?',
                     [context.sourceId, path, local.id, userId]);
             } else {
-                const created = await data.createFolder(db, name, folder.id, userId, context.sourceId);
+                const created = await data.createFolder(db, name, folder.id, userId, context.sourceId, {
+                    mountPath: path,
+                    remoteSyncToken: syncToken
+                });
                 if (!created?.id) continue;
-                await db.run('UPDATE folders SET mount_path = ? WHERE id = ? AND user_id = ?', [path, created.id, userId]);
-                local = { id: created.id, name, parent_id: folder.id, storage_id: context.sourceId, mount_path: path };
+                local = {
+                    id: created.id,
+                    name,
+                    parent_id: folder.id,
+                    storage_id: context.sourceId,
+                    mount_path: path,
+                    remote_sync_token: syncToken
+                };
             }
         } else if (local.name !== name) {
             const conflict = await db.get(
@@ -3536,7 +3856,12 @@ async function syncMountedWebDAVFolder(c, folder, userId = c.get('user').id) {
             );
             if (!conflict) await db.run('UPDATE folders SET parent_id = ? WHERE id = ? AND user_id = ?', [folder.id, local.id, userId]);
         }
+        folderIds.add(local.id);
         folderPaths.add(path);
+    }
+
+    if (syncToken) {
+        await markRemoteSyncRows(db, 'folders', 'id', userId, [...folderIds], syncToken);
     }
 
     const fileKeys = await syncMountedWebDAVFiles(db, {
@@ -3545,10 +3870,75 @@ async function syncMountedWebDAVFolder(c, folder, userId = c.get('user').id) {
         targetMount: context,
         files: listing.files,
         now,
+        syncToken,
         resolveMountContext: getCachedMountedContext
     });
 
+    if (!syncToken) await invalidateMountedWebDAVSyncSnapshot(db, userId, folder.id);
     return { sourceId: context.sourceId, path: context.path, folders: folderPaths, files: fileKeys };
+}
+
+const MOUNTED_WEBDAV_SYNC_LOCK_MS = 2 * 60 * 1000;
+
+async function getMountedWebDAVSyncState(db, userId, folderId) {
+    const row = await db.get(
+        `SELECT status, active_token, completed_token, started_at, completed_at
+         FROM mounted_folder_sync_state WHERE user_id = ? AND folder_id = ?`,
+        [userId, folderId]
+    );
+    return {
+        status: row?.status || 'idle',
+        pending: row?.status === 'running',
+        failed: row?.status === 'failed',
+        revision: row?.completed_token || '',
+        startedAt: Number(row?.started_at) || 0,
+        completedAt: Number(row?.completed_at) || 0
+    };
+}
+
+async function scheduleMountedWebDAVFolderSync(c, folder, userId, context = null) {
+    const db = c.get('db');
+    const config = c.get('config') || {};
+    if (!context) context = await getWebDAVMountContext(c, db, folder.id, userId, config);
+    if (!context) return null;
+
+    await ensureMountedWebDAVSyncSnapshot(c, folder, userId);
+    const syncToken = crypto.randomUUID();
+    const now = Date.now();
+    const claim = await db.run(
+        `INSERT INTO mounted_folder_sync_state
+             (user_id, folder_id, status, active_token, started_at)
+         VALUES (?, ?, 'running', ?, ?)
+         ON CONFLICT(user_id, folder_id) DO UPDATE SET
+             status = 'running', active_token = excluded.active_token, started_at = excluded.started_at
+         WHERE mounted_folder_sync_state.status != 'running'
+            OR mounted_folder_sync_state.started_at < ?`,
+        [userId, folder.id, syncToken, now, now - MOUNTED_WEBDAV_SYNC_LOCK_MS]
+    );
+
+    if (Number(claim?.meta?.changes) > 0) {
+        const task = (async () => {
+            try {
+                const remoteListing = await syncMountedWebDAVFolder(c, folder, userId, syncToken);
+                if (!remoteListing) {
+                    await markMountedWebDAVSyncFailed(db, userId, folder.id, syncToken);
+                    return;
+                }
+                const snapshot = await buildMountedWebDAVSyncSnapshot(c, folder, userId, remoteListing);
+                await publishMountedWebDAVSyncSnapshot(db, userId, folder.id, syncToken, snapshot);
+            } catch (error) {
+                console.error('Background mounted WebDAV sync failed:', error);
+                try {
+                    await markMountedWebDAVSyncFailed(db, userId, folder.id, syncToken);
+                } catch (stateError) {
+                    console.error('Saving mounted WebDAV sync failure state failed:', stateError);
+                }
+            }
+        })();
+        c.executionCtx.waitUntil(task);
+    }
+
+    return await getMountedWebDAVSyncState(db, userId, folder.id);
 }
 
 async function moveWebDAVItems(c, fileIds, folderIds, targetId, userId, conflictMode = 'rename') {

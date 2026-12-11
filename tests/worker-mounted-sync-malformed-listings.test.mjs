@@ -27,7 +27,7 @@ async function setup(t) {
     return { app, mount };
 }
 
-const listMounted = (app, folderId) => app.request(`/api/folder/${encodeURIComponent(app.encryptId(folderId))}`);
+const listMounted = (app, folderId) => app.request(`/api/folder/${encodeURIComponent(app.encryptId(folderId))}?syncNow=1`);
 
 test('worker mount sync tolerates absent/malformed listing fields and normalizes invalid metadata safely', async t => {
     const { app, mount } = await setup(t);
