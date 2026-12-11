@@ -72,8 +72,9 @@ document.addEventListener('DOMContentLoaded', () => {
     
     let selectedMoveTargetId = null;
     
-    // 临时存储当前正在尝试解锁的文件夹 ID
-    let pendingUnlockFolderId = null; 
+    // 临时存储当前正在尝试解锁的文件夹 ID，以及取消解锁后应返回的父文件夹
+    let pendingUnlockFolderId = null;
+    let pendingUnlockParentFolderId = null;
 
     // Shift 范围选择：记录上一次点击的项目
     let lastClickedId = null;
@@ -724,8 +725,9 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
-    async function loadFolder(encryptedId) {
+    async function loadFolder(encryptedId, { pushHistory = true } = {}) {
         if (!encryptedId && !isTrashMode) return;
+        const previousFolderId = currentFolderId;
         const generation = ++folderLoadGeneration;
         isTrashMode = false;
         virtualView = null;
@@ -739,7 +741,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const res = await axios.get(`/api/folder/${encryptedId}?t=${Date.now()}&backgroundSync=1`);
             if (generation !== folderLoadGeneration) return;
             const data = res.data;
-            applyFolderResponse(encryptedId, data, { pushHistory: true, clearSearch: true });
+            applyFolderResponse(encryptedId, data, { pushHistory, clearSearch: true });
             if (data.sync?.pending) {
                 void refreshFolderAfterBackgroundSync(encryptedId, generation);
             }
@@ -748,6 +750,13 @@ document.addEventListener('DOMContentLoaded', () => {
             // --- 核心修复：捕获 403 锁定错误 ---
             if (error.response && error.response.status === 403 && error.response.data.error === 'LOCKED') {
                 pendingUnlockFolderId = encryptedId;
+                pendingUnlockParentFolderId = previousFolderId !== encryptedId ? previousFolderId : null;
+                // 锁定目录本身已是用户选择的目标；先更新地址和当前目录，避免解锁期间仍停留在父目录。
+                const lockedFolderUrl = `/view/${encryptedId}`;
+                if (window.location.pathname !== lockedFolderUrl) {
+                    window.history.pushState({ id: encryptedId }, '', lockedFolderUrl);
+                }
+                currentFolderId = encryptedId;
                 // 清空上一目录的内容，避免在锁定目录下继续显示旧数据
                 items = [];
                 currentPath = [];
@@ -2315,26 +2324,30 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
-    // 关闭解锁弹窗（取消按钮）
-const cancelUnlockBtn = document.getElementById('cancelUnlockBtn');
-if (cancelUnlockBtn) {
-  cancelUnlockBtn.addEventListener('click', () => {
-    if (unlockModal) unlockModal.style.display = 'none';
-    pendingUnlockFolderId = null;
-    if (unlockPasswordInput) unlockPasswordInput.value = '';
-  });
-}
+    // 取消解锁时返回打开加密目录前所在的父目录。
+    function cancelUnlock() {
+        const parentFolderId = pendingUnlockParentFolderId;
+        const lockedFolderId = pendingUnlockFolderId;
+        if (unlockModal) unlockModal.style.display = 'none';
+        pendingUnlockFolderId = null;
+        pendingUnlockParentFolderId = null;
+        if (unlockPasswordInput) unlockPasswordInput.value = '';
 
-// 另外：按 ESC 键关闭解锁弹窗（可选，提升 UX）
-document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') {
-    if (unlockModal && unlockModal.style.display === 'block') {
-      unlockModal.style.display = 'none';
-      pendingUnlockFolderId = null;
-      if (unlockPasswordInput) unlockPasswordInput.value = '';
+        if (!parentFolderId) return;
+        // 锁定目录刚被 pushState 到历史记录中；回退到父目录的历史项，并重载其内容。
+        if (window.location.pathname === `/view/${lockedFolderId}`) window.history.back();
+        loadFolder(parentFolderId, { pushHistory: false });
     }
-  }
-});
+
+    const cancelUnlockBtn = document.getElementById('cancelUnlockBtn');
+    if (cancelUnlockBtn) cancelUnlockBtn.addEventListener('click', cancelUnlock);
+
+    // ESC 与“取消”按钮行为一致。
+    document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && unlockModal && unlockModal.style.display === 'block') {
+            cancelUnlock();
+        }
+    });
 
     // =================================================================================
     // 第二梯队功能：直链下载 / 预览增强 / 收藏 / 标签 / 批量重命名 / 版本 / 账户
