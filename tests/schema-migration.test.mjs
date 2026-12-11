@@ -50,7 +50,7 @@ test('旧 schema 标记不会阻止挂载别名迁移与旧 mount_shares 清理'
     await app.env.CONFIG_KV.put('schema_ready_v1', `v5:${Date.now()}`);
     assert.ok(!app.d1.query('PRAGMA table_info(folders)').some(column => column.name === 'mount_auto_created'));
 
-    // 任意一次请求都会走 ensureSchema；旧标记与当前 v10 不匹配，应当执行迁移。
+    // 任意一次请求都会走 ensureSchema；旧标记与当前 v12 不匹配，应当执行迁移。
     const response = await app.request('/api/admin/storages', { headers: { cookie: 'remember_me=test-token' } });
     assert.equal(response.status, 200, '不应因为旧 schema 结构而 500');
 
@@ -89,7 +89,7 @@ test('旧 schema 标记不会阻止挂载别名迁移与旧 mount_shares 清理'
     assert.equal(defaults.is_disabled, 0);
 
     const marker = await app.env.CONFIG_KV.get('schema_ready_v1');
-    assert.match(String(marker), /^v10:/, `标记应升级到 v10，实际是 ${marker}`);
+    assert.match(String(marker), /^v12:/, `标记应升级到 v12，实际是 ${marker}`);
 });
 
 test('并发首次请求共享 schema 迁移，不污染全局 console', async (t) => {
@@ -114,6 +114,31 @@ test('并发首次请求共享 schema 迁移，不污染全局 console', async (
     assert.equal(initCalls, 1, '同一 D1 绑定上的并发请求只执行一次迁移');
     assert.equal(console.log, originalLog, '迁移过程不能改写 isolate 的全局 logger');
     await app.settle();
+});
+
+test('v11 backup revision metadata upgrades with a changed-at column and timestamped triggers', async (t) => {
+    const app = await createTestApp({ config: {} });
+    t.after(() => app.d1.close());
+
+    const oldTriggers = app.d1.query(
+        "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'system_backup_rev_%'"
+    );
+    for (const trigger of oldTriggers) app.d1.exec(`DROP TRIGGER "${trigger.name}"`);
+    app.d1.exec('ALTER TABLE system_backup_meta DROP COLUMN data_changed_at');
+    await app.env.CONFIG_KV.put('schema_ready_v1', `v11:${Date.now()}`);
+
+    const response = await app.request('/api/admin/backups');
+    assert.equal(response.status, 200);
+    const columns = app.d1.query('PRAGMA table_info(system_backup_meta)').map(column => column.name);
+    assert.ok(columns.includes('data_changed_at'));
+    const marker = await app.env.CONFIG_KV.get('schema_ready_v1');
+    assert.match(String(marker), /^v12:/);
+
+    const before = (await app.db.get('SELECT data_revision FROM system_backup_meta WHERE id = 1')).data_revision;
+    await app.db.run('UPDATE users SET max_storage_bytes = max_storage_bytes + 1 WHERE username = ?', ['tester']);
+    const after = await app.db.get('SELECT data_revision, data_changed_at FROM system_backup_meta WHERE id = 1');
+    assert.ok(after.data_revision > before);
+    assert.ok(after.data_changed_at > 0);
 });
 
 test('迁移完成后，涉及新列的接口都能正常工作', async (t) => {

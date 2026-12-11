@@ -1,0 +1,312 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { createTestApp, FileCtor, startFakeWebDAV } from './helpers/test-app.mjs';
+import { createBackupPayload, decryptBackup, encryptBackup, getBackupDataRevision, restoreDatabase, validateBackupPayload } from '../src/backup.js';
+import { maybeRunAutomaticBackup } from '../src/backup-service.js';
+
+const PASSPHRASE = 'correct-horse-battery-staple';
+
+async function closeApp(app) {
+    if (app) await app.d1.close();
+}
+
+test('encrypted backup contains user/config metadata, rejects wrong passphrases, and restore clears sessions', async () => {
+    const app = await createTestApp({ config: {
+        storageMode: 'webdav',
+        webdav: { endpoint: 'https://dav.example.test', username: 'tester', password: 'remote-secret' }
+    } });
+    try {
+        await app.db.run(
+            `INSERT INTO mounted_folder_sync_state
+             (user_id, folder_id, status, active_token, started_at, completed_token, completed_at)
+             VALUES (?, ?, 'running', ?, ?, ?, ?)`,
+            [app.accounts.tester.id, app.accounts.tester.rootId, 'active-sync', Date.now(), 'published-sync', Date.now()]
+        );
+        await app.db.run(
+            `INSERT INTO storage_mount_roots (source_id, mount_folder_id, created_at, lease_until, lease_token)
+             VALUES (?, ?, ?, ?, ?)`,
+            ['source-1', app.accounts.tester.rootId, Date.now(), Date.now() + 60_000, 'active-lease']
+        );
+        const payload = await createBackupPayload(app.db, {
+            config: await app.kv.get('config', { type: 'json' }),
+            settings: { enabled: true, storageId: 'dav-1', path: 'private/backups', retentionCount: 7 },
+            configRevision: 4,
+            createdAt: 123456789
+        });
+        assert.ok(payload.tables.users.rows.length >= 1);
+        assert.ok(payload.tables.files);
+        assert.ok(payload.tables.folders);
+        assert.ok(payload.tables.auth_tokens === undefined, 'session tokens must not enter backup archives');
+        const lockedOutPayload = structuredClone(payload);
+        const adminIndex = lockedOutPayload.tables.users.columns.indexOf('is_admin');
+        const disabledIndex = lockedOutPayload.tables.users.columns.indexOf('is_disabled');
+        for (const row of lockedOutPayload.tables.users.rows) {
+            if (Number(row[adminIndex]) === 1) row[disabledIndex] = 1;
+        }
+        assert.throws(() => validateBackupPayload(lockedOutPayload), /没有可登录的管理员账户/);
+
+        const archive = await encryptBackup(payload, PASSPHRASE);
+        assert.doesNotMatch(archive, /remote-secret/, 'storage credentials must only appear as ciphertext');
+        assert.doesNotMatch(archive, /password123/, 'user passwords and password hashes must only appear as ciphertext');
+        await assert.rejects(decryptBackup(archive, 'incorrect-password-value'), /解密失败/);
+        const restored = await decryptBackup(archive, PASSPHRASE);
+        assert.equal(restored.config.webdav.password, 'remote-secret');
+        assert.equal(restored.settings.retentionCount, 7);
+
+        const beforeRevision = await getBackupDataRevision(app.db);
+        await app.db.run('UPDATE users SET max_storage_bytes = ? WHERE username = ?', [12, 'tester']);
+        await restoreDatabase(app.db, restored);
+        const user = await app.db.get('SELECT max_storage_bytes FROM users WHERE username = ?', ['tester']);
+        assert.equal(Number(user.max_storage_bytes), 1073741824, 'restore should replace user metadata from the backup');
+        assert.equal((await app.db.get('SELECT COUNT(*) AS n FROM auth_tokens')).n, 0, 'restore should invalidate all login sessions');
+        assert.ok((await getBackupDataRevision(app.db)) > beforeRevision, 'table triggers should track restored changes');
+        const syncState = await app.db.get('SELECT status, active_token, started_at, completed_token FROM mounted_folder_sync_state WHERE user_id = ?', [app.accounts.tester.id]);
+        assert.deepEqual(syncState, { status: 'idle', active_token: null, started_at: null, completed_token: 'published-sync' });
+        const mountRoot = await app.db.get('SELECT lease_until, lease_token FROM storage_mount_roots WHERE source_id = ?', ['source-1']);
+        assert.deepEqual(mountRoot, { lease_until: null, lease_token: null }, 'restore should not revive an expired mount lease');
+    } finally {
+        await closeApp(app);
+    }
+});
+
+test('failed D1 replacement rolls back every table and removes staging tables', async (t) => {
+    t.mock.method(console, 'error', () => {});
+    const app = await createTestApp();
+    try {
+        const payload = await createBackupPayload(app.db, { config: {} });
+        const userTable = payload.tables.users;
+        const idIndex = userTable.columns.indexOf('id');
+        const duplicate = [...userTable.rows[0]];
+        duplicate[idIndex] = Number(duplicate[idIndex]) + 1000;
+        userTable.rows.push(duplicate); // same unique username must fail during the live-table insert
+
+        const beforeUsers = await app.db.all('SELECT id, username FROM users ORDER BY id');
+        const beforeSessions = await app.db.all('SELECT id, token FROM auth_tokens ORDER BY id');
+        await assert.rejects(restoreDatabase(app.db, payload), /UNIQUE constraint failed/);
+        assert.deepEqual(await app.db.all('SELECT id, username FROM users ORDER BY id'), beforeUsers);
+        assert.deepEqual(await app.db.all('SELECT id, token FROM auth_tokens ORDER BY id'), beforeSessions);
+        assert.equal((await app.db.get("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name LIKE 'backup_stage_%'")).n, 0);
+    } finally {
+        await closeApp(app);
+    }
+});
+
+test('admin can export an encrypted file and restore it by replacing current users and configuration', async (t) => {
+    t.mock.method(console, 'warn', () => {});
+    const originalConfig = {
+        storageMode: 'webdav',
+        webdav: { endpoint: 'https://old-dav.example.test', password: 'old-storage-secret' }
+    };
+    const app = await createTestApp({ config: originalConfig });
+    try {
+        await app.db.run(
+            `INSERT INTO users (username, password, is_admin, max_storage_bytes, permissions) VALUES (?, ?, 0, ?, ?)`,
+            ['saved-user', 'hash-for-test', 2048, '{}']
+        );
+        const exportResponse = await app.json('/api/admin/backups/export', { passphrase: PASSPHRASE });
+        assert.equal(exportResponse.status, 200, await exportResponse.clone().text());
+        assert.match(exportResponse.headers.get('Content-Type'), /application\/vnd\.webdisk\.backup\+json/);
+        const archive = await exportResponse.text();
+        const payload = await decryptBackup(archive, PASSPHRASE);
+        assert.equal(payload.config.webdav.password, 'old-storage-secret');
+
+        await app.db.run('DELETE FROM users WHERE username = ?', ['saved-user']);
+        await app.kv.put('config', JSON.stringify({ storageMode: 's3', s3: { endpoint: 'https://changed.example.test' } }));
+        const unconfirmedForm = new FormData();
+        unconfirmedForm.append('backupFile', new FileCtor([archive], 'system-backup.wdbak', { type: 'application/json' }), 'system-backup.wdbak');
+        unconfirmedForm.append('passphrase', PASSPHRASE);
+        const unconfirmedResponse = await app.request('/api/admin/backups/restore-file', { method: 'POST', body: unconfirmedForm });
+        assert.equal(unconfirmedResponse.status, 400, 'file restore must require explicit replace confirmation');
+        assert.equal((await app.db.get('SELECT COUNT(*) AS n FROM auth_tokens')).n, 1);
+
+        const form = new FormData();
+        form.append('backupFile', new FileCtor([archive], 'system-backup.wdbak', { type: 'application/json' }), 'system-backup.wdbak');
+        form.append('passphrase', PASSPHRASE);
+        form.append('replace', 'true');
+        const restoreResponse = await app.request('/api/admin/backups/restore-file', { method: 'POST', body: form });
+        const result = await restoreResponse.json();
+        assert.equal(restoreResponse.status, 200, JSON.stringify(result));
+        assert.equal(result.success, true);
+
+        assert.ok(await app.db.get('SELECT id FROM users WHERE username = ?', ['saved-user']), 'deleted users should be restored');
+        const restoredConfig = await app.kv.get('config', { type: 'json' });
+        assert.equal(restoredConfig.webdav.password, 'old-storage-secret');
+        assert.equal(restoredConfig.storageMode, 'webdav');
+        assert.equal((await app.db.get('SELECT COUNT(*) AS n FROM auth_tokens')).n, 0);
+    } finally {
+        await closeApp(app);
+    }
+});
+
+test('online WebDAV backup is encrypted, retains the newest configured copies, and restores from remote', async () => {
+    const dav = await startFakeWebDAV();
+    const config = {
+        storages: [{
+            id: 'backup-dav', type: 'webdav', name: 'Backup DAV', enabled: true,
+            config: { endpoint: dav.endpoint, username: 'backup-user', password: 'backup-dav-secret' }
+        }],
+        defaultStorageId: 'backup-dav'
+    };
+    const app = await createTestApp({ config, env: { BACKUP_ENCRYPTION_KEY: PASSPHRASE } });
+    try {
+        const settings = {
+            enabled: false,
+            storageId: 'backup-dav',
+            path: 'system/snapshots',
+            frequencyHours: 24,
+            retentionCount: 1,
+            backupOnChange: true,
+            changeDebounceMinutes: 1
+        };
+        const reservedPath = await app.json('/api/admin/backups/settings', { ...settings, path: '.webdisk-versions/system-backups' });
+        assert.equal(reservedPath.status, 400, 'WebDAV backup must not use system-reserved paths');
+        const saved = await app.json('/api/admin/backups/settings', settings);
+        assert.equal(saved.status, 200, await saved.clone().text());
+
+        const firstResponse = await app.json('/api/admin/backups/run', {});
+        const first = await firstResponse.json();
+        assert.equal(firstResponse.status, 200, JSON.stringify(first));
+        assert.equal(first.success, true);
+        assert.equal(dav.objects.size, 1);
+        const firstObject = [...dav.objects.values()][0];
+        const firstArchive = Buffer.from(firstObject).toString('utf8');
+        const firstPayload = await decryptBackup(firstArchive, PASSPHRASE);
+        assert.equal(firstPayload.config.storages[0].config.password, 'backup-dav-secret');
+
+        const dashboardResponse = await app.request('/api/admin/backups');
+        const dashboard = await dashboardResponse.json();
+        assert.equal(dashboardResponse.status, 200);
+        assert.equal(dashboard.backups.length, 1);
+        const backupId = dashboard.backups[0].id;
+        const unconfirmedOnline = await app.json('/api/admin/backups/restore-online', { backupId, replace: false });
+        assert.equal(unconfirmedOnline.status, 400, 'online restore must require explicit replace confirmation');
+
+        await app.db.run('UPDATE users SET max_storage_bytes = ? WHERE username = ?', [999, 'tester']);
+        const restoreResponse = await app.json('/api/admin/backups/restore-online', { backupId, replace: true });
+        const restored = await restoreResponse.json();
+        assert.equal(restoreResponse.status, 200, JSON.stringify(restored));
+        assert.equal((await app.db.get('SELECT max_storage_bytes FROM users WHERE username = ?', ['tester'])).max_storage_bytes, 1073741824);
+        assert.equal((await app.db.get('SELECT COUNT(*) AS n FROM auth_tokens')).n, 0);
+
+        // Re-authenticate the in-memory test account after restore cleared tokens.
+        await app.db.run('INSERT INTO auth_tokens (user_id, token, expires_at) VALUES (?, ?, ?)', [app.accounts.tester.id, 'test-token', Date.now() + 3600000]);
+        await app.kv.put('config', JSON.stringify(config));
+        const secondResponse = await app.json('/api/admin/backups/run', {});
+        assert.equal(secondResponse.status, 200, await secondResponse.clone().text());
+        assert.equal(dav.objects.size, 1, 'retentionCount=1 should delete the older remote object');
+
+        // A newer D1 revision triggers a change backup after the configured debounce window.
+        const currentRevision = await getBackupDataRevision(app.db);
+        const now = Date.now();
+        await app.db.run('UPDATE system_backup_meta SET data_changed_at = ? WHERE id = 1', [now]);
+        await app.kv.put('system_backup_settings_v1', JSON.stringify({ ...settings, enabled: true }));
+        await app.kv.put('system_backup_state_v1', JSON.stringify({
+            lastBackupAt: now - 60_000,
+            lastDataRevision: currentRevision - 1,
+            lastConfigRevision: Number(await app.kv.get('system_backup_config_revision')) || 0,
+            lastAttemptAt: now - 60_000,
+            lastError: null
+        }));
+        const earlyCheck = await maybeRunAutomaticBackup({ db: app.db, env: app.env, forceCheck: true });
+        assert.equal(earlyCheck.reason, 'not-due', 'data changes should wait for the configured debounce period');
+        await app.db.run('UPDATE system_backup_meta SET data_changed_at = ? WHERE id = 1', [now - 60_000]);
+        const autoResult = await maybeRunAutomaticBackup({ db: app.db, env: app.env, forceCheck: true });
+        assert.equal(autoResult.reason, 'change');
+        assert.equal(dav.objects.size, 1, 'automatic change backup must still respect remote retention');
+    } finally {
+        await app.d1.close();
+        await new Promise(resolve => dav.server.close(resolve));
+    }
+});
+
+test('Telegram backup retention preserves every old message ID and archive for online restore', async () => {
+    const originalFetch = globalThis.fetch;
+    const uploaded = new Map();
+    const downloadPaths = new Map();
+    const requestedFileIds = [];
+    let sendCount = 0;
+    let deleteCount = 0;
+    globalThis.fetch = async (input, init = {}) => {
+        const url = new URL(typeof input === 'string' ? input : input.url);
+        if (url.pathname.endsWith('/sendDocument')) {
+            sendCount++;
+            const document = init.body?.get('document');
+            assert.ok(document, 'Telegram request should upload the backup archive as a document');
+            const bytes = new Uint8Array(await document.arrayBuffer());
+            const fileId = `telegram-file-${sendCount}`;
+            const messageId = 700 + sendCount;
+            const filePath = `backups/${fileId}.wdbak`;
+            uploaded.set(fileId, bytes);
+            downloadPaths.set(filePath, bytes);
+            return Response.json({ ok: true, result: { message_id: messageId, document: { file_id: fileId } } });
+        }
+        if (url.pathname.endsWith('/deleteMessages')) {
+            deleteCount++;
+            return Response.json({ ok: true, result: true });
+        }
+        if (url.pathname.endsWith('/getFile')) {
+            const fileId = url.searchParams.get('file_id');
+            requestedFileIds.push(fileId);
+            const bytes = uploaded.get(fileId);
+            if (!bytes) return Response.json({ ok: false, description: 'file not found' }, { status: 404 });
+            return Response.json({ ok: true, result: {
+                file_path: `backups/${fileId}.wdbak`,
+                file_size: bytes.byteLength
+            } });
+        }
+        if (url.pathname.startsWith('/file/bot')) {
+            const filePath = url.pathname.split('/').slice(-2).join('/');
+            const bytes = downloadPaths.get(filePath);
+            if (!bytes) return new Response('not found', { status: 404 });
+            return new Response(bytes, { headers: { 'Content-Type': 'application/octet-stream' } });
+        }
+        throw new Error(`Unexpected Telegram test request: ${url}`);
+    };
+
+    const config = {
+        storages: [{
+            id: 'backup-telegram', type: 'telegram', name: 'Backup Telegram', enabled: true,
+            config: { botToken: 'test-bot-token', chatId: 'test-chat' }
+        }],
+        defaultStorageId: 'backup-telegram'
+    };
+    const app = await createTestApp({ config, env: { BACKUP_ENCRYPTION_KEY: PASSPHRASE } });
+    try {
+        const settings = {
+            enabled: false,
+            storageId: 'backup-telegram',
+            path: 'archive-label',
+            frequencyHours: 24,
+            retentionCount: 1,
+            backupOnChange: true,
+            changeDebounceMinutes: 1
+        };
+        const saved = await app.json('/api/admin/backups/settings', settings);
+        assert.equal(saved.status, 200, await saved.clone().text());
+
+        const firstResult = await (await app.json('/api/admin/backups/run', {})).json();
+        assert.equal(firstResult.success, true, JSON.stringify(firstResult));
+        const firstCatalog = JSON.parse(await app.kv.get('system_backup_catalog_v1'));
+        const first = firstCatalog[0];
+
+        const secondResult = await (await app.json('/api/admin/backups/run', {})).json();
+        assert.equal(secondResult.success, true, JSON.stringify(secondResult));
+        const catalog = JSON.parse(await app.kv.get('system_backup_catalog_v1'));
+        assert.equal(catalog.length, 2, 'Telegram history should stay indexed even when retentionCount is one');
+        assert.equal(deleteCount, 0, 'retention cleanup must never call Telegram deleteMessages');
+        assert.deepEqual(catalog.map(item => item.telegramMessageId).sort(), [701, 702]);
+        assert.ok(catalog.every(item => uploaded.has(item.fileId)), 'both Telegram file IDs must remain available');
+
+        const restoreResponse = await app.json('/api/admin/backups/restore-online', { backupId: first.id, replace: true });
+        const restored = await restoreResponse.json();
+        assert.equal(restoreResponse.status, 200, JSON.stringify(restored));
+        assert.equal(restored.success, true);
+        assert.ok(requestedFileIds.includes(first.fileId), 'online restore should download the selected historical file ID');
+        assert.equal(deleteCount, 0, 'restore must not remove the Telegram archive message');
+        assert.equal((await app.db.get('SELECT COUNT(*) AS n FROM users WHERE username = ?', ['tester'])).n, 1);
+    } finally {
+        globalThis.fetch = originalFetch;
+        await closeApp(app);
+    }
+});

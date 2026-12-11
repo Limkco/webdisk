@@ -87,8 +87,15 @@ export async function createSqliteD1() {
         prepare,
         async batch(statements) {
             const results = [];
-            for (const statement of statements) results.push(await statement.run());
-            return results;
+            database.run('BEGIN TRANSACTION');
+            try {
+                for (const statement of statements) results.push(await statement.run());
+                database.run('COMMIT');
+                return results;
+            } catch (error) {
+                try { database.run('ROLLBACK'); } catch (rollbackError) { /* preserve the original SQL error */ }
+                throw error;
+            }
         },
         // ---- 以下为测试辅助方法 ----
         exec(sqlText) {

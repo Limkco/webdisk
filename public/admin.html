@@ -221,6 +221,86 @@
 
     </div>
 
+    <div class="section" id="systemBackupSection">
+        <h3><i class="fas fa-shield-alt"></i> 系统备份与恢复</h3>
+        <p style="font-size:0.85rem;color:#555;margin-top:0;">
+            加密备份包含所有用户账户与权限、目录/文件索引、分享与挂载关系、系统配置及存储源凭据；不包含实际文件内容，文件仍留在原存储源。
+            恢复会替换当前数据库与配置并注销全部登录会话。请妥善保存备份口令。
+        </p>
+        <p id="backupEncryptionStatus" style="font-size:0.85rem;padding:10px;border-radius:4px;background:#fff8e1;color:#7a5b00;">
+            正在检查在线备份加密密钥…
+        </p>
+        <div class="form-row">
+            <div class="form-group" style="flex:0 0 auto;">
+                <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+                    <input type="checkbox" id="backupEnabled">
+                    <span>启用自动在线备份</span>
+                </label>
+            </div>
+            <div class="form-group">
+                <label for="backupStorageId">备份存储源:</label>
+                <select id="backupStorageId" class="form-control"></select>
+            </div>
+            <div class="form-group">
+                <label for="backupPath">远端目录 / Telegram 消息分类:</label>
+                <input type="text" id="backupPath" class="form-control" value="webdisk-backups" placeholder="webdisk-backups">
+            </div>
+        </div>
+        <p id="backupDestinationHelp" style="font-size:0.8rem;color:#777;margin:-8px 0 12px;">
+            S3 与 WebDAV 会写入所选源的该目录；Telegram 不支持真实文件夹，会将该路径写入消息说明。为保证历史备份仍可恢复，Telegram 消息不会按保留份数自动删除。
+        </p>
+        <div class="form-row">
+            <div class="form-group">
+                <label for="backupFrequencyHours">备份间隔（小时）:</label>
+                <input type="number" id="backupFrequencyHours" class="form-control" min="1" max="8760" step="1" value="24">
+            </div>
+            <div class="form-group">
+                <label for="backupRetentionCount">保留份数:</label>
+                <input type="number" id="backupRetentionCount" class="form-control" min="1" max="100" step="1" value="7">
+            </div>
+            <div class="form-group">
+                <label for="backupDebounceMinutes">变更后等待（分钟）:</label>
+                <input type="number" id="backupDebounceMinutes" class="form-control" min="1" max="1440" step="1" value="15">
+            </div>
+        </div>
+        <label style="display:flex;align-items:center;gap:8px;margin:8px 0 14px;cursor:pointer;">
+            <input type="checkbox" id="backupOnChange" checked>
+            <span>数据或配置变更后自动备份（按上方等待时间合并短时间内的多次变更）</span>
+        </label>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px;">
+            <button type="button" id="saveBackupSettingsBtn" class="btn primary-btn">保存自动备份设置</button>
+            <button type="button" id="runBackupNowBtn" class="btn success-btn">立即备份到远端</button>
+        </div>
+        <div id="backupStatus" role="status" style="font-size:0.85rem;margin-bottom:14px;color:#555;"></div>
+
+        <hr style="border:0;border-top:1px solid #eee;margin:16px 0;">
+        <h4 style="margin:0 0 8px;">离线备份文件</h4>
+        <div class="form-row" style="align-items:flex-end;">
+            <div class="form-group">
+                <label for="backupPassphrase">备份口令（至少 12 个字符）:</label>
+                <input type="password" id="backupPassphrase" class="form-control" autocomplete="new-password">
+            </div>
+            <div class="form-group" style="flex:0 0 auto;">
+                <button type="button" id="downloadBackupBtn" class="btn">下载加密备份</button>
+            </div>
+        </div>
+        <div class="form-row" style="align-items:flex-end;">
+            <div class="form-group">
+                <label for="restoreBackupFile">选择 .wdbak 备份文件:</label>
+                <input type="file" id="restoreBackupFile" class="form-control" accept=".wdbak,.json,application/json">
+            </div>
+            <div class="form-group">
+                <label for="restorePassphrase">该备份的口令:</label>
+                <input type="password" id="restorePassphrase" class="form-control" autocomplete="current-password">
+            </div>
+            <div class="form-group" style="flex:0 0 auto;">
+                <button type="button" id="restoreBackupFileBtn" class="btn danger-btn">替换并恢复文件</button>
+            </div>
+        </div>
+        <h4 style="margin:16px 0 8px;">在线备份历史</h4>
+        <div id="backupHistory" style="font-size:0.85rem;color:#777;">加载中…</div>
+    </div>
+
     <div class="section">
         <h3><i class="fas fa-users"></i> 用户管理</h3>
         <div class="form-row" style="align-items: flex-end;">
@@ -480,6 +560,7 @@
 <script src="/admin.js"></script>
 
 <script src="/admin-tier2.js"></script>
+<script src="/admin-backup.js"></script>
 
 </body>
 </html>

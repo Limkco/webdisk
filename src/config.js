@@ -7,6 +7,20 @@
 
 const CONFIG_CACHE_TTL = 15 * 1000;
 const SECRET_FIELDS = new Set(['password', 'secretAccessKey', 'botToken']);
+export const BACKUP_CONFIG_REVISION_KEY = 'system_backup_config_revision';
+export const BACKUP_CONFIG_CHANGED_AT_KEY = 'system_backup_config_changed_at';
+
+export async function incrementBackupConfigRevision(kv) {
+    if (!kv) return;
+    try {
+        const current = Number(await kv.get(BACKUP_CONFIG_REVISION_KEY)) || 0;
+        await kv.put(BACKUP_CONFIG_REVISION_KEY, String(current + 1));
+        await kv.put(BACKUP_CONFIG_CHANGED_AT_KEY, String(Date.now()));
+    } catch (e) {
+        // A missed revision only delays change-triggered backup until the next daily run.
+        console.warn('[Backup] 无法更新配置修订号:', e.message);
+    }
+}
 
 const DEFAULT_CONFIG = () => ({
     storageMode: '',
@@ -31,8 +45,11 @@ export const RECORDING_FLAGS = ['auditLogEnabled', 'operationLogEnabled', 'metri
 let globalConfigCache = null;
 let globalConfigExpiresAt = 0;
 let inflightLoad = null;
+let configLoadEpoch = 0;
 
 export function invalidateConfigCache() {
+    configLoadEpoch++;
+    inflightLoad = null;
     globalConfigCache = null;
     globalConfigExpiresAt = 0;
 }
@@ -58,25 +75,38 @@ export default class ConfigManager {
         if (!force && globalConfigCache && Date.now() < globalConfigExpiresAt) {
             return globalConfigCache;
         }
-        if (inflightLoad) return inflightLoad;
+        if (!force && inflightLoad) return inflightLoad;
+        if (force) inflightLoad = null;
 
-        inflightLoad = (async () => {
+        const epoch = ++configLoadEpoch;
+        const loadPromise = (async () => {
             try {
                 const stored = await this.kv.get('config', { type: 'json' });
-                globalConfigCache = normalizeCacheEntry(stored);
-                globalConfigExpiresAt = Date.now() + CONFIG_CACHE_TTL;
+                const loaded = normalizeCacheEntry(stored);
+                if (epoch === configLoadEpoch) {
+                    globalConfigCache = loaded;
+                    globalConfigExpiresAt = Date.now() + CONFIG_CACHE_TTL;
+                }
+                return loaded;
             } catch (e) {
                 console.error('Config Load Error:', e);
                 // 读取失败时不要永久缓存空对象：回退到默认值但只缓存很短时间
-                globalConfigCache = globalConfigCache || DEFAULT_CONFIG();
-                globalConfigExpiresAt = Date.now() + 3000;
-            } finally {
-                inflightLoad = null;
+                const fallback = globalConfigCache || DEFAULT_CONFIG();
+                if (epoch === configLoadEpoch) {
+                    globalConfigCache = fallback;
+                    globalConfigExpiresAt = Date.now() + 3000;
+                }
+                return fallback;
             }
-            return globalConfigCache;
         })();
 
-        return inflightLoad;
+        if (force) return loadPromise;
+        inflightLoad = loadPromise;
+        try {
+            return await loadPromise;
+        } finally {
+            if (inflightLoad === loadPromise) inflightLoad = null;
+        }
     }
 
     // 只把传入的键写入 KV，不把 isolate 内存缓存里的旧值一起回写。
@@ -93,7 +123,9 @@ export default class ConfigManager {
         }
         const updated = { ...(stored || {}), ...fields };
         await this.kv.put('config', JSON.stringify(updated));
+        await incrementBackupConfigRevision(this.kv);
 
+        configLoadEpoch++;
         globalConfigCache = normalizeCacheEntry(updated);
         globalConfigExpiresAt = Date.now() + CONFIG_CACHE_TTL;
         return updated;
@@ -127,7 +159,9 @@ export default class ConfigManager {
         }
 
         await this.kv.put('config', JSON.stringify(updated));
+        await incrementBackupConfigRevision(this.kv);
 
+        configLoadEpoch++;
         globalConfigCache = normalizeCacheEntry(updated);
         globalConfigExpiresAt = Date.now() + CONFIG_CACHE_TTL;
         return true;

@@ -180,6 +180,19 @@ CF_PAGES_URL=https://你的项目.pages.dev npm run bind
 
 ### 定时清理
 Pages Functions 不支持 `scheduled` 事件，因此应用会在请求路径上执行“每天最多一次”的兜底清理（过期会话、回收站超过保留期的内容）；管理员也可以调用 `POST /api/admin/maintenance` 手动触发。若以 Worker + Cron Trigger 方式部署，`scheduled` 处理器同样会工作。
+
+### 系统备份与恢复
+管理后台「系统备份与恢复」支持加密下载、上传恢复，以及将加密备份自动写入已配置的 WebDAV、S3 或 Telegram 存储源。
+
+* 备份包含所有用户账户资料（含密码哈希与两步验证资料）、权限、目录/文件索引、分享、挂载关系、系统配置和存储源凭据；不会包含实际文件内容，文件对象仍在原存储源。
+* 登录会话令牌不写入备份；恢复时会清空所有会话，所有用户需要重新登录。恢复会替换当前数据库与配置，操作前会要求确认。
+* 备份使用 AES-GCM 加密。离线下载/文件恢复时，管理员自行提供至少 12 个字符的备份口令。在线自动备份使用 Cloudflare Pages Secret `BACKUP_ENCRYPTION_KEY`，至少 12 个字符；务必妥善保存且不要更换，否则旧在线备份需要原密钥才能解密。可用以下命令设置：
+  ```bash
+  npx wrangler pages secret put BACKUP_ENCRYPTION_KEY --project-name cfilemanger
+  ```
+* 默认每 24 小时备份一次；S3 / WebDAV 默认按每个存储源与目录分别保留最近 7 份。后台可自定义频率、保留份数和变更后的合并等待时间。Pages 采用请求驱动：达到时间/变更条件后，需等下一次站点请求才执行；站点无人访问期间不会运行。Worker + Cron 部署也会在定时事件中检查备份。
+* S3 / WebDAV 将备份文件写入指定远端目录。Telegram Bot API 没有真实目录，备份作为独立文档发到配置的 Chat，目录字段会写入消息说明。为确保历史消息及文件 ID 不被清除、旧版本仍可下载和恢复，Telegram 备份不会按保留份数自动删除；请注意 Telegram Chat 的长期占用。
+* 建议在变更部署、轮换存储凭据或清理远端备份前，先下载一份离线 `.wdbak` 并验证口令。
 ### 重置账户密码
 执行 SQL 语句
 登陆 Cloudflare Dashboard，进入 D1 数据库 Console 控制台，执行以下 SQL   

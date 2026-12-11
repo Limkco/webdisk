@@ -18,7 +18,7 @@ async function runScheduled(app, t) {
         waitUntil(promise) { tasks.push(Promise.resolve(promise)); }
     });
     await Promise.all(tasks);
-    assert.equal(tasks.length, 3);
+    assert.equal(tasks.length, 4, 'Cron now also schedules the automatic-backup check');
     return errors;
 }
 

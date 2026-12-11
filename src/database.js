@@ -1,5 +1,10 @@
 import { DEFAULT_USER_PERMISSIONS } from './permissions.js';
 
+const BACKUP_REVISION_TABLES = [
+    'users', 'folders', 'files', 'file_versions', 'shares', 'mount_aliases',
+    'mount_folder_hides', 'mounted_folder_sync_state', 'mounted_folder_sync_snapshots',
+    'storage_mount_roots', 'audit_logs', 'invites', 'metrics_daily'
+];
 const DEFAULT_USER_PERMISSIONS_SQL = `'${JSON.stringify(DEFAULT_USER_PERMISSIONS).replace(/'/g, "''")}'`;
 
 export default class Database {
@@ -199,6 +204,34 @@ export default class Database {
             );
         `);
 
+        await this.run(`
+            CREATE TABLE IF NOT EXISTS system_backup_meta (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                data_revision INTEGER NOT NULL DEFAULT 0,
+                data_changed_at INTEGER NOT NULL DEFAULT 0,
+                lease_token TEXT,
+                lease_until INTEGER
+            );
+        `);
+        await this.run(`INSERT OR IGNORE INTO system_backup_meta (id, data_revision) VALUES (1, 0)`);
+        let hasBackupChangedAt = false;
+        try {
+            const columns = await this.all('PRAGMA table_info(system_backup_meta)');
+            hasBackupChangedAt = columns.some(column => column.name === 'data_changed_at');
+        } catch (error) {
+            // Fall through to ALTER for legacy databases when PRAGMA introspection is unavailable.
+        }
+        if (!hasBackupChangedAt) {
+            try {
+                await this.run('ALTER TABLE system_backup_meta ADD COLUMN data_changed_at INTEGER NOT NULL DEFAULT 0');
+            } catch (error) {
+                if (!/duplicate|exists/i.test(error.message || '')) throw error;
+            }
+        }
+        await this.run(`UPDATE system_backup_meta
+                        SET data_changed_at = CAST(strftime('%s', 'now') AS INTEGER) * 1000
+                        WHERE id = 1 AND data_changed_at = 0 AND data_revision > 0`);
+
         // ---------------------------------------------------------------------
         // 老版本升级：补齐缺失列（列已存在时忽略）
         // ---------------------------------------------------------------------
@@ -376,6 +409,24 @@ export default class Database {
                 await this.run(sql);
             } catch (e) {
                 console.warn('Index creation failed:', e.message);
+            }
+        }
+
+        // 自动备份按业务数据修订号判断变化，避免每个请求都扫描所有表。
+        for (const table of BACKUP_REVISION_TABLES) {
+            for (const [operation, suffix] of [['INSERT', 'insert'], ['UPDATE', 'update'], ['DELETE', 'delete']]) {
+                const trigger = `system_backup_rev_${table}_${suffix}`;
+                await this.run(`DROP TRIGGER IF EXISTS ${trigger}`);
+                await this.run(`
+                    CREATE TRIGGER ${trigger}
+                    AFTER ${operation} ON ${table}
+                    BEGIN
+                        UPDATE system_backup_meta
+                        SET data_revision = data_revision + 1,
+                            data_changed_at = CAST(strftime('%s', 'now') AS INTEGER) * 1000
+                        WHERE id = 1;
+                    END
+                `);
             }
         }
 
