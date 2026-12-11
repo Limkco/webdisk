@@ -2,10 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createTestApp, FileCtor, startFakeWebDAV } from './helpers/test-app.mjs';
-import { createBackupPayload, decryptBackup, encryptBackup, getBackupDataRevision, restoreDatabase, validateBackupPayload } from '../src/backup.js';
-import { maybeRunAutomaticBackup } from '../src/backup-service.js';
+import { BACKUP_LIMITS, createBackupPayload, decryptBackup, encryptBackup, getBackupDataRevision, restoreDatabase, validateBackupPayload } from '../src/backup.js';
+import { BACKUP_WEBDAV_SOURCE_ID, maybeRunAutomaticBackup } from '../src/backup-service.js';
 
-const PASSPHRASE = 'correct-horse-battery-staple';
+// Intentionally short: online and offline flows must share one key without an arbitrary minimum length.
+const PASSPHRASE = 'x';
 
 async function closeApp(app) {
     if (app) await app.d1.close();
@@ -92,22 +93,42 @@ test('failed D1 replacement rolls back every table and removes staging tables', 
     }
 });
 
-test('admin can export an encrypted file and restore it by replacing current users and configuration', async (t) => {
+test('admin can export and restore with the shared short key under the Workers PBKDF2 limit', async (t) => {
     t.mock.method(console, 'warn', () => {});
+    const originalDeriveKey = crypto.subtle.deriveKey.bind(crypto.subtle);
+    t.mock.method(crypto.subtle, 'deriveKey', async (algorithm, ...args) => {
+        if (algorithm?.name === 'PBKDF2' && algorithm.iterations > 100_000) {
+            throw new Error(`Pbkdf2 failed: iteration counts above 100000 are not supported (requested ${algorithm.iterations})`);
+        }
+        return originalDeriveKey(algorithm, ...args);
+    });
+    assert.equal(BACKUP_LIMITS.pbkdf2Iterations, 100_000);
     const originalConfig = {
         storageMode: 'webdav',
         webdav: { endpoint: 'https://old-dav.example.test', password: 'old-storage-secret' }
     };
     const app = await createTestApp({ config: originalConfig });
     try {
+        const passwordSaved = await app.json('/api/admin/backups/settings', {
+            passphrase: PASSPHRASE,
+            enabled: false,
+            storageId: '',
+            path: 'webdisk-backups',
+            frequencyHours: 24,
+            retentionCount: 7,
+            backupOnChange: true,
+            changeDebounceMinutes: 15
+        });
+        assert.equal(passwordSaved.status, 200, await passwordSaved.clone().text());
         await app.db.run(
             `INSERT INTO users (username, password, is_admin, max_storage_bytes, permissions) VALUES (?, ?, 0, ?, ?)`,
             ['saved-user', 'hash-for-test', 2048, '{}']
         );
-        const exportResponse = await app.json('/api/admin/backups/export', { passphrase: PASSPHRASE });
+        const exportResponse = await app.json('/api/admin/backups/export', {});
         assert.equal(exportResponse.status, 200, await exportResponse.clone().text());
         assert.match(exportResponse.headers.get('Content-Type'), /application\/vnd\.webdisk\.backup\+json/);
         const archive = await exportResponse.text();
+        assert.equal(JSON.parse(archive).iterations, 100_000);
         const payload = await decryptBackup(archive, PASSPHRASE);
         assert.equal(payload.config.webdav.password, 'old-storage-secret');
 
@@ -115,14 +136,12 @@ test('admin can export an encrypted file and restore it by replacing current use
         await app.kv.put('config', JSON.stringify({ storageMode: 's3', s3: { endpoint: 'https://changed.example.test' } }));
         const unconfirmedForm = new FormData();
         unconfirmedForm.append('backupFile', new FileCtor([archive], 'system-backup.wdbak', { type: 'application/json' }), 'system-backup.wdbak');
-        unconfirmedForm.append('passphrase', PASSPHRASE);
         const unconfirmedResponse = await app.request('/api/admin/backups/restore-file', { method: 'POST', body: unconfirmedForm });
         assert.equal(unconfirmedResponse.status, 400, 'file restore must require explicit replace confirmation');
         assert.equal((await app.db.get('SELECT COUNT(*) AS n FROM auth_tokens')).n, 1);
 
         const form = new FormData();
         form.append('backupFile', new FileCtor([archive], 'system-backup.wdbak', { type: 'application/json' }), 'system-backup.wdbak');
-        form.append('passphrase', PASSPHRASE);
         form.append('replace', 'true');
         const restoreResponse = await app.request('/api/admin/backups/restore-file', { method: 'POST', body: form });
         const result = await restoreResponse.json();
@@ -139,6 +158,38 @@ test('admin can export an encrypted file and restore it by replacing current use
     }
 });
 
+test('a shared password saved in backup settings unlocks both online and offline backup without an environment secret', async () => {
+    const app = await createTestApp();
+    try {
+        const missingKeyResponse = await app.json('/api/admin/backups/export', {});
+        const missingKey = await missingKeyResponse.json();
+        assert.equal(missingKeyResponse.status, 400);
+        assert.match(missingKey.message, /统一备份口令/);
+
+        const saved = await app.json('/api/admin/backups/settings', {
+            passphrase: PASSPHRASE,
+            enabled: false,
+            storageId: '',
+            path: 'webdisk-backups',
+            frequencyHours: 24,
+            retentionCount: 7,
+            backupOnChange: true,
+            changeDebounceMinutes: 15
+        });
+        assert.equal(saved.status, 200, await saved.clone().text());
+        const response = await app.json('/api/admin/backups/export', {});
+        assert.equal(response.status, 200, await response.clone().text());
+        const payload = await decryptBackup(await response.text(), PASSPHRASE);
+        assert.equal(payload.format, 'webdisk-system-backup');
+
+        const dashboard = await app.request('/api/admin/backups').then(result => result.json());
+        assert.equal(dashboard.encryptionConfigured, true);
+        assert.equal(JSON.stringify(dashboard).includes(PASSPHRASE), false, 'the password must never be returned to the browser');
+    } finally {
+        await closeApp(app);
+    }
+});
+
 test('online WebDAV backup is encrypted, retains the newest configured copies, and restores from remote', async () => {
     const dav = await startFakeWebDAV();
     const config = {
@@ -148,9 +199,10 @@ test('online WebDAV backup is encrypted, retains the newest configured copies, a
         }],
         defaultStorageId: 'backup-dav'
     };
-    const app = await createTestApp({ config, env: { BACKUP_ENCRYPTION_KEY: PASSPHRASE } });
+    const app = await createTestApp({ config });
     try {
         const settings = {
+            passphrase: PASSPHRASE,
             enabled: false,
             storageId: 'backup-dav',
             path: 'system/snapshots',
@@ -173,6 +225,10 @@ test('online WebDAV backup is encrypted, retains the newest configured copies, a
         const firstArchive = Buffer.from(firstObject).toString('utf8');
         const firstPayload = await decryptBackup(firstArchive, PASSPHRASE);
         assert.equal(firstPayload.config.storages[0].config.password, 'backup-dav-secret');
+        const offlineResponse = await app.json('/api/admin/backups/export', {});
+        assert.equal(offlineResponse.status, 200, await offlineResponse.clone().text());
+        const offlinePayload = await decryptBackup(await offlineResponse.text(), PASSPHRASE);
+        assert.equal(offlinePayload.format, firstPayload.format, 'offline and online archives must share the same encryption key');
 
         const dashboardResponse = await app.request('/api/admin/backups');
         const dashboard = await dashboardResponse.json();
@@ -216,6 +272,64 @@ test('online WebDAV backup is encrypted, retains the newest configured copies, a
         assert.equal(dav.objects.size, 1, 'automatic change backup must still respect remote retention');
     } finally {
         await app.d1.close();
+        await new Promise(resolve => dav.server.close(resolve));
+    }
+});
+
+test('admin can add a backup-only WebDAV destination without mounting or changing default storage', async () => {
+    const dav = await startFakeWebDAV();
+    const app = await createTestApp();
+    try {
+        const passwordSaved = await app.json('/api/admin/backups/settings', {
+            passphrase: PASSPHRASE,
+            enabled: false,
+            storageId: '',
+            path: 'system-backups',
+            frequencyHours: 24,
+            retentionCount: 7,
+            backupOnChange: true,
+            changeDebounceMinutes: 15
+        });
+        assert.equal(passwordSaved.status, 200, await passwordSaved.clone().text());
+
+        const invalid = await app.json('/api/admin/backups/webdav-source', {
+            name: 'Bad DAV', endpoint: 'ftp://dav.example.test', username: '', password: ''
+        });
+        assert.equal(invalid.status, 400);
+
+        const addedResponse = await app.json('/api/admin/backups/webdav-source', {
+            name: '隔离备份 WebDAV',
+            endpoint: dav.endpoint,
+            username: 'backup-user',
+            password: 'backup-only-secret'
+        });
+        const added = await addedResponse.json();
+        assert.equal(addedResponse.status, 200, JSON.stringify(added));
+        assert.equal(added.source.id, BACKUP_WEBDAV_SOURCE_ID);
+        assert.equal(added.settings.storageId, BACKUP_WEBDAV_SOURCE_ID);
+
+        const config = await app.kv.get('config', { type: 'json' });
+        assert.equal(config.backupWebDAV.backupOnly, true);
+        assert.equal(config.backupWebDAV.config.password, 'backup-only-secret');
+        assert.equal((config.storages || []).length, 0, 'backup-only target must not join normal file storage sources');
+        assert.equal((await app.db.get('SELECT COUNT(*) AS n FROM folders WHERE mount_source_id = ?', [BACKUP_WEBDAV_SOURCE_ID])).n, 0);
+
+        const normalSources = await app.request('/api/admin/storages').then(response => response.json());
+        assert.equal(normalSources.storages.length, 0);
+        assert.equal(normalSources.defaultStorageId, null, 'adding a backup-only target must not change the default file storage');
+        const dashboard = await app.request('/api/admin/backups').then(response => response.json());
+        assert.ok(dashboard.storages.some(source => source.id === BACKUP_WEBDAV_SOURCE_ID && source.type === 'webdav'));
+        assert.doesNotMatch(JSON.stringify(dashboard), /backup-only-secret/, 'dashboard must not expose WebDAV credentials');
+
+        const runResponse = await app.json('/api/admin/backups/run', {});
+        const run = await runResponse.json();
+        assert.equal(runResponse.status, 200, JSON.stringify(run));
+        assert.equal(dav.objects.size, 1);
+        const archive = Buffer.from([...dav.objects.values()][0]).toString('utf8');
+        const payload = await decryptBackup(archive, PASSPHRASE);
+        assert.equal(payload.config.backupWebDAV.config.password, 'backup-only-secret');
+    } finally {
+        await closeApp(app);
         await new Promise(resolve => dav.server.close(resolve));
     }
 });
@@ -271,9 +385,10 @@ test('Telegram backup retention preserves every old message ID and archive for o
         }],
         defaultStorageId: 'backup-telegram'
     };
-    const app = await createTestApp({ config, env: { BACKUP_ENCRYPTION_KEY: PASSPHRASE } });
+    const app = await createTestApp({ config });
     try {
         const settings = {
+            passphrase: PASSPHRASE,
             enabled: false,
             storageId: 'backup-telegram',
             path: 'archive-label',

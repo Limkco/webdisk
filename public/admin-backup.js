@@ -4,6 +4,8 @@ document.addEventListener('DOMContentLoaded', () => {
     const historyEl = byId('backupHistory');
     const storageSelect = byId('backupStorageId');
     let dashboard = null;
+    let selectedBackupStorageId = '';
+    const ADD_WEBDAV_OPTION = '__add_backup_webdav__';
 
     function setStatus(message, error = false) {
         if (!statusEl) return;
@@ -50,11 +52,16 @@ document.addEventListener('DOMContentLoaded', () => {
         (sources || []).forEach(source => {
             const option = document.createElement('option');
             option.value = source.id;
-            option.textContent = `${source.name} (${String(source.type).toUpperCase()})${source.enabled ? '' : ' - 已停用'}`;
+            option.textContent = `${source.name} (${String(source.type).toUpperCase()})${source.backupOnly ? ' - 仅备份' : ''}${source.enabled ? '' : ' - 已停用'}`;
             option.disabled = !source.enabled;
             storageSelect.appendChild(option);
         });
+        const addWebdav = document.createElement('option');
+        addWebdav.value = ADD_WEBDAV_OPTION;
+        addWebdav.textContent = '＋ 新增 WebDAV 备份源';
+        storageSelect.appendChild(addWebdav);
         storageSelect.value = selectedId || '';
+        selectedBackupStorageId = storageSelect.value;
     }
 
     function renderHistory(backups) {
@@ -98,15 +105,22 @@ document.addEventListener('DOMContentLoaded', () => {
         populateStorageSources(data.storages, settings.storageId);
 
         const keyStatus = byId('backupEncryptionStatus');
-        if (data.encryptionConfigured) {
-            keyStatus.textContent = '在线自动备份加密密钥已配置。请保管好该密钥；更换密钥后，旧的在线备份需要原密钥才能解密。';
-            keyStatus.style.background = '#e8f5e9';
-            keyStatus.style.color = '#246b37';
-        } else {
-            keyStatus.textContent = '在线备份尚未配置加密密钥。请在 Cloudflare Pages Secrets 设置 BACKUP_ENCRYPTION_KEY（至少 12 个字符）并重新部署；例如：npx wrangler pages secret put BACKUP_ENCRYPTION_KEY --project-name cfilemanger。';
-            keyStatus.style.background = '#fff8e1';
-            keyStatus.style.color = '#7a5b00';
+        const encryptionConfigured = data.encryptionConfigured === true;
+        if (keyStatus) {
+            if (encryptionConfigured) {
+                keyStatus.textContent = '统一备份口令已配置。在线与离线备份共用此口令；输入新口令并保存可更换，留空则保持不变。';
+                keyStatus.style.background = '#e8f5e9';
+                keyStatus.style.color = '#246b37';
+            } else {
+                keyStatus.textContent = '尚未设置统一备份口令。请在上方输入一个非空口令并点击“保存自动备份设置”；长度不限。';
+                keyStatus.style.background = '#fff8e1';
+                keyStatus.style.color = '#7a5b00';
+            }
         }
+        ['runBackupNowBtn', 'downloadBackupBtn', 'restoreBackupFileBtn'].forEach(id => {
+            const button = byId(id);
+            if (button) button.disabled = !encryptionConfigured;
+        });
         const state = data.state || {};
         const schedule = data.scheduleNote ? `${data.scheduleNote} ` : '';
         const last = state.lastBackupAt ? `最近备份：${formatTime(state.lastBackupAt)}。` : '尚无在线备份。';
@@ -127,6 +141,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function readSettingsForm() {
         return {
+            passphrase: byId('backupPassphrase').value,
             enabled: byId('backupEnabled').checked,
             storageId: storageSelect.value,
             path: byId('backupPath').value.trim(),
@@ -142,7 +157,8 @@ document.addEventListener('DOMContentLoaded', () => {
             const data = await requestJson('/api/admin/backups/settings', {
                 method: 'POST', body: JSON.stringify(readSettingsForm())
             });
-            setStatus('自动备份设置已保存。');
+            setStatus('备份设置与统一口令已保存。');
+            byId('backupPassphrase').value = '';
             if (dashboard) dashboard.settings = data.settings;
             await refreshDashboard();
         } catch (error) { setStatus(`保存失败：${error.message}`, true); }
@@ -161,9 +177,7 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     byId('downloadBackupBtn')?.addEventListener('click', async () => {
-        const passwordInput = byId('backupPassphrase');
-        const passphrase = passwordInput.value;
-        if (passphrase.length < 12) return setStatus('离线备份口令至少需要 12 个字符。', true);
+        if (!dashboard?.encryptionConfigured) return setStatus('请先在上方设置并保存统一备份口令。', true);
         const button = byId('downloadBackupBtn');
         button.disabled = true;
         try {
@@ -171,7 +185,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 method: 'POST',
                 credentials: 'same-origin',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ passphrase })
+                body: '{}'
             });
             if (!response.ok) {
                 const data = await response.json().catch(() => ({}));
@@ -188,8 +202,7 @@ document.addEventListener('DOMContentLoaded', () => {
             link.click();
             link.remove();
             setTimeout(() => URL.revokeObjectURL(url), 1000);
-            setStatus('加密备份文件已下载。请记住口令；没有该口令无法恢复。');
-            passwordInput.value = '';
+            setStatus('加密备份文件已下载；在线与离线备份共用已保存的统一口令。');
         } catch (error) { setStatus(`下载备份失败：${error.message}`, true); }
         finally { button.disabled = false; }
     });
@@ -213,9 +226,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
     byId('restoreBackupFileBtn')?.addEventListener('click', async () => {
         const file = byId('restoreBackupFile').files?.[0];
-        const passphrase = byId('restorePassphrase').value;
         if (!file) return setStatus('请先选择备份文件。', true);
-        if (passphrase.length < 12) return setStatus('恢复口令至少需要 12 个字符。', true);
+        if (!dashboard?.encryptionConfigured) return setStatus('请先在上方设置并保存该备份使用的口令。', true);
         if (!await confirmReplacement()) return;
 
         const button = byId('restoreBackupFileBtn');
@@ -224,17 +236,36 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const form = new FormData();
             form.append('backupFile', file, file.name);
-            form.append('passphrase', passphrase);
             form.append('replace', 'true');
             const data = await requestJson('/api/admin/backups/restore-file', { method: 'POST', body: form });
             setStatus(`${data.message || '恢复成功'}；页面即将转到登录页。`);
-            byId('restorePassphrase').value = '';
+            byId('restoreBackupFile').value = '';
             setTimeout(() => { window.location.href = '/login'; }, 2500);
         } catch (error) { setStatus(`文件恢复失败：${error.message}`, true); }
         finally { button.disabled = false; }
     });
 
+    function closeBackupWebdavForm() {
+        const form = byId('backupWebdavAddForm');
+        if (form) form.style.display = 'none';
+        byId('backupWebdavName').value = '';
+        byId('backupWebdavEndpoint').value = '';
+        byId('backupWebdavUsername').value = '';
+        byId('backupWebdavPassword').value = '';
+    }
+
     storageSelect?.addEventListener('change', () => {
+        if (storageSelect.value === ADD_WEBDAV_OPTION) {
+            storageSelect.value = selectedBackupStorageId || '';
+            const form = byId('backupWebdavAddForm');
+            if (form) form.style.display = '';
+            byId('backupWebdavEndpoint').focus();
+            return;
+        }
+
+        selectedBackupStorageId = storageSelect.value;
+        const form = byId('backupWebdavAddForm');
+        if (form) form.style.display = 'none';
         const source = dashboard?.storages?.find(item => item.id === storageSelect.value);
         const help = byId('backupDestinationHelp');
         if (!source) {
@@ -244,6 +275,35 @@ document.addEventListener('DOMContentLoaded', () => {
         } else {
             help.textContent = `${String(source.type).toUpperCase()} 备份会写入所选源下的该目录；不会写入网盘数据库索引。保留份数按此存储源和目录分别计算。`;
         }
+    });
+
+    byId('cancelBackupWebdavSourceBtn')?.addEventListener('click', closeBackupWebdavForm);
+    byId('saveBackupWebdavSourceBtn')?.addEventListener('click', async () => {
+        const endpoint = byId('backupWebdavEndpoint').value.trim();
+        if (!endpoint) return setStatus('请填写 WebDAV 地址。', true);
+        try {
+            const parsed = new URL(endpoint);
+            if (!['http:', 'https:'].includes(parsed.protocol)) return setStatus('WebDAV 地址必须使用 HTTP 或 HTTPS。', true);
+        } catch (error) { return setStatus('请输入有效的 WebDAV 地址。', true); }
+
+        const button = byId('saveBackupWebdavSourceBtn');
+        button.disabled = true;
+        setStatus('正在保存专用 WebDAV 备份源…');
+        try {
+            const result = await requestJson('/api/admin/backups/webdav-source', {
+                method: 'POST',
+                body: JSON.stringify({
+                    name: byId('backupWebdavName').value.trim(),
+                    endpoint,
+                    username: byId('backupWebdavUsername').value.trim(),
+                    password: byId('backupWebdavPassword').value
+                })
+            });
+            closeBackupWebdavForm();
+            await refreshDashboard();
+            setStatus(`WebDAV 备份源「${result.source.name}」已添加并选中；它不会挂载到文件列表。`);
+        } catch (error) { setStatus(`添加 WebDAV 备份源失败：${error.message}`, true); }
+        finally { button.disabled = false; }
     });
 
     refreshDashboard();

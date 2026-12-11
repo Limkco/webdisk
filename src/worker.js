@@ -11,8 +11,9 @@ import Database from './database.js';
 import ConfigManager, { RECORDING_FLAGS, invalidateConfigCache, BACKUP_CONFIG_REVISION_KEY, incrementBackupConfigRevision } from './config.js';
 import { BACKUP_LIMITS, createBackupPayload, decryptBackup, encryptBackup, restoreDatabase, validateBackupPayload } from './backup.js';
 import {
-    createOnlineBackup, getBackupDashboard, loadBackupSettings, maybeRunAutomaticBackup,
-    normalizeBackupSettings, prepareBackupConfig, restoreOnlineBackup, saveBackupSettings,
+    BACKUP_WEBDAV_SOURCE_ID, createOnlineBackup, getBackupDashboard, getBackupEncryptionKey, getBackupStorageConfig,
+    loadBackupSettings, maybeRunAutomaticBackup, normalizeBackupSettings, prepareBackupConfig, restoreOnlineBackup,
+    saveBackupEncryptionKey, saveBackupSettings,
     saveRestoreState, validateBackupSettingsInput, withBackupLock
 } from './backup-service.js';
 import * as data from './data.js';
@@ -1153,10 +1154,50 @@ app.post('/api/admin/backups/settings', adminMiddleware, async (c) => {
     try {
         const config = await c.get('configManager').load({ force: true });
         const settings = validateBackupSettingsInput(body, config);
+        const passphrase = typeof body?.passphrase === 'string' ? body.passphrase : '';
+        if (settings.enabled && !passphrase) await getBackupEncryptionKey(c.env.CONFIG_KV, c.env);
+        if (passphrase.length > 0) await saveBackupEncryptionKey(c.env.CONFIG_KV, passphrase);
         await saveBackupSettings(c.env.CONFIG_KV, settings);
         return c.json({ success: true, settings });
     } catch (error) {
         return c.json({ success: false, message: error.message || '保存备份设置失败' }, 400);
+    }
+});
+
+app.post('/api/admin/backups/webdav-source', adminMiddleware, async (c) => {
+    const body = await c.req.json().catch(() => null);
+    try {
+        const endpoint = String(body?.endpoint || '').trim();
+        let parsedEndpoint;
+        try { parsedEndpoint = new URL(endpoint); } catch (error) {
+            throw new Error('请输入有效的 WebDAV 地址');
+        }
+        if (!['http:', 'https:'].includes(parsedEndpoint.protocol)) throw new Error('WebDAV 地址必须使用 HTTP 或 HTTPS');
+
+        const manager = c.get('configManager');
+        const config = await manager.load({ force: true });
+        const previous = config.backupWebDAV?.id === BACKUP_WEBDAV_SOURCE_ID ? config.backupWebDAV : null;
+        const name = data.sanitizeName(body?.name) || '专用 WebDAV 备份';
+        const username = String(body?.username || '').trim() || previous?.config?.username || '';
+        const password = typeof body?.password === 'string' && body.password.length > 0
+            ? body.password
+            : previous?.config?.password || '';
+        const source = {
+            id: BACKUP_WEBDAV_SOURCE_ID,
+            type: 'webdav',
+            name,
+            enabled: true,
+            backupOnly: true,
+            config: { endpoint, username, password }
+        };
+        // 只验证适配器配置，不创建挂载目录，也不改变网盘默认存储源。
+        getStorageById(source.id, getBackupStorageConfig({ ...config, backupWebDAV: source }), c.env);
+        await manager.patch({ backupWebDAV: source });
+        const currentSettings = await loadBackupSettings(c.env.CONFIG_KV);
+        const settings = await saveBackupSettings(c.env.CONFIG_KV, { ...currentSettings, storageId: source.id });
+        return c.json({ success: true, source: { id: source.id, type: source.type, name: source.name, enabled: true }, settings });
+    } catch (error) {
+        return c.json({ success: false, message: error.message || '保存 WebDAV 备份源失败' }, 400);
     }
 });
 
@@ -1170,8 +1211,8 @@ app.post('/api/admin/backups/run', adminMiddleware, async (c) => {
 });
 
 app.post('/api/admin/backups/export', adminMiddleware, async (c) => {
-    const body = await c.req.json().catch(() => ({}));
     try {
+        const encryptionKey = await getBackupEncryptionKey(c.env.CONFIG_KV, c.env);
         const configRevision = Number(await c.env.CONFIG_KV.get(BACKUP_CONFIG_REVISION_KEY)) || 0;
         const config = await c.get('configManager').load({ force: true });
         const settings = await loadBackupSettings(c.env.CONFIG_KV);
@@ -1183,7 +1224,7 @@ app.post('/api/admin/backups/export', adminMiddleware, async (c) => {
         if ((Number(await c.env.CONFIG_KV.get(BACKUP_CONFIG_REVISION_KEY)) || 0) !== configRevision) {
             throw new Error('系统配置在生成备份时发生了变化，请稍后重试');
         }
-        const archive = await encryptBackup(payload, body?.passphrase);
+        const archive = await encryptBackup(payload, encryptionKey);
         const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z');
         return c.body(archive, 200, {
             'Content-Type': 'application/vnd.webdisk.backup+json',
@@ -1197,13 +1238,14 @@ app.post('/api/admin/backups/export', adminMiddleware, async (c) => {
 
 app.post('/api/admin/backups/restore-file', adminMiddleware, async (c) => {
     try {
+        const encryptionKey = await getBackupEncryptionKey(c.env.CONFIG_KV, c.env);
         const body = await c.req.parseBody();
         const file = body.backupFile || body.file;
         if (!file || typeof file.text !== 'function') return c.json({ success: false, message: '请选择备份文件' }, 400);
         if (Number(file.size) > BACKUP_LIMITS.maxEnvelopeBytes) return c.json({ success: false, message: '备份文件超过安全大小上限' }, 400);
         if (String(body.replace || '') !== 'true') return c.json({ success: false, message: '恢复前必须确认替换现有数据' }, 400);
         const archive = await file.text();
-        const payload = await decryptBackup(archive, String(body.passphrase || ''));
+        const payload = await decryptBackup(archive, encryptionKey);
         await applyBackupRestore(c, payload);
         return c.json({ success: true, message: '恢复成功；为保护账户安全，所有登录会话已注销，请重新登录' });
     } catch (error) {

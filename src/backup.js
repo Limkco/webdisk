@@ -1,7 +1,9 @@
 const BACKUP_FORMAT = 'webdisk-system-backup';
 const BACKUP_VERSION = 1;
-const PBKDF2_ITERATIONS = 210_000;
-const MIN_PASSPHRASE_LENGTH = 12;
+// Cloudflare Workers Web Crypto rejects PBKDF2 iteration counts above 100,000.
+const PBKDF2_ITERATIONS = 100_000;
+const MIN_PBKDF2_ITERATIONS = 100_000;
+const MAX_PBKDF2_ITERATIONS = 100_000;
 const MAX_ENVELOPE_BYTES = 100 * 1024 * 1024;
 const MAX_PLAINTEXT_BYTES = 120 * 1024 * 1024;
 const MAX_BACKUP_ROWS = 500_000;
@@ -26,7 +28,7 @@ export const BACKUP_TABLES = Object.freeze([
 ]);
 
 export const BACKUP_LIMITS = Object.freeze({
-    minPassphraseLength: MIN_PASSPHRASE_LENGTH,
+    pbkdf2Iterations: PBKDF2_ITERATIONS,
     maxEnvelopeBytes: MAX_ENVELOPE_BYTES,
     maxPlaintextBytes: MAX_PLAINTEXT_BYTES,
     maxRows: MAX_BACKUP_ROWS
@@ -188,8 +190,8 @@ export async function decryptBackup(serialized, passphrase) {
         throw new Error('不支持此加密备份格式');
     }
     const iterations = Number(envelope.iterations);
-    if (!Number.isInteger(iterations) || iterations < 100_000 || iterations > 500_000) {
-        throw new Error('备份文件中的密钥派生参数无效');
+    if (!Number.isInteger(iterations) || iterations < MIN_PBKDF2_ITERATIONS || iterations > MAX_PBKDF2_ITERATIONS) {
+        throw new Error('备份文件使用了当前运行环境不支持的 PBKDF2 次数');
     }
 
     let plaintext;
@@ -273,8 +275,8 @@ export async function restoreDatabase(db, payload) {
 }
 
 export function validatePassphrase(passphrase) {
-    if (typeof passphrase !== 'string' || passphrase.length < MIN_PASSPHRASE_LENGTH) {
-        throw new Error(`备份口令至少需要 ${MIN_PASSPHRASE_LENGTH} 个字符`);
+    if (typeof passphrase !== 'string' || passphrase.length === 0) {
+        throw new Error('备份口令未配置');
     }
     return passphrase;
 }
