@@ -1,7 +1,7 @@
 export const USER_PERMISSION_DEFINITIONS = Object.freeze([
     { key: 'viewHidden', label: '隐藏可见', description: '允许访问管理员隐藏的挂载目录。' },
     { key: 'passwordBypass', label: '无需密码访问', description: '允许访问设置了文件夹密码的目录及内容。' },
-    { key: 'write', label: '写入内容', description: '创建目录、上传文件、在线修改或覆盖文件。' },
+    { key: 'write', label: '写入内容', description: '创建目录、上传文件、在线修改或覆盖文件，以及设置或移除本人目录（包括挂载目录）的密码。' },
     { key: 'rename', label: '重命名', description: '重命名文件和文件夹。' },
     { key: 'move', label: '移动', description: '移动文件和文件夹。' },
     { key: 'copy', label: '复制', description: '允许通过 WebDAV COPY 方法复制文件。' },

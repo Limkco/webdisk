@@ -26,6 +26,11 @@ const xmlEscape = (value) => String(value)
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
 
+function isInternalKey(key) {
+    const safe = toSafeStorageKey(key || '');
+    return /^(?:\.webdisk-versions|\.webdisk-trash)(?:\/|$)/i.test(safe);
+}
+
 function encodeHref(segments, isCollection) {
     const path = segments.map(s => encodeURIComponent(s)).join('/');
     return `${DAV_PREFIX}/${path}${isCollection ? '/' : ''}`;
@@ -338,7 +343,7 @@ async function rewriteMountedPrefix(db, sourceId, oldPath, newPath, config) {
     const newKey = toSafeStorageKey(newNormalized);
     if (!oldKey) return;
     const files = await db.all(
-        `SELECT ${data.SAFE_SELECT_MESSAGE_ID}, user_id, folder_id, storage_id, storage_type
+        `SELECT ${data.SAFE_SELECT_MESSAGE_ID}, user_id, folder_id, file_id, storage_id, storage_type
          FROM files WHERE storage_id = ? OR (storage_id IS NULL AND storage_type = 'webdav')`,
         [sourceId]
     );
@@ -655,6 +660,15 @@ export function createWebDavHandler({ rateLimit, clientIp }) {
             const mount = await getMountState(db, parent.id, user.id, config, c.env, { allowHiddenMounts });
             if (mount?.forbidden) return davError(mount.forbidden === 'hidden' ? 404 : 403, '目标挂载目录不可访问');
             if (mount && !mount.isWebDAV) return davError(403, '当前挂载源不支持通过 WebDAV 写入');
+            let targetKey = null;
+            if (mount) {
+                try {
+                    targetKey = toSafeStorageKey(joinMountedPath(mount.path, name));
+                } catch (e) {
+                    return davError(400, e.message || 'Invalid WebDAV Path');
+                }
+                if (isInternalKey(targetKey)) return davError(403, '系统保留目录不能通过 WebDAV 修改');
+            }
 
             const body = await c.req.arrayBuffer();
             if (body.byteLength > MAX_PUT_BYTES) return davError(413, 'Payload Too Large');
@@ -675,7 +689,6 @@ export function createWebDavHandler({ rateLimit, clientIp }) {
             if (!storage) return davError(500, 'Storage Not Configured');
 
             try {
-                const targetKey = mount ? toSafeStorageKey(joinMountedPath(mount.path, name)) : null;
                 // 普通后端由 upload() 生成隔离 key；挂载 WebDAV 则写入该用户拥有的源路径。
                 const up = mount
                     ? await storage.putObject(targetKey, new Blob([body], { type: contentType }), contentType)
@@ -743,7 +756,7 @@ export function createWebDavHandler({ rateLimit, clientIp }) {
                     ? await getMountState(db, resolved.parent.id, user.id, config, c.env, { allowHiddenMounts })
                     : await getMountState(db, resolved.folder.id, user.id, config, c.env, { allowHiddenMounts });
                 if (mount?.forbidden) return davError(mount.forbidden === 'hidden' ? 404 : 403, '挂载目录不可访问');
-                if (mount?.isMountRoot) return davError(403, '不能删除全局挂载入口');
+                if (resolved.type === 'folder' && mount?.isMountRoot) return davError(403, '不能删除全局挂载入口');
                 if (mount?.isWebDAV) {
                     if (resolved.type === 'file') {
                         const key = toSafeStorageKey(resolved.file.file_id || joinMountedPath(mount.path, resolved.file.fileName));
@@ -814,7 +827,9 @@ export function createWebDavHandler({ rateLimit, clientIp }) {
             const destName = destSegments[destSegments.length - 1];
             if (data.sanitizeName(destName) !== destName) return davError(400, '目标名称包含不支持的字符');
             if (dest.type === 'missing' && dest.parentMissing) return davError(409, '目标父目录不存在');
-            const destParent = dest.type === 'folder' ? dest.folder : dest.parent;
+            const destParent = dest.type === 'folder'
+                ? (dest.folder.parent_id == null ? null : { id: dest.folder.parent_id })
+                : dest.parent;
             if (!destParent) return davError(409, 'Conflict');
             if (dest.type !== 'missing' && !overwrite) return davError(412, 'Precondition Failed');
             if (dest.type !== 'missing' && overwrite && !hasUserPermission(user, 'delete')) {

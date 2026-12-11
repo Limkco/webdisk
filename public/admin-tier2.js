@@ -1,5 +1,5 @@
     // =========================================================================
-    // 第二梯队：连接测试 / 存储对账 / 邀请码 / 用量统计 / 审计日志 / 强制下线
+    // 管理后台：存储源配置 / 连接测试 / 对账 / 邀请码 / 用量 / 审计 / 强制下线
     // =========================================================================
 
     function esc(text) {
@@ -43,14 +43,21 @@
 
     async function runReconcile() {
         const userId = document.getElementById('reconcileUserSelect').value;
+        const storageId = document.getElementById('reconcileStorageSelect')?.value;
         const deleteOrphans = document.getElementById('reconcileDeleteOrphans').checked;
         const box = document.getElementById('reconcileResult');
+        if (!storageId) {
+            box.textContent = '请选择一个启用的存储源。';
+            return;
+        }
         box.innerHTML = '正在对账，请稍候...';
         try {
-            const res = await axios.post('/api/admin/reconcile', { userId: userId || undefined, deleteOrphans });
+            const res = await axios.post('/api/admin/reconcile', {
+                userId: userId || undefined, storageId, deleteOrphans
+            });
             const r = res.data.report;
             box.innerHTML = `
-                <p>后端：<strong>${esc(r.storageType)}</strong>，检查了 ${r.checked} 个文件${r.truncated ? '（已达单次上限，结果可能不完整）' : ''}。</p>
+                <p>后端：<strong>${esc(r.storageName || r.storageId || r.storageType)}</strong> (${esc(r.storageType)})，检查了 ${r.checked} 个文件${r.truncated ? '（已达单次上限，结果可能不完整）' : ''}。</p>
                 <p style="color:${r.missing.length ? '#dc3545' : '#28a745'};">记录存在但对象缺失：${r.missing.length} 个</p>
                 ${r.missing.slice(0, 20).map(m => `<div style="color:#dc3545;">· ${esc(m.fileName)}（${esc(m.error || '对象不存在')}）</div>`).join('')}
                 <p style="color:${r.orphans.length ? '#856404' : '#28a745'};">孤儿对象：${r.orphans.length} 个${res.data.removedOrphans ? `（已删除 ${res.data.removedOrphans} 个）` : ''}</p>
@@ -135,9 +142,35 @@
     }
 
     // ---------------------------------------------------------------------
-    // 多存储源：源列表 CRUD + 目录挂载
+    // 多存储源：源配置 CRUD + 新建挂载入口设置与改名
     // ---------------------------------------------------------------------
     let storageSources = [];
+    let defaultStorageSourceId = null;
+
+    function updateMaintenanceStorageSelects() {
+        const selectable = storageSources.filter(source => source.enabled !== false && source.type !== 'telegram');
+        for (const selectId of ['scanStorageSelect', 'reconcileStorageSelect']) {
+            const select = document.getElementById(selectId);
+            if (!select) continue;
+            const previous = select.value;
+            select.replaceChildren();
+            if (selectable.length === 0) {
+                const option = new Option('没有可扫描/对账的启用存储源', '');
+                option.disabled = true;
+                select.add(option);
+                continue;
+            }
+            for (const source of selectable) {
+                select.add(new Option(`${source.name || source.id} (${storageTypeLabel(source.type)})`, source.id));
+            }
+            const preferred = selectable.some(source => source.id === previous)
+                ? previous
+                : selectable.some(source => source.id === defaultStorageSourceId)
+                    ? defaultStorageSourceId
+                    : selectable[0].id;
+            select.value = preferred;
+        }
+    }
 
     function storageTypeLabel(type) {
         return ({ s3: 'S3', webdav: 'WebDAV', telegram: 'Telegram', r2: 'R2' })[type] || type;
@@ -145,26 +178,12 @@
 
     async function loadStorageSources() {
         const tbody = document.getElementById('storageSourceList');
-        await loadMountFolders();
         try {
             const res = await axios.get('/api/admin/storages');
             storageSources = res.data.storages || [];
             const defaultId = res.data.defaultStorageId;
-            const select = document.getElementById('mountSourceId');
-            if (select) {
-                const previousSelection = select.value;
-                const enabledSources = storageSources.filter(source => source.enabled !== false);
-                select.innerHTML = enabledSources.length
-                    ? '<option value="">-- 选择已启用的源 --</option>'
-                    : '<option value="">-- 没有已启用的源 --</option>';
-                select.innerHTML += enabledSources
-                    .map(source => `<option value="${esc(source.id)}">${esc(source.name)}（${storageTypeLabel(source.type)}）</option>`)
-                    .join('');
-                select.disabled = enabledSources.length === 0;
-                if (enabledSources.some(source => source.id === previousSelection)) {
-                    select.value = previousSelection;
-                }
-            }
+            defaultStorageSourceId = defaultId || null;
+            updateMaintenanceStorageSelects();
             if (!tbody) return;
             const addDetails = document.getElementById('addStorageDetails');
             if (storageSources.length === 0) {
@@ -204,38 +223,7 @@
                     </td>
                 </tr>`).join('');
         } catch (e) {
-            const select = document.getElementById('mountSourceId');
-            if (select) {
-                select.innerHTML = '<option value="">-- 加载存储源失败 --</option>';
-                select.disabled = true;
-            }
             if (tbody) tbody.innerHTML = `<tr><td colspan="5" style="color:#dc3545;">加载失败：${esc(e.response?.data?.message || e.message)}</td></tr>`;
-        }
-    }
-
-    async function loadMountFolders() {
-        const select = document.getElementById('mountFolderId');
-        if (!select) return;
-        const previousSelection = select.value;
-        select.disabled = true;
-        select.innerHTML = '<option value="">-- 正在加载目录 --</option>';
-        try {
-            const res = await axios.get('/api/admin/mount-folders');
-            const folders = res.data.folders || [];
-            select.innerHTML = folders.length
-                ? '<option value="">-- 选择文件夹 --</option>'
-                : '<option value="">-- 没有可挂载或可解除的目录 --</option>';
-            select.innerHTML += folders.map(folder => {
-                const status = folder.mounted ? '已挂载，可解除' : '空目录，可挂载';
-                return `<option value="${esc(folder.id)}" data-mountable="${folder.mountable ? '1' : '0'}" data-mounted="${folder.mounted ? '1' : '0'}">${esc(folder.path)}（${status}）</option>`;
-            }).join('');
-            select.disabled = folders.length === 0;
-            if (folders.some(folder => String(folder.id) === previousSelection)) {
-                select.value = previousSelection;
-            }
-        } catch (e) {
-            select.innerHTML = '<option value="">-- 加载目录列表失败 --</option>';
-            select.disabled = true;
         }
     }
 
@@ -243,10 +231,10 @@
     function renderSourceMounts(s) {
         const mounts = s.mounts || [];
         if (mounts.length === 0) {
-            return '<br><span style="font-size:0.75rem;color:#999;">未挂载目录（只作默认源用）</span>';
+            return '<br><span style="font-size:0.75rem;color:#999;">未配置挂载目录</span>';
         }
         const duplicateWarning = mounts.length > 1
-            ? `<br><span style="font-size:0.75rem;color:#b45309;">检测到旧数据中有 ${mounts.length} 个配置挂载根（不含用户别名）；请管理员逐个解除多余挂载，系统不会自动删除。</span>`
+            ? `<br><span style="font-size:0.75rem;color:#b45309;">检测到旧数据中有 ${mounts.length} 个配置挂载根（不含用户别名）；停用不会解除挂载关系，系统也不会静默删除。</span>`
             : '';
         return duplicateWarning + mounts.map(m => {
             const owner = m.ownerName ? ` · 所属管理员：${esc(m.ownerName)}` : '';
@@ -254,13 +242,10 @@
                 ? `<button type="button" class="btn btn-sm" data-mount-rename="${esc(m.id)}" data-mount-name="${esc(m.name)}"
                     style="padding:1px 5px;font-size:0.7rem;margin-left:4px;">改名</button>`
                 : '';
-            const unmountControl = `<button type="button" class="btn btn-sm" data-mount-unmount="${esc(m.id)}" data-mount-name="${esc(m.name)}"
-                style="padding:1px 5px;font-size:0.7rem;margin-left:3px;">解除</button>`;
-            const controls = renameControl + unmountControl;
             return `<br><span style="font-size:0.75rem;color:#0a7;">
                 <i class="fas fa-folder"></i> ${esc(m.name)}
                 <span style="color:#999;">→ ${esc(m.path)}</span>${owner}
-                ${controls}
+                ${renameControl}
             </span>`;
         }).join('');
     }
@@ -379,14 +364,14 @@
         const mountHelp = document.getElementById('newStorageMountHelp');
         if (mountHelp) {
             mountHelp.textContent = !source
-                ? '填写「挂载目录名称」会在你的根目录下创建同名文件夹并挂载到此源；之后可直接往该文件夹上传。留空则此源只作为默认源，不创建目录。'
+                ? '填写「挂载目录名称」会在你的根目录下创建同名文件夹并挂载到此源；之后可直接往该文件夹上传。留空则不创建独立挂载目录，此源仍可设为默认源。'
                 : editingStorageMount
                     ? '修改后保存存储源时，会同步重命名此挂载入口及其他用户的别名；远端路径和文件不会改变。'
                     : mounts.length > 1
-                        ? '检测到此源存在多个配置挂载根（自动生成的用户别名不计入）；这是旧数据重复挂载。请使用存储源列表中的「解除」按钮逐个处理，系统不会静默删除。'
+                        ? '检测到此源存在多个配置挂载根（自动生成的用户别名不计入）；这是旧数据重复挂载。停用不会解除挂载关系，系统不会静默删除。'
                         : mounts.length === 1
-                            ? `此挂载根属于「${mounts[0].ownerName || '其他管理员'}」；改名仅由所属管理员执行，管理员均可解除。`
-                            : '此源当前没有挂载入口。编辑配置不会自动创建目录；要新增挂载，请使用下方目录挂载功能。';
+                            ? `此挂载根属于「${mounts[0].ownerName || '其他管理员'}」；改名仅由所属管理员执行。`
+                            : '此源当前没有挂载入口。编辑仅修改源配置；若需创建挂载目录，请在添加存储源时填写目录名称。';
         }
         const cfg = (source && source.config) || {};
         setStorageField('newStorageWebdavEndpoint', cfg.endpoint);
@@ -619,95 +604,19 @@
         }
     }
 
-    async function unmountSourceFolder(folderId, name) {
-        if (!confirm(`解除「${name || '该挂载目录'}」会清理本地镜像、相关分享和私有版本对象，但保留远端实时文件。自动创建的目录会按原规则移除，手动目录会保留为空目录。确定继续？`)) return;
-        try {
-            await axios.post('/api/admin/mount', { folderId: Number(folderId), unmount: true });
-            showMsg(`已解除挂载「${name || ''}」；远端实时文件保留`);
-            await loadStorageSources();
-        } catch (e) {
-            showMsg('解除失败: ' + (e.response?.data?.message || e.message), 'error');
-        }
-    }
-
     // 点击源列表里的操作按钮（表格是动态渲染的，用委托）
     document.addEventListener('click', (e) => {
         const target = e.target instanceof Element
-            ? e.target.closest('[data-storage-default],[data-storage-toggle],[data-storage-delete],[data-storage-edit],[data-storage-test],[data-mount-rename],[data-mount-unmount]')
+            ? e.target.closest('[data-storage-default],[data-storage-toggle],[data-storage-delete],[data-storage-edit],[data-storage-test],[data-mount-rename]')
             : null;
         if (!target) return;
         if (target.dataset.mountRename) return renameMountedFolder(target.dataset.mountRename, target.dataset.mountName);
-        if (target.dataset.mountUnmount) return unmountSourceFolder(target.dataset.mountUnmount, target.dataset.mountName);
         if (target.dataset.storageDefault) return setDefaultStorageSource(target.dataset.storageDefault);
         if (target.dataset.storageEdit) return editStorageSource(target.dataset.storageEdit);
         if (target.dataset.storageTest) return testStorageSource(target.dataset.storageTest);
         if (target.dataset.storageToggle) return toggleStorageSource(target.dataset.storageToggle, target.dataset.enabled === '1');
         if (target.dataset.storageDelete) return deleteStorageSource(target.dataset.storageDelete);
     });
-
-    async function browseStoragePath() {
-        const out = document.getElementById('mountBrowseResult');
-        const sourceId = document.getElementById('mountSourceId')?.value;
-        const path = document.getElementById('mountPath')?.value?.trim() || '/';
-        if (!sourceId) return showMsg('请先选择一个存储源', 'error');
-        if (out) out.innerHTML = '读取中…';
-        try {
-            const res = await axios.get(`/api/admin/storages/${encodeURIComponent(sourceId)}/browse?path=${encodeURIComponent(path)}`);
-            const folders = res.data.folders || [];
-            const files = res.data.files || [];
-            if (out) {
-                out.innerHTML = `<div>路径 <code>${esc(res.data.path)}</code>：${folders.length} 个子目录，${files.length} 个文件</div>` +
-                    (folders.length ? `<div style="margin-top:6px;">${folders.map(f => `<a href="#" data-mount-goto="${esc(f.name)}" style="margin-right:10px;">${esc(f.name)}/</a>`).join('')}</div>` : '');
-            }
-        } catch (e) {
-            if (out) out.innerHTML = `<span style="color:#dc3545;">${esc(e.response?.data?.message || e.message)}</span>`;
-        }
-    }
-
-    // 点浏览结果里的子目录，进入下一层
-    document.addEventListener('click', (e) => {
-        const link = e.target instanceof Element ? e.target.closest('[data-mount-goto]') : null;
-        if (!link) return;
-        e.preventDefault();
-        const input = document.getElementById('mountPath');
-        if (!input) return;
-        const base = input.value.trim() || '/';
-        input.value = (base.replace(/\/+$/, '') + '/' + link.dataset.mountGoto).replace(/^\/+/, '/');
-        browseStoragePath();
-    });
-
-    async function mountFolder() {
-        const folderSelect = document.getElementById('mountFolderId');
-        const folderId = folderSelect?.value;
-        const selectedFolder = folderSelect?.selectedOptions?.[0];
-        const sourceId = document.getElementById('mountSourceId')?.value;
-        const path = document.getElementById('mountPath')?.value?.trim() || '/';
-        if (!folderId) return showMsg('请选择要挂载的空文件夹', 'error');
-        if (selectedFolder?.dataset.mountable !== '1') return showMsg('该目录已挂载或不可挂载，请选择空目录', 'error');
-        if (!sourceId) return showMsg('请选择已启用的存储源', 'error');
-        try {
-            const res = await axios.post('/api/admin/mount', { folderId: Number(folderId), sourceId, path });
-            showMsg(`已挂载到 ${res.data.path}`);
-            await loadMountFolders();
-        } catch (e) {
-            showMsg('挂载失败: ' + (e.response?.data?.message || e.message), 'error');
-        }
-    }
-
-    async function unmountFolder() {
-        const folderSelect = document.getElementById('mountFolderId');
-        const folderId = folderSelect?.value;
-        const selectedFolder = folderSelect?.selectedOptions?.[0];
-        if (!folderId) return showMsg('请选择已挂载的文件夹', 'error');
-        if (selectedFolder?.dataset.mounted !== '1') return showMsg('请选择已挂载的文件夹', 'error');
-        try {
-            await axios.post('/api/admin/mount', { folderId: Number(folderId), unmount: true });
-            showMsg('已解除挂载');
-            await loadMountFolders();
-        } catch (e) {
-            showMsg('解除失败: ' + (e.response?.data?.message || e.message), 'error');
-        }
-    }
 
     // ---------------------------------------------------------------------
     // 记录类功能开关：审计日志 / 操作记录 / 用量统计，默认全部关闭。

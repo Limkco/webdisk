@@ -140,10 +140,26 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
     const confirmationMessages = [];
     window.confirm = (message) => { confirmationMessages.push(String(message)); return true; };
     window.prompt = () => '团队资料';
-    let mountFolderLoads = 0;
     let currentUserId = 1;
     let bobIsAdmin = false;
     let bobIsDisabled = false;
+    const fetchCalls = [];
+    window.TextDecoder = TextDecoder;
+    window.fetch = async (url, options = {}) => {
+        fetchCalls.push([url, options]);
+        let delivered = false;
+        const bytes = new TextEncoder().encode('扫描完成\n');
+        return {
+            ok: true,
+            body: { getReader: () => ({
+                async read() {
+                    if (delivered) return { done: true };
+                    delivered = true;
+                    return { done: false, value: bytes };
+                }
+            }) }
+        };
+    };
     const bobPermissions = {
         viewHidden: true, passwordBypass: true, write: true, rename: true, move: true,
         copy: true, delete: true, storageRead: true, storageManage: false, share: true
@@ -186,21 +202,6 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
         'DELETE /api/admin/storages/src-a': { data: { success: true, removedMounts: [], unmountedMounts: [], purged: { files: 3, versions: 2 } } },
         'POST /api/admin/mount/rename': { data: { success: true, folderId: 20, name: '团队资料', aliasesRenamed: 3 } },
         'POST /api/admin/storage-test': { data: { success: true, message: 'S3 连接成功（存储桶: b）', latencyMs: 9 } },
-        'GET /api/admin/mount-folders': () => {
-            const folderLists = [
-                [
-                    { id: 12, name: '照片', path: '/照片', mountable: true, mounted: false },
-                    { id: 18, name: '已挂载目录', path: '/网盘', mountable: false, mounted: true }
-                ],
-                [
-                    { id: 12, name: '照片', path: '/照片', mountable: false, mounted: true },
-                    { id: 18, name: '已挂载目录', path: '/网盘', mountable: false, mounted: true }
-                ],
-                []
-            ];
-            return { data: { folders: folderLists[Math.min(mountFolderLoads++, folderLists.length - 1)] } };
-        },
-        'POST /api/admin/mount': { data: { success: true, path: '/photos' } },
         'GET /api/admin/storages': { data: {
             defaultStorageId: 'src-a',
             storages: [
@@ -304,47 +305,24 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
     assert.match(document.getElementById('adminMountBrowserContents').textContent, /nested\.txt/);
     assert.deepEqual(errors, []);
 
-    // 存储配置收敛到「存储源」这一处：不再有全局存储模式切换与三个旧配置区块
+    // 存储源通过「添加存储源」表单设置挂载；不再显示单独的已有目录挂载工作流。
     assert.equal(document.getElementById('storageModeSelect'), null, '不应再有「存储模式设置」下拉');
     assert.equal(document.getElementById('s3Section'), null, '不应再有独立的 S3 配置区块');
     assert.equal(document.getElementById('webdavSection'), null, '不应再有独立的 WebDAV 配置区块');
     assert.equal(document.getElementById('telegramSection'), null, '不应再有独立的 Telegram 配置区块');
     assert.ok(document.getElementById('multiStorageSection'), '应有存储源区块');
     assert.ok(document.getElementById('newStorageType'), '添加存储源时应能选类型');
+    assert.ok(document.getElementById('newStorageMountName'), '添加源时仍可指定挂载目录名称');
+    assert.ok(document.getElementById('newStorageMountPath'), '添加源时仍可指定远端路径');
     assert.equal(document.getElementById('newStorageQuota').type, 'number', '容量上限应以数字输入 GB');
     assert.match(document.querySelector('label[for="newStorageQuota"]').textContent, /GB/, '容量单位应明确显示为 GB');
-    const mountRow = document.querySelector('.mount-source-row');
-    assert.ok(mountRow, '高级挂载字段应有独立行样式');
-    assert.equal(mountRow.querySelectorAll('.form-group label').length, 3);
-    assert.equal(window.getComputedStyle(mountRow.querySelector('.form-group label')).minHeight, '2.6em', '三列标签统一高度，保证输入框水平对齐');
-    const mountSourceSelect = document.getElementById('mountSourceId');
-    assert.equal(mountSourceSelect.tagName, 'SELECT', '高级挂载应通过列表选择存储源');
-    assert.deepEqual([...mountSourceSelect.options].map(option => option.value), ['', 'src-a', 'src-b'], '列表仅提供已启用的源');
-    assert.equal(mountSourceSelect.disabled, false);
-    const mountFolderSelect = document.getElementById('mountFolderId');
-    assert.equal(mountFolderSelect.tagName, 'SELECT', '目标文件夹应从列表中选择，不要求手动输入 ID');
-    assert.equal(document.querySelector('input#mountFolderId'), null);
-    assert.deepEqual([...mountFolderSelect.options].map(option => option.value), ['', '12', '18']);
-    assert.match(mountFolderSelect.options[1].textContent, /\/照片.*空目录，可挂载/);
-    assert.match(mountFolderSelect.options[2].textContent, /已挂载，可解除/);
-    mountFolderSelect.value = '12';
-    mountSourceSelect.value = 'src-a';
-    document.getElementById('mountPath').value = '/photos';
-    document.querySelector('[data-action="mountFolder"]').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
-    await tick(30);
-    const mountCall = calls.find(call => call[0] === 'POST' && call[1] === '/api/admin/mount');
-    assert.deepEqual({ ...mountCall[2] }, { folderId: 12, sourceId: 'src-a', path: '/photos' });
-    assert.equal(mountFolderLoads, 2, '挂载后应刷新可选文件夹');
-    assert.equal(mountFolderSelect.disabled, false);
-    assert.equal(mountFolderSelect.options[1].dataset.mounted, '1', '成功挂载后状态应更新');
-    mountFolderSelect.value = '18';
-    document.querySelector('[data-action="unmountFolder"]').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
-    await tick(30);
-    const unmountCall = calls.find(call => call[0] === 'POST' && call[1] === '/api/admin/mount' && call[2].unmount);
-    assert.deepEqual({ ...unmountCall[2] }, { folderId: 18, unmount: true });
-    assert.equal(mountFolderLoads, 3, '解除挂载后应刷新可选文件夹');
-    assert.equal(mountFolderSelect.disabled, true, '没有可挂载或已挂载目录时禁用选择器');
-    assert.match(mountFolderSelect.options[0].textContent, /没有可挂载或可解除的目录/);
+    assert.equal(document.querySelector('.mount-source-row'), null, '不应再有「挂到已有目录（高级）」表单');
+    assert.equal(document.getElementById('mountFolderId'), null);
+    assert.equal(document.getElementById('mountSourceId'), null);
+    assert.equal(document.querySelector('[data-action="mountFolder"]'), null);
+    assert.equal(document.querySelector('[data-action="unmountFolder"]'), null);
+    assert.equal(calls.some(call => call[0] === 'GET' && call[1] === '/api/admin/mount-folders'), false,
+        '页面不再加载已有目录挂载选择器');
     assert.equal(document.querySelectorAll('#userList .user-list-item').length, 1);
     assert.equal(document.getElementById('reconcileUserSelect').options.length, 1);
     assert.equal(document.getElementById('metricsUserSelect').options.length, 2);
@@ -357,6 +335,9 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
     const rows = [...document.querySelectorAll('#storageSourceList tr')];
     assert.equal(rows.length, 3, '停用源仍保留在源列表中便于管理');
     const rowA = rows.find(r => r.textContent.includes('源A'));
+    assert.equal(rowA.querySelector('[data-mount-unmount]'), null,
+        '用户选择移除解除入口后，存储源操作区不应再提供不可从管理页恢复的操作');
+    assert.equal(document.querySelectorAll('[data-mount-unmount]').length, 0);
     assert.match(rowA.textContent, /900 B \/ 1000 B/, '有上限时显示 已用 / 上限');
     assert.match(rowA.textContent, /90\.0%/, '显示百分比');
     const barA = rowA.querySelector('div > div');
@@ -365,16 +346,10 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
     const rowDisabled = rows.find(r => r.textContent.includes('停用源'));
     assert.match(rowDisabled.textContent, /旧数据中有 2 个配置挂载根/,
         '检测到旧重复配置时明确提示，不把别名算成配置根');
-    assert.ok(rowDisabled.querySelector('[data-mount-unmount="31"]'),
-        '管理员应能解除其他管理员拥有的历史重复挂载根');
+    assert.equal(rowDisabled.querySelector('[data-mount-unmount]'), null,
+        '历史重复挂载不会暴露无法从管理页恢复的解除操作');
     assert.equal(rowDisabled.querySelector('[data-mount-rename="31"]'), null,
         '改名仍只由挂载所属管理员执行');
-    click(window, rowDisabled.querySelector('[data-mount-unmount="31"]'));
-    await tick(30);
-    const crossOwnerUnmount = calls.filter(c => c[0] === 'POST' && c[1] === '/api/admin/mount').at(-1);
-    assert.equal(crossOwnerUnmount[2].folderId, 31);
-    assert.equal(crossOwnerUnmount[2].unmount, true, '解除按钮必须按真实配置根提交 unmount');
-    assert.match(confirmationMessages.at(-1), /清理本地镜像/);
     const rowB = rows.find(r => r.textContent.includes('源B'));
     assert.match(rowB.textContent, /不限容量/, '无上限时显示不限容量');
     assert.equal(rowB.querySelectorAll('div > div').length, 0, '无上限时没有进度条');
@@ -388,8 +363,8 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
     const editStyle = window.getComputedStyle(rowA.querySelector('[data-storage-edit]'));
     assert.equal(editStyle.color, 'rgb(55, 65, 81)', '编辑按钮不能白字白底');
     assert.equal(editStyle.backgroundColor, 'rgb(255, 255, 255)', '编辑按钮应有可见的浅色背景');
-    const rowAAfterOtherUnmount = [...document.querySelectorAll('#storageSourceList tr')].find(r => r.textContent.includes('源A'));
-    const disableButton = rowAAfterOtherUnmount.querySelector('[data-storage-toggle]');
+    const rowABeforeDisable = [...document.querySelectorAll('#storageSourceList tr')].find(r => r.textContent.includes('源A'));
+    const disableButton = rowABeforeDisable.querySelector('[data-storage-toggle]');
     assert.equal(disableButton.textContent, '停用');
     assert.equal(window.getComputedStyle(disableButton).color, 'rgb(138, 90, 0)', '停用按钮应使用可读的深色文字');
 
@@ -437,10 +412,20 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
     let testCall = calls.find(c => c[0] === 'POST' && c[1] === '/api/admin/storage-test');
     assert.equal(testCall[2].id, 'src-b');
 
+    assert.equal(document.getElementById('scanStorageSelect').value, 'src-a', '扫描默认选中默认存储源');
+    assert.equal(document.getElementById('reconcileStorageSelect').value, 'src-a', '对账默认选中默认存储源');
+    window.scanStorage();
+    await tick(20);
+    assert.equal(fetchCalls.at(-1)[0], '/api/admin/scan');
+    assert.deepEqual(JSON.parse(fetchCalls.at(-1)[1].body), { userId: '2', storageId: 'src-a' });
+    assert.match(document.getElementById('scanLog').textContent, /扫描完成/);
+
     window.runReconcile();
     await tick(20);
     assert.match(document.getElementById('reconcileResult').textContent, /检查了 3 个文件/);
     assert.match(document.getElementById('reconcileResult').textContent, /lost\.txt/);
+    const reconcileCall = calls.find(c => c[0] === 'POST' && c[1] === '/api/admin/reconcile');
+    assert.equal(reconcileCall[2].storageId, 'src-a');
 
     window.createInvite();
     await tick(20);
@@ -477,7 +462,6 @@ test('admin.html：存储源管理权限只开放存储区域，普通用户无�
     const managerCalls = [];
     stubAxios(manager.window, {
         'GET /api/user/me': { data: { id: 9, username: 'operator', isAdmin: false, permissions: { storageRead: true, storageManage: true } } },
-        'GET /api/admin/mount-folders': { data: { folders: [] } },
         'GET /api/admin/storages': { data: { defaultStorageId: null, storages: [], orphanUsage: [] } }
     }, managerCalls);
     await tick(100);

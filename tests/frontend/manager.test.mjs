@@ -277,7 +277,7 @@ test('manager.js：第二梯队功能的页面交互', async (t) => {
     assert.deepEqual(errors, [], '不应有任何脚本错误');
 });
 
-test('manager.js：全局挂载入口受保护，挂载内容保留完整操作与分享', async () => {
+test('manager.js：全局挂载入口和挂载内容都可使用目录密码控制', async () => {
     const { window, document, errors } = boot('manager.html', { url: 'http://localhost/view/enc-root' });
     const calls = [];
     const responses = {
@@ -327,6 +327,7 @@ test('manager.js：全局挂载入口受保护，挂载内容保留完整操作�
         assert.equal(document.getElementById(id).style.display, 'none', `${id} must not mutate the global mount entry`);
     }
     assert.equal(document.getElementById('shareBtn').style.display, 'flex', 'global mount entries may retain public sharing');
+    assert.equal(document.getElementById('lockBtn').style.display, 'flex', '挂载根目录也应显示目录密码控制');
 
     click(document.getElementById('openBtn'));
     await tick(30);
@@ -354,7 +355,7 @@ test('manager.js：全局挂载入口受保护，挂载内容保留完整操作�
     click(folderCard);
     contextMenu(folderCard);
     await tick(80);
-    assert.equal(document.getElementById('lockBtn').style.display, 'none', 'mounted folders do not use personal folder-password controls');
+    assert.equal(document.getElementById('lockBtn').style.display, 'flex', '挂载内容中的文件夹也应显示目录密码控制');
     assert.equal(document.getElementById('renameBtn').style.display, 'flex');
     assert.equal(document.getElementById('deleteBtn').style.display, 'flex');
     assert.deepEqual(errors, [], 'global mount interactions should not produce script errors');

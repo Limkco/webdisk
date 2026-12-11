@@ -312,7 +312,9 @@
 
     async function scanStorage() {
         const uid = document.getElementById('scanUserSelect').value;
-        if(!uid) return;
+        const storageId = document.getElementById('scanStorageSelect')?.value;
+        if (!uid) return;
+        if (!storageId) return showMsg('请选择一个启用的存储源', 'error');
         const logEl = document.getElementById('scanLog');
         logEl.style.display = 'block';
         logEl.textContent = '正在发起扫描...\n';
@@ -321,8 +323,16 @@
             const response = await fetch('/api/admin/scan', {
                 method: 'POST',
                 headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({ userId: uid })
+                body: JSON.stringify({ userId: uid, storageId })
             });
+            if (!response.ok) {
+                const errorText = await response.text();
+                let message = errorText;
+                try { message = JSON.parse(errorText).message || errorText; } catch (e) {}
+                logEl.textContent += `\n扫描启动失败: ${message}`;
+                return;
+            }
+            if (!response.body) throw new Error('服务器未返回扫描日志流');
             const reader = response.body.getReader();
             const decoder = new TextDecoder();
             

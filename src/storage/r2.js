@@ -92,9 +92,15 @@ export class R2Storage {
                     updatedAt: object.uploaded ? object.uploaded.getTime() : Date.now()
                 });
             }
-            cursor = result.truncated ? result.cursor : undefined;
+            const truncated = Boolean(result.truncated);
+            const nextCursor = truncated ? result.cursor : undefined;
+            if (truncated && (typeof nextCursor !== 'string' || !nextCursor)) {
+                throw new Error('R2 列表响应缺少有效的分页游标，拒绝返回不完整结果');
+            }
+            cursor = nextCursor;
             page++;
         } while (cursor && page < 50);
+        if (cursor) throw new Error('R2 列表超过 50 页安全上限，拒绝返回不完整结果');
         return files;
     }
 }

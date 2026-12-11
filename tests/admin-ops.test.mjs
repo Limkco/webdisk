@@ -204,12 +204,16 @@ test('预签名直传 / 直链下载（S3 兼容后端）', async (t) => {
     const directPut = await fetch(ticket.url, { method: 'PUT', body: 'hello world', headers: { 'Content-Type': 'application/octet-stream' } });
     assert.equal(directPut.status, 200);
     assert.equal(s3.objects.get(ticket.key).body.toString(), 'hello world');
+    const putRequest = s3.requests.find(request => request.method === 'PUT');
+    assert.equal(putRequest.headers['content-length'], String(ticket.size));
+    assert.equal(new URL(ticket.url).searchParams.get('X-Amz-SignedHeaders'), 'content-length;host');
 
     const complete = await app.json('/api/upload/complete', {
         folderId: app.encryptedRootId,
         key: ticket.key,
         ticket: ticket.ticket,
         name: ticket.name,
+        size: ticket.size,
         contentType: 'application/octet-stream'
     });
     assert.equal(complete.status, 200);
@@ -243,7 +247,8 @@ test('预签名直传 / 直链下载（S3 兼容后端）', async (t) => {
         ticket: otherTicket.ticket,
         name: 'x.bin'
     });
-    assert.equal(crossFolder.status, 404);
+    assert.equal(crossFolder.status, 403);
+    assert.equal((await crossFolder.json()).message, '上传票据无效或已过期');
 
     // 连接测试走 ListObjectsV2
     const test = await app.json('/api/admin/storage-test', { mode: 's3' });

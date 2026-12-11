@@ -58,9 +58,6 @@
             display: inline-flex; align-items: center; padding: 0 12px; border: 1px solid #ccc; border-left: 0;
             border-radius: 0 4px 4px 0; background: #f8f9fa; color: #555; font-size: 0.9rem;
         }
-        /* 高级挂载行的第一项标签较长会折行，给三列标签统一高度，输入控件保持同一水平线。 */
-        .mount-source-row .form-group label { min-height: 2.6em; line-height: 1.3; }
-
         .user-list-item { display: flex; justify-content: space-between; align-items: center; padding: 10px; border-bottom: 1px solid #eee; }
         .user-list-item:last-child { border-bottom: none; }
         .user-info { display: flex; align-items: center; gap: 10px; }
@@ -103,7 +100,7 @@
             这里就是全部存储后端：可以添加任意多个源，<b>每个源各自选类型</b>（S3 / WebDAV / Telegram / R2），
             类型互不影响。上传时写入「目标目录所属的源」，历史文件始终从自己的源读取。
             其中「默认源」负责没有指定归属的目录；<b>每个源最多配置一个挂载目录</b>，自动生成的用户别名不算额外挂载。
-            如果发现旧数据重复挂载，页面会明确提示，需管理员逐个解除，不会静默删除。
+            如果发现旧数据重复挂载，页面会明确提示；停用源不会解除或清理既有挂载关系。
         </p>
 
         <table class="data-table" style="margin-bottom:12px;">
@@ -160,7 +157,7 @@
             </div>
             <p id="newStorageMountHelp" style="font-size:0.8rem; color:#888; margin:0 0 10px;">
                 填了「挂载目录名称」就会在你的根目录下建一个同名文件夹并挂到这个源上，
-                之后直接往那个文件夹里上传即可。留空则这个源只做「默认源」，不建目录。
+                之后直接往那个文件夹里上传即可。留空则不创建独立挂载目录；该源仍可设为默认源。
             </p>
             <div class="form-row" id="newStorageWebdavFields">
                 <div class="form-group">
@@ -218,38 +215,6 @@
             </div>
         </details>
 
-        <hr style="border:0; border-top:1px solid #eee; margin:18px 0;">
-
-        <details>
-        <summary style="cursor:pointer; font-size:0.9rem; color:#0066cc;">
-            <i class="fas fa-plug"></i> 挂到已有目录（高级）
-        </summary>
-        <p style="font-size:0.85rem; color:#666; margin:10px 0 0;">
-            直接选择文件管理器中的空文件夹和已启用的存储源，无需查找或输入 ID。空文件夹用于挂载，已挂载的文件夹可用于解除挂载；远端路径可浏览确认。
-            每个存储源最多一个配置挂载目录；要更换时先解除旧挂载。系统会保留并提示历史重复配置，不会自动删掉；自动生成的用户别名不是额外挂载点。
-            一般用不着——在上面添加存储源时填「挂载目录名称」就会自动建好目录；这里用于把已有目录挂到存储源。
-        </p>
-        <div class="form-row mount-source-row">
-            <div class="form-group">
-                <label for="mountFolderId">网盘文件夹:</label>
-                <select id="mountFolderId" class="form-control" disabled><option value="">-- 正在加载目录 --</option></select>
-            </div>
-            <div class="form-group">
-                <label for="mountSourceId">已启用的存储源:</label>
-                <select id="mountSourceId" class="form-control" disabled><option value="">-- 正在加载已启用的源 --</option></select>
-            </div>
-            <div class="form-group">
-                <label>远端路径:</label>
-                <input type="text" id="mountPath" class="form-control" value="/" placeholder="/">
-            </div>
-        </div>
-        <div style="display:flex; gap:10px; flex-wrap:wrap;">
-            <button class="btn" data-action="browseStoragePath"><i class="fas fa-folder-open"></i> 浏览该路径</button>
-            <button class="btn primary-btn" data-action="mountFolder"><i class="fas fa-link"></i> 挂载</button>
-            <button class="btn" data-action="unmountFolder"><i class="fas fa-unlink"></i> 解除挂载</button>
-        </div>
-        <div id="mountBrowseResult" style="font-size:0.85rem; margin-top:10px;"></div>
-        </details>
     </div>
 
     <div class="section">
@@ -323,9 +288,14 @@
 
         <div class="form-group">
             <label>导入外部文件:</label>
-            <p style="font-size:0.85rem; color:#666; margin-top:0;">扫描当前配置的存储后端中的文件，并将其导入到数据库（根目录）。仅适用于 S3/webdav。</p>
+            <p style="font-size:0.85rem; color:#666; margin-top:0;">扫描选定存储源中的文件，并将其导入到数据库（根目录）。支持 S3、WebDAV 和 R2；Telegram 不支持列举对象。</p>
             <div class="form-row">
                 <div class="form-group">
+                    <label for="scanStorageSelect">存储源:</label>
+                    <select id="scanStorageSelect" class="form-control"></select>
+                </div>
+                <div class="form-group">
+                    <label for="scanUserSelect">用户:</label>
                     <select id="scanUserSelect" class="form-control"></select>
                 </div>
                 <div class="form-group" style="flex: 0 0 auto;">
@@ -338,10 +308,14 @@
 
     <div class="section">
         <h3><i class="fas fa-balance-scale"></i> 存储对账</h3>
-        <p style="font-size:0.85rem; color:#666; margin-top:0;">检查数据库记录与存储后端中的对象是否一致：找出“记录存在但对象丢失”的文件，以及“对象存在但没有任何记录引用”的孤儿对象。</p>
+        <p style="font-size:0.85rem; color:#666; margin-top:0;">检查选定存储源中的数据库记录与对象是否一致：找出“记录存在但对象丢失”的文件，以及“对象存在但没有任何记录引用”的孤儿对象。</p>
         <div class="form-row" style="align-items:flex-end;">
             <div class="form-group">
-                <label>用户:</label>
+                <label for="reconcileStorageSelect">存储源:</label>
+                <select id="reconcileStorageSelect" class="form-control"></select>
+            </div>
+            <div class="form-group">
+                <label for="reconcileUserSelect">用户:</label>
                 <select id="reconcileUserSelect" class="form-control"></select>
             </div>
             <div class="form-group" style="flex:0 0 auto;">
@@ -478,7 +452,7 @@
         <div id="userPermissionGrid" class="user-permission-grid">
             <label class="user-permission-option"><input type="checkbox" data-user-permission="viewHidden"><span><b>隐藏可见</b><small>允许访问管理员隐藏的挂载目录。</small></span></label>
             <label class="user-permission-option"><input type="checkbox" data-user-permission="passwordBypass"><span><b>无需密码访问</b><small>无需输入文件夹密码即可访问该目录及内容。</small></span></label>
-            <label class="user-permission-option"><input type="checkbox" data-user-permission="write"><span><b>写入内容</b><small>创建目录、上传文件、在线修改或覆盖文件。</small></span></label>
+            <label class="user-permission-option"><input type="checkbox" data-user-permission="write"><span><b>写入内容</b><small>创建目录、上传文件、在线修改或覆盖文件，以及设置或移除本人目录（包括挂载目录）的密码。</small></span></label>
             <label class="user-permission-option"><input type="checkbox" data-user-permission="rename"><span><b>重命名</b><small>重命名文件和文件夹。</small></span></label>
             <label class="user-permission-option"><input type="checkbox" data-user-permission="move"><span><b>移动</b><small>移动文件和文件夹。</small></span></label>
             <label class="user-permission-option"><input type="checkbox" data-user-permission="copy"><span><b>复制</b><small>允许通过 WebDAV COPY 方法复制文件。</small></span></label>

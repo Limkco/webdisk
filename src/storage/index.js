@@ -79,6 +79,17 @@ export function findStorage(config = {}, id) {
 /**
  * 按「源 id」创建实例（带进程内缓存）
  */
+function telegramConfig(config = {}, env = {}) {
+    const configured = config || {};
+    const section = configured.botToken && configured.chatId
+        ? configured
+        : { botToken: env.TG_BOT_TOKEN, chatId: env.TG_CHAT_ID };
+    if (!section.botToken || !section.chatId) {
+        throw new Error('Telegram 存储模式已启用，但未找到 Bot Token 或 Chat ID（请检查环境变量 TG_BOT_TOKEN 和 TG_CHAT_ID）。');
+    }
+    return section;
+}
+
 export function getStorageById(id, config = {}, env = {}) {
     const source = findStorage(config, id);
     if (!source) {
@@ -87,7 +98,10 @@ export function getStorageById(id, config = {}, env = {}) {
     if (source.enabled === false) {
         throw new Error(`存储源「${source.name || source.id}」已停用。`);
     }
-    return buildInstance(source.type, source.config || {}, env, source.id);
+    const section = source.type === 'telegram'
+        ? telegramConfig(source.config, env)
+        : source.config || {};
+    return buildInstance(source.type, section, env, source.id);
 }
 
 /**
@@ -101,18 +115,9 @@ export function getStorage(mode, config, env = {}) {
         throw new Error(`未配置有效的存储模式 (当前: ${mode || '无'})。请进入管理后台配置 S3、WebDAV、R2 或 Telegram 存储后端。`);
     }
 
-    let section = config[mode] || {};
-    // Telegram：只有配置里真正包含 botToken + chatId 时才使用配置；
-    // 否则回退到环境变量（旧实现因 config.telegram 默认为 {} 而导致环境变量永远失效）
-    if (mode === 'telegram') {
-        const configured = config.telegram || {};
-        section = (configured.botToken && configured.chatId)
-            ? configured
-            : { botToken: env.TG_BOT_TOKEN, chatId: env.TG_CHAT_ID };
-        if (!section.botToken || !section.chatId) {
-            throw new Error('Telegram 存储模式已启用，但未找到 Bot Token 或 Chat ID（请检查环境变量 TG_BOT_TOKEN 和 TG_CHAT_ID）。');
-        }
-    }
+    const section = mode === 'telegram'
+        ? telegramConfig(config.telegram, env)
+        : config[mode] || {};
 
     return buildInstance(mode, section, env, mode);
 }
@@ -183,15 +188,15 @@ export function resolveStorageForFile(file, config, env = {}, fallback = null) {
     const sourceId = file && file.storage_id;
     if (sourceId) {
         const source = findStorage(config, sourceId);
-        if (source?.enabled === false) {
+        if (!source) {
+            // An explicit source ID is authoritative. Falling back to another bucket of the same
+            // type can return or overwrite an unrelated object when a source was removed/misconfigured.
+            throw new Error(`文件引用的存储源不存在或已被删除（${sourceId}）。`);
+        }
+        if (source.enabled === false) {
             throw new Error(`存储源「${source.name || source.id}」已停用。`);
         }
-        try {
-            return getStorageById(sourceId, config, env);
-        } catch (e) {
-            // 源配置被删除或无法初始化时，旧文件仍可按 storage_type 模式尝试回退。
-            console.warn(`无法为文件 ${file.message_id || ''} 初始化存储源 ${sourceId}，尝试按存储类型回退:`, e.message);
-        }
+        return getStorageById(sourceId, config, env);
     }
 
     const mode = file && file.storage_type;

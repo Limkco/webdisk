@@ -38,6 +38,44 @@ async function setPermissions(jsonAs, admin, target, permissions, isDisabled = f
     return response;
 }
 
+test('未获存储源管理权的普通账号仍可用细分写入权限管理目录密码', async (t) => {
+    const app = await createTestApp({ config: {}, users: [
+        { username: 'admin', password: 'password123', isAdmin: true, session: 'admin-token' },
+        {
+            username: 'alice', password: 'password123', session: 'alice-token',
+            permissions: { ...DEFAULT_USER_PERMISSIONS, passwordBypass: false }
+        }
+    ] });
+    t.after(() => app.d1.close());
+    const { requestAs, jsonAs } = helpers(app);
+    const folder = await data.createFolder(app.db, 'private', app.accounts.alice.rootId, app.accounts.alice.id);
+    const encryptedId = app.encryptId(folder.id);
+
+    const me = await requestAs('alice', '/api/user/me');
+    const permissions = (await me.json()).permissions;
+    assert.equal(permissions.write, true);
+    assert.equal(permissions.storageManage, false, '普通用户仍未获存储源管理权');
+
+    const lock = await jsonAs('alice', '/api/folder/lock', { folderId: encryptedId, password: 'folder-secret' });
+    assert.equal(lock.status, 200, await lock.clone().text());
+    const locked = await requestAs('alice', `/api/folder/${encryptedId}`);
+    assert.equal(locked.status, 403);
+    assert.equal((await locked.json()).error, 'LOCKED');
+
+    const auth = await jsonAs('alice', '/api/folder/auth', { folderId: encryptedId, password: 'folder-secret' });
+    assert.equal(auth.status, 200, await auth.clone().text());
+    const folderCookie = (auth.headers.get('set-cookie') || '').split(';')[0];
+    assert.match(folderCookie, /^folder_auth_/);
+    assert.equal((await requestAs('alice', `/api/folder/${encryptedId}`, {
+        headers: { cookie: `${authHeaders('alice').cookie}; ${folderCookie}` }
+    })).status, 200, '输入目录密码后仍可访问');
+
+    const unlock = await jsonAs('alice', '/api/folder/lock', {
+        folderId: encryptedId, oldPassword: 'folder-secret', password: ''
+    });
+    assert.equal(unlock.status, 200, await unlock.clone().text());
+});
+
 test('普通用户默认可读取但无存储源管理权，管理员接口可修改权限', async (t) => {
     const app = await createTestApp({ config: {}, users: [
         { username: 'admin', password: 'password123', isAdmin: true, session: 'admin-token' },
@@ -431,10 +469,8 @@ test('存储源管理授权可配置所有后端类型，未授权用户不能�
         ['POST', '/api/admin/storages'],
         ['POST', '/api/admin/storages/update'],
         ['DELETE', '/api/admin/storages/source'],
-        ['GET', '/api/admin/mount-folders'],
         ['POST', '/api/admin/mount/rename'],
         ['POST', '/api/admin/mount'],
-        ['GET', '/api/admin/storages/source/browse'],
         ['GET', '/api/admin/storage-mode'],
         ['POST', '/api/admin/storage-mode'],
         ['POST', '/api/admin/storage-test'],

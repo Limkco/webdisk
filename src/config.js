@@ -83,13 +83,15 @@ export default class ConfigManager {
     // 供管理面板的开关类设置使用：多 isolate 部署时，缓存可能落后于 KV，
     // 用 save() 会把旧配置整体覆盖回去。
     async patch(fields) {
-        let stored = null;
-        try {
-            stored = await this.kv.get('config', { type: 'json' });
-        } catch (e) {
-            console.warn('Config Patch Load Error:', e);
+        // Never replace the entire KV value with a partial patch when the read fails.
+        // A transient KV outage during get() must fail the operation, not erase credentials
+        // and storage-source configuration when put() happens to recover immediately after.
+        const stored = await this.kv.get('config', { type: 'json' });
+        if (stored !== null && stored !== undefined &&
+            (typeof stored !== 'object' || Array.isArray(stored))) {
+            throw new Error('Stored config has an invalid shape; refusing to overwrite it');
         }
-        const updated = { ...(stored && typeof stored === 'object' ? stored : {}), ...fields };
+        const updated = { ...(stored || {}), ...fields };
         await this.kv.put('config', JSON.stringify(updated));
 
         globalConfigCache = normalizeCacheEntry(updated);
@@ -107,7 +109,12 @@ export default class ConfigManager {
 
         for (const section of ['s3', 'webdav', 'telegram']) {
             const incoming = newConfig[section];
-            if (incoming === undefined || incoming === null || typeof incoming !== 'object') continue;
+            if (incoming === undefined || incoming === null || typeof incoming !== 'object' || Array.isArray(incoming)) {
+                // The top-level spread above may have replaced the existing section with null,
+                // undefined, or an invalid shape; invalid section updates must leave it intact.
+                updated[section] = { ...(current[section] || {}) };
+                continue;
+            }
 
             const base = { ...(current[section] || {}) };
             for (const [key, value] of Object.entries(incoming)) {

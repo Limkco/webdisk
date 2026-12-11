@@ -77,7 +77,9 @@ export class WebDAVStorage {
 
     // 目录 URL 需要以 "/" 结尾，否则不少 WebDAV 服务端会 301/404
     dirUrl(dirPath) {
-        const safe = toSafeStorageKey(dirPath);
+        const normalized = normalizeMountPath(dirPath);
+        if (normalized === null) throw new Error('WebDAV 目录路径不合法');
+        const safe = toSafeStorageKey(normalized);
         return safe ? `${this.endpoint}/${encodePath(safe)}/` : `${this.endpoint}/`;
     }
 
@@ -98,7 +100,11 @@ export class WebDAVStorage {
     }
 
     async ensureDir(dirPath) {
-        const parts = String(dirPath).split('/').filter(Boolean);
+        const normalized = normalizeMountPath(dirPath);
+        if (normalized === null) throw new Error('WebDAV 目录路径不合法');
+        const safe = toSafeStorageKey(normalized);
+        if (!safe) return;
+        const parts = safe.split('/').filter(Boolean);
         let current = '';
 
         for (const part of parts) {
@@ -128,7 +134,9 @@ export class WebDAVStorage {
     }
 
     async createDirectory(dirPath) {
-        const safe = toSafeStorageKey(dirPath);
+        const normalized = normalizeMountPath(dirPath);
+        if (normalized === null) throw new Error('WebDAV 目录路径不合法');
+        const safe = toSafeStorageKey(normalized);
         if (!safe) return;
         await this.ensureDir(safe);
     }
@@ -509,11 +517,18 @@ export class WebDAVStorage {
                 if (prefix && key !== prefix && !key.startsWith(`${prefix}/`)) continue;
 
                 if (item.isCollection) {
-                    if (key !== dirKey) queue.push(key);
+                    if (key !== dirKey && !isInternalKey(key)) queue.push(key);
                 } else {
                     results.push({ fileId: key, size: item.size, updatedAt: item.updatedAt });
+                    if (results.length >= 50000) break;
                 }
             }
+        }
+        if (results.length >= 50000) {
+            throw new Error('WebDAV 列表超过 50000 个对象的安全上限，拒绝返回不完整结果');
+        }
+        if (queue.length > 0) {
+            throw new Error('WebDAV 列表超过 5000 个目录请求的安全上限，拒绝返回不完整结果');
         }
         return results.filter(item => !isInternalKey(item.fileId));
     }

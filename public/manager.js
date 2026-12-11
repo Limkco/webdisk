@@ -335,7 +335,6 @@ document.addEventListener('DOMContentLoaded', () => {
             [firstType] = parseItemId(idStr);
             selectedItem = items.find(item => getItemId(item) === idStr) || null;
         }
-        const inMountedContent = !!currentMountRootId;
         const isMountedRoot = !!(isSingle && firstType === 'folder' && selectedItem?.mount_source_id);
 
         const globalActions = document.querySelectorAll('.global-action');
@@ -398,7 +397,8 @@ document.addEventListener('DOMContentLoaded', () => {
             setDisplay('renameBtn', isSingle && !isMountedRoot);
             setDisplay('shareBtn', isSingle);
             setDisplay('moveBtn', !isMountedRoot);
-            setDisplay('lockBtn', isSingle && firstType === 'folder' && !inMountedContent && !isMountedRoot);
+            // Password protection is local access metadata, so it also applies to mount roots and their folders.
+            setDisplay('lockBtn', isSingle && firstType === 'folder');
             setDisplay('batchRenameBtn', !isSingle);
             setDisplay('starBtn', true);
             setDisplay('tagsBtn', isSingle && firstType === 'file');
@@ -1917,6 +1917,7 @@ document.addEventListener('DOMContentLoaded', () => {
             key: presign.data.key,
             ticket: presign.data.ticket,
             name: presign.data.name,
+            size: presign.data.size,
             contentType: file.type || 'application/octet-stream',
             conflictMode
         });

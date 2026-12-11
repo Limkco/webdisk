@@ -3,7 +3,7 @@ const MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024; // getFile 上限
 
 function compactHeaders(headers) {
     const out = {};
-    for (const [key, value] of Object.entries(headers || {})) {
+    for (const [key, value] of Object.entries(headers)) {
         if (value !== null && value !== undefined && value !== '') out[key] = String(value);
     }
     return out;

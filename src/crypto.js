@@ -326,14 +326,14 @@ export function initCrypto(secret) {
     }
 }
 
-// 随机字节：优先 Web Crypto，缺失时（理论上不会）退回 Math.random，仅用于 IV。
+// 随机字节只使用 CSPRNG。CBC 的 IV 不需要保密，但必须不可预测且不重复；
+// Math.random 回退会把密文安全性降到普通伪随机数生成器的级别，因此直接失败。
 function randomBytes(length) {
-    const bytes = new Uint8Array(length);
-    if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
-        crypto.getRandomValues(bytes);
-        return bytes;
+    if (typeof crypto === 'undefined' || typeof crypto.getRandomValues !== 'function') {
+        throw new Error('当前运行环境缺少 Web Crypto 随机源');
     }
-    for (let i = 0; i < length; i++) bytes[i] = Math.floor(Math.random() * 256);
+    const bytes = new Uint8Array(length);
+    crypto.getRandomValues(bytes);
     return bytes;
 }
 

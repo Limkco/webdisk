@@ -7,9 +7,17 @@
 export function buildObjectKey(userId, folderId, fileName) {
     const match = String(fileName || '').match(/(\.[A-Za-z0-9]{1,10})$/);
     const ext = match ? match[1].toLowerCase() : '';
-    const random = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
-        ? crypto.randomUUID()
-        : `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
+    let random;
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+        random = crypto.randomUUID();
+    } else if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+        const bytes = crypto.getRandomValues(new Uint8Array(16));
+        random = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+    } else {
+        // Object keys must remain unpredictable and collision-resistant. Do not silently fall
+        // back to Math.random if Web Crypto is unavailable.
+        throw new Error('当前运行环境缺少 Web Crypto 随机源');
+    }
     return `${userId}/${folderId}/${random}${ext}`;
 }
 
@@ -27,6 +35,34 @@ export function buildObjectKey(userId, folderId, fileName) {
  *
  * @returns {string|null} 归一化后的绝对路径；含 `..` 或不是字符串时返回 null
  */
+function containsTraversalSegment(segment) {
+    // URL layers may decode a path more than once (for example a reverse proxy followed by
+    // a WebDAV server). Inspect a bounded chain of percent-decoded forms so encoded slashes,
+    // backslashes, and double-encoded dots cannot turn into a `..` path segment downstream.
+    let candidate = segment;
+    for (let depth = 0; depth < 8; depth++) {
+        if (candidate.includes('\0')) return true;
+        const pathLike = candidate.replace(/\\/g, '/');
+        if (pathLike.split('/').some(part => part.trim() === '..')) return true;
+        if (!candidate.includes('%')) return false;
+        let decoded;
+        try {
+            decoded = decodeURIComponent(candidate);
+        } catch (e) {
+            // Malformed escapes remain literal text when URL-encoded by the adapters.
+            return false;
+        }
+        if (decoded === candidate) return false;
+        candidate = decoded;
+    }
+    const finalPath = candidate.replace(/\\/g, '/');
+    // If another valid percent-encoded layer remains after the bounded decode chain,
+    // reject instead of letting a deeper-decoding proxy/server reveal `..` downstream.
+    return /%[0-9a-f]{2}/i.test(candidate)
+        || finalPath.split('/').some(part => part.trim() === '..')
+        || finalPath.includes('\0');
+}
+
 export function normalizeMountPath(input) {
     if (typeof input !== 'string') return null;
     let value = input.trim();
@@ -39,30 +75,24 @@ export function normalizeMountPath(input) {
     for (const raw of value.split('/')) {
         const seg = raw.trim();
         if (!seg || seg === '.') continue;
-        // `..` 与 URL 编码的变体都要拒绝：有些服务端会先解码再归一化
-        if (seg === '..' || /^(%2e){2}$/i.test(seg) || /^\.%2e$/i.test(seg) || /^%2e\.$/i.test(seg)) {
-            return null;
-        }
+        // Reject literal, encoded, and multiply encoded traversal before an adapter constructs a URL.
+        if (containsTraversalSegment(seg)) return null;
         segments.push(seg);
     }
     return '/' + segments.join('/');
 }
 
 /**
- * 把（可能是历史脏数据的）路径安全地变成存储层可用的相对 key。
+ * 把路径安全地变成存储层可用的相对 key。
  *
- * 存储适配器（WebDAV / S3）拿到的是已经去掉前导 `/` 的 key，
- * 直接拼进请求地址就会让 `../../../etc` 逃出源目录。历史版本允许把这种
- * 路径写进 `folders.mount_path`，所以凡是要交给存储层的路径都先过这里：
- * 含 `..` 的段一律丢弃，效果是回落到该源自己的目录，绝不越界。
+ * 存储适配器（WebDAV / S3）拿到的是已经去掉前导 `/` 的 key。
+ * `..` 段和编码后的路径穿越必须显式失败，绝不能映射为源根目录：空字符串是
+ * 一个合法的根前缀，若把无效路径也折叠成空字符串，就会把局部读取扩大成整源扫描。
  *
- * @returns {string} 相对 key（可能为空字符串，表示源根目录）
+ * @returns {string|null} 相对 key（空字符串表示合法的源根目录；null 表示无效路径）
  */
 export function toSafeStorageKey(input) {
     const normalized = normalizeMountPath(input);
-    if (normalized === null) {
-        // 脏数据：退回源根，而不是把 `..` 传下去
-        return '';
-    }
+    if (normalized === null) return null;
     return normalized.replace(/^\/+/, '');
 }
