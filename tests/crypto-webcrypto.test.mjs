@@ -79,6 +79,73 @@ test('签名凭证与 node:crypto 的 HMAC-SHA256 一致，且能互相校验', 
     assert.equal(verifySignedToken('folder:1:23', legacy), true);
 });
 
+test('Web Crypto 缺失或随机源异常时加密 fail-closed，不回退到 Math.random', () => {
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
+    const originalRandom = Math.random;
+    try {
+        Object.defineProperty(globalThis, 'crypto', { configurable: true, value: {} });
+        Math.random = () => 0.25;
+        const errors = [];
+        const originalError = console.error;
+        console.error = (...args) => errors.push(args);
+        try {
+            assert.equal(encrypt('fallback-random'), null);
+            assert.equal(encrypt(null), null);
+        } finally {
+            console.error = originalError;
+        }
+        assert.equal(errors.length, 1, 'null input returns before trying to draw an IV');
+        assert.equal(errors[0][0], 'Encrypt error:');
+
+        Object.defineProperty(globalThis, 'crypto', {
+            configurable: true,
+            value: { getRandomValues() { throw new Error('rng unavailable'); } }
+        });
+        const thrownErrors = [];
+        console.error = (...args) => thrownErrors.push(args);
+        try {
+            assert.equal(encrypt('will-fail'), null);
+        } finally {
+            console.error = originalError;
+        }
+        assert.equal(thrownErrors.length, 1);
+        assert.equal(thrownErrors[0][0], 'Encrypt error:');
+    } finally {
+        Math.random = originalRandom;
+        Object.defineProperty(globalThis, 'crypto', descriptor);
+    }
+});
+
+test('invalid secret conversion warns only once and decrypt exceptions return null', () => {
+    const warnings = [];
+    const errors = [];
+    const originalWarn = console.warn;
+    const originalError = console.error;
+    console.warn = (...args) => warnings.push(args);
+    console.error = (...args) => errors.push(args);
+    try {
+        initCrypto({ toString() { throw new Error('cannot stringify'); } });
+        initCrypto(null);
+        initCrypto(undefined);
+        assert.equal(warnings.length, 1);
+        assert.equal(errors.length, 1);
+        assert.equal(warnings[0][0].includes('SESSION_SECRET'), true);
+        assert.equal(decrypt({ toString() { throw new Error('invalid token object'); } }), null);
+    } finally {
+        console.warn = originalWarn;
+        console.error = originalError;
+        initCrypto(SECRET);
+    }
+});
+
+test('signed-token verification rejects malformed, expired, oversized, and altered values', () => {
+    const future = Date.now() + 60_000;
+    const signature = createSignedToken('scope:matrix', 60_000).split('.')[1];
+    for (const value of [null, undefined, 1, '', 'missing-dot', '.sig', 'nope.sig', `${Date.now() - 1}.${signature}`, `${future}.`, `${future}.${'x'.repeat(129)}`, `${future}.short`]) {
+        assert.equal(verifySignedToken('scope:matrix', value), false, `reject ${String(value).slice(0, 30)}`);
+    }
+});
+
 test('签名凭证默认 1 小时后过期', () => {
     const token = createSignedToken('scope:x');
     const expiresAt = Number(token.split('.')[0]);

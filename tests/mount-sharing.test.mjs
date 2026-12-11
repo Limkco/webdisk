@@ -78,6 +78,78 @@ function fileRow(app, userId, folderId, name) {
     )[0];
 }
 
+test('普通用户可加密全局挂载根目录和远端子目录，且只影响自己的挂载别名', async (t) => {
+    const { app, webdav, requestAs, jsonAs, mount } = await setup(t);
+    webdav.directories.add('/docs');
+    webdav.objects.set('/docs/private.txt', Buffer.from('mounted secret'));
+
+    const bobId = app.accounts.bob.id;
+    const bobPermissions = JSON.parse(app.d1.query(
+        'SELECT permissions FROM users WHERE id = ?', [bobId]
+    )[0].permissions);
+    bobPermissions.passwordBypass = false;
+    await app.db.run('UPDATE users SET permissions = ? WHERE id = ?', [JSON.stringify(bobPermissions), bobId]);
+
+    const bobAlias = aliasFor(app, bobId, mount.id);
+    const aliceAlias = aliasFor(app, app.accounts.alice.id, mount.id);
+    assert.ok(bobAlias && aliceAlias);
+
+    // 首次列出挂载根目录会同步出远端子目录和文件的本地镜像记录。
+    const initialListing = await requestAs('bob', folderUrl(app, bobAlias.id));
+    assert.equal(initialListing.status, 200, await initialListing.clone().text());
+    const contents = (await initialListing.json()).contents;
+    const docs = contents.folders.find(folder => folder.name === 'docs');
+    assert.ok(docs, '远端子目录应能作为项目内目录进行管理');
+    const nestedListing = await requestAs('bob', folderUrl(app, docs.id));
+    assert.equal(nestedListing.status, 200, await nestedListing.clone().text());
+    const privateFile = (await nestedListing.json()).contents.files.find(file => file.name === 'private.txt');
+    assert.ok(privateFile, '远端文件应能在本地目录镜像中找到');
+
+    const lockRoot = await jsonAs('bob', '/api/folder/lock', {
+        folderId: app.encryptId(bobAlias.id), password: 'mount-root-secret'
+    });
+    assert.equal(lockRoot.status, 200, await lockRoot.clone().text());
+    const blockedRoot = await requestAs('bob', folderUrl(app, bobAlias.id));
+    assert.equal(blockedRoot.status, 403);
+    assert.equal((await blockedRoot.json()).error, 'LOCKED');
+
+    const rootAuth = await jsonAs('bob', '/api/folder/auth', {
+        folderId: app.encryptId(bobAlias.id), password: 'mount-root-secret'
+    });
+    assert.equal(rootAuth.status, 200, await rootAuth.clone().text());
+    const rootCookie = (rootAuth.headers.get('set-cookie') || '').split(';')[0];
+    assert.match(rootCookie, /^folder_auth_/);
+    const requestWithRootUnlock = (path) => app.request(path, {
+        headers: { cookie: `remember_me=${app.accounts.bob.token}; ${rootCookie}` }
+    });
+    assert.equal((await requestWithRootUnlock(folderUrl(app, bobAlias.id))).status, 200,
+        '验证挂载根目录密码后应可重新浏览挂载内容');
+
+    const lockNested = await jsonAs('bob', '/api/folder/lock', {
+        folderId: docs.encrypted_id, password: 'nested-mount-secret'
+    });
+    assert.equal(lockNested.status, 200, await lockNested.clone().text());
+    const blockedNested = await requestWithRootUnlock(folderUrl(app, docs.id));
+    assert.equal(blockedNested.status, 403);
+    assert.equal((await blockedNested.json()).error, 'LOCKED');
+    const blockedFile = await requestWithRootUnlock(`/download/proxy/${privateFile.message_id}`);
+    assert.equal(blockedFile.status, 403, '挂载子目录加密后，目录内文件下载也应被保护');
+
+    const nestedAuth = await jsonAs('bob', '/api/folder/auth', {
+        folderId: docs.encrypted_id, password: 'nested-mount-secret'
+    });
+    assert.equal(nestedAuth.status, 200, await nestedAuth.clone().text());
+    const nestedCookie = (nestedAuth.headers.get('set-cookie') || '').split(';')[0];
+    const unlockedFile = await app.request(`/download/proxy/${privateFile.message_id}`, {
+        headers: { cookie: `remember_me=${app.accounts.bob.token}; ${rootCookie}; ${nestedCookie}` }
+    });
+    assert.equal(unlockedFile.status, 200, await unlockedFile.clone().text());
+    assert.equal(await unlockedFile.text(), 'mounted secret');
+
+    const aliceRoot = await requestAs('alice', folderUrl(app, aliceAlias.id));
+    assert.equal(aliceRoot.status, 200, 'Bob 加密自己的全局挂载别名，不应影响 Alice 的访问');
+});
+
 test('全局挂载默认向所有用户开放完整读写，并保留公开分享与远端删除清理', async (t) => {
     const { app, webdav, requestAs, jsonAs, sourceId, mount } = await setup(t);
 

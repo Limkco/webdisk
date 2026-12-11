@@ -1,11 +1,22 @@
 import { AwsClient } from 'aws4fetch';
-import { buildObjectKey, toSafeStorageKey } from './keys.js';
+import { buildObjectKey, normalizeMountPath, toSafeStorageKey } from './keys.js';
 
 // S3 Key 编码：仅对每个路径段编码，保留 "/" 作为分隔符。
 // 之前对整条 key 使用 encodeURIComponent 会把 "/" 变成 "%2F"，
 // 部分 S3 兼容实现会把它当成字面字符，导致 list/download 路径不一致。
 function encodeKey(key) {
     return String(key).split('/').map(encodeURIComponent).join('/');
+}
+
+// toSafeStorageKey normalizes mount paths by dropping a trailing slash. S3 object
+// keys and ListObjects prefixes use that slash as a meaningful directory boundary,
+// so retain it after sanitizing (but never turn an unsafe/empty path into "/").
+function safeKeyWithTrailingSlash(key, { allowRoot = false } = {}) {
+    const normalized = normalizeMountPath(key);
+    if (normalized === null) throw new Error('S3 对象路径不合法');
+    const safeKey = toSafeStorageKey(normalized);
+    if (!safeKey && !allowRoot) throw new Error('S3 对象路径无效');
+    return safeKey && /[\\/]\s*$/.test(key) ? `${safeKey}/` : safeKey;
 }
 
 function decodeXmlEntities(value) {
@@ -46,7 +57,8 @@ export class S3Storage {
     }
 
     objectUrl(key) {
-        return `${this.endpoint}/${encodeURIComponent(this.bucketName)}/${encodeKey(toSafeStorageKey(key))}`;
+        const safeKey = safeKeyWithTrailingSlash(key);
+        return `${this.endpoint}/${encodeURIComponent(this.bucketName)}/${encodeKey(safeKey)}`;
     }
 
     async upload(file, fileName, contentType, userId, folderId) {
@@ -119,11 +131,20 @@ export class S3Storage {
     }
 
     // 预签名上传：客户端用 PUT 直接把文件写到 S3
-    async presignUpload(fileId, { expires = 3600 } = {}) {
+    async presignUpload(fileId, { expires = 3600, contentLength } = {}) {
+        if (!Number.isSafeInteger(contentLength) || contentLength < 0) {
+            throw new Error('S3 直传必须指定有效的 Content-Length');
+        }
         const url = new URL(this.objectUrl(fileId));
         url.searchParams.set('X-Amz-Expires', String(Math.max(1, Math.min(expires, 7 * 24 * 3600))));
-        // Content-Type 属于 UNSIGNABLE_HEADERS，不会被签名，浏览器可自行设置
-        const signed = await this.client.sign(url.toString(), { method: 'PUT', aws: { signQuery: true } });
+        // Bind the actual HTTP body length into SigV4. Browsers control this forbidden header
+        // and derive it from the uploaded Blob/File, so callers cannot claim a smaller size.
+        // Content-Type remains unsigned and may be selected by the browser.
+        const signed = await this.client.sign(url.toString(), {
+            method: 'PUT',
+            headers: { 'Content-Length': String(contentLength) },
+            aws: { signQuery: true, allHeaders: true }
+        });
         return signed.url;
     }
 
@@ -141,15 +162,17 @@ export class S3Storage {
 
     // 服务端复制对象（WebDAV COPY、版本恢复等场景）
     async copy(sourceKey, targetKey) {
-        const res = await this.client.fetch(this.objectUrl(targetKey), {
+        const safeSourceKey = safeKeyWithTrailingSlash(sourceKey);
+        const safeTargetKey = safeKeyWithTrailingSlash(targetKey);
+        const res = await this.client.fetch(this.objectUrl(safeTargetKey), {
             method: 'PUT',
-            headers: { 'x-amz-copy-source': `/${encodeURIComponent(this.bucketName)}/${encodeKey(sourceKey)}` }
+            headers: { 'x-amz-copy-source': `/${encodeURIComponent(this.bucketName)}/${encodeKey(safeSourceKey)}` }
         });
         if (!res.ok) {
             const text = await res.text().catch(() => '');
             throw new Error(`S3 Copy Failed: ${res.status} ${text}`.trim());
         }
-        return { fileId: targetKey, thumbId: null };
+        return { fileId: safeTargetKey, thumbId: null };
     }
 
     async remove(files, folders, userId) {
@@ -206,12 +229,12 @@ export class S3Storage {
         const files = [];
         let continuationToken = null;
         let page = 0;
+        const listPrefix = safeKeyWithTrailingSlash(prefix == null ? '' : prefix, { allowRoot: true });
 
         do {
             const params = new URLSearchParams({
                 'list-type': '2',
-                // 兜底：历史 mount_path 可能含 `..`，不要原样当成前缀用
-                'prefix': toSafeStorageKey(prefix)
+                'prefix': listPrefix
             });
             if (continuationToken) params.set('continuation-token', continuationToken);
 
@@ -242,10 +265,19 @@ export class S3Storage {
 
             const truncated = /<IsTruncated>\s*true\s*<\/IsTruncated>/i.test(text);
             const tokenMatch = text.match(/<NextContinuationToken>([\s\S]*?)<\/NextContinuationToken>/);
+            if (truncated && !tokenMatch) {
+                throw new Error('S3 List Error: truncated response is missing a continuation token');
+            }
             continuationToken = truncated && tokenMatch ? decodeXmlEntities(tokenMatch[1]) : null;
+            if (truncated && !continuationToken) {
+                throw new Error('S3 List Error: truncated response has an empty continuation token');
+            }
             page++;
         } while (continuationToken && page < 50);
 
+        if (continuationToken) {
+            throw new Error('S3 List Error: listing exceeded the 50-page safety limit');
+        }
         return files;
     }
 }

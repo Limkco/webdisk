@@ -56,7 +56,6 @@ export async function getVersionsForFile(db, messageId, userId) {
 export async function getVersionsForFiles(db, messageIds, userId) {
     const rows = [];
     for (const ids of chunk(messageIds.map(String))) {
-        if (ids.length === 0) continue;
         const placeholders = ids.map(() => '?').join(',');
         rows.push(...await db.all(
             `SELECT ${VERSION_COLUMNS} FROM file_versions
@@ -69,7 +68,6 @@ export async function getVersionsForFiles(db, messageIds, userId) {
 
 export async function deleteVersionsForFiles(db, messageIds, userId) {
     for (const ids of chunk(messageIds.map(String))) {
-        if (ids.length === 0) continue;
         const placeholders = ids.map(() => '?').join(',');
         await db.run(`DELETE FROM file_versions WHERE message_id IN (${placeholders}) AND user_id = ?`, [...ids, userId]);
     }

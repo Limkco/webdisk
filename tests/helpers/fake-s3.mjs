@@ -2,9 +2,23 @@
 // 供多存储源、直传等测试共用
 import http from 'node:http';
 
-export function startFakeS3() {
+export function startFakeS3({ cors = false } = {}) {
     const objects = new Map();
     const requests = [];
+    const corsHeaders = (req) => {
+        if (!cors || !req.headers.origin) return {};
+        const allowOrigin = typeof cors === 'object' && cors.allowOrigin
+            ? cors.allowOrigin
+            : (cors === true ? req.headers.origin : '*');
+        return {
+            'Access-Control-Allow-Origin': allowOrigin,
+            'Access-Control-Allow-Methods': 'GET, HEAD, PUT, DELETE, OPTIONS',
+            'Access-Control-Allow-Headers': 'content-type',
+            'Access-Control-Expose-Headers': 'ETag, Content-Length',
+            'Access-Control-Max-Age': '600',
+            'Vary': 'Origin'
+        };
+    };
     const server = http.createServer((req, res) => {
         const chunks = [];
         req.on('data', (c) => chunks.push(c));
@@ -12,6 +26,14 @@ export function startFakeS3() {
             const body = Buffer.concat(chunks);
             const url = new URL(req.url, 'http://localhost');
             requests.push({ method: req.method, url: req.url, headers: req.headers, body });
+
+            if (req.method === 'OPTIONS') {
+                const headers = corsHeaders(req);
+                if (!cors) { res.writeHead(403); res.end(); return; }
+                res.writeHead(204, headers);
+                res.end();
+                return;
+            }
 
             if (req.method === 'GET' && url.searchParams.get('list-type') === '2') {
                 const prefix = url.searchParams.get('prefix') || '';
@@ -29,7 +51,7 @@ export function startFakeS3() {
             const key = decodeURIComponent(url.pathname.replace(/^\/[^/]+\//, ''));
             if (req.method === 'PUT') {
                 objects.set(key, { body, type: req.headers['content-type'] || 'application/octet-stream' });
-                res.writeHead(200, { ETag: '"fake-etag"' });
+                res.writeHead(200, { ETag: '"fake-etag"', ...corsHeaders(req) });
                 res.end();
                 return;
             }
@@ -77,4 +99,3 @@ export function startFakeS3() {
         });
     });
 }
-

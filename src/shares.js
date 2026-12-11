@@ -148,7 +148,6 @@ export async function deleteSharesForItems(db, itemType, ids, userId = null) {
     const list = (ids || []).map(String).filter(Boolean);
     let removed = 0;
     for (const part of chunk(list)) {
-        if (part.length === 0) continue;
         const placeholders = part.map(() => '?').join(',');
         const params = [itemType, ...part];
         let userFilter = '';
