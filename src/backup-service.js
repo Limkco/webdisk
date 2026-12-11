@@ -1,7 +1,7 @@
 import ConfigManager, {
     BACKUP_CONFIG_CHANGED_AT_KEY, BACKUP_CONFIG_REVISION_KEY, incrementBackupConfigRevision
 } from './config.js';
-import { findStorage, getStorageById } from './storage/index.js';
+import { findStorage, getStorageById, listStorages } from './storage/index.js';
 import { normalizeMountPath, toSafeStorageKey } from './storage/keys.js';
 import { isReservedWebDAVPath } from './webdav-mount-paths.js';
 import {
@@ -12,6 +12,8 @@ import { deleteBackupObject, downloadBackupObject, uploadBackupObject } from './
 const SETTINGS_KEY = 'system_backup_settings_v1';
 const STATE_KEY = 'system_backup_state_v1';
 const CATALOG_KEY = 'system_backup_catalog_v1';
+const PASSPHRASE_KEY = 'system_backup_passphrase_v1';
+export const BACKUP_WEBDAV_SOURCE_ID = 'backup-only-webdav';
 const DEFAULT_SETTINGS = Object.freeze({
     enabled: false,
     storageId: '',
@@ -26,6 +28,42 @@ const MAX_TELEGRAM_ARCHIVE_BYTES = 19 * 1024 * 1024;
 const BACKUP_LOCK_TTL = 10 * 60 * 1000;
 const FAILED_RETRY_DELAY = 10 * 60 * 1000;
 let lastAutomaticCheckAt = 0;
+
+export async function getBackupEncryptionKey(kv, env) {
+    const savedPassphrase = kv ? await kv.get(PASSPHRASE_KEY) : null;
+    if (typeof savedPassphrase === 'string' && savedPassphrase.length > 0) return savedPassphrase;
+    if (typeof env?.BACKUP_ENCRYPTION_KEY === 'string' && env.BACKUP_ENCRYPTION_KEY.length > 0) {
+        return env.BACKUP_ENCRYPTION_KEY;
+    }
+    throw new Error('请先在「系统备份与恢复」设置并保存统一备份口令');
+}
+
+export async function isBackupEncryptionKeyConfigured(kv, env) {
+    try {
+        await getBackupEncryptionKey(kv, env);
+        return true;
+    } catch (error) {
+        return false;
+    }
+}
+
+export async function saveBackupEncryptionKey(kv, passphrase) {
+    if (typeof passphrase !== 'string') throw new Error('统一备份口令格式无效');
+    if (passphrase.length === 0) return false;
+    await kv.put(PASSPHRASE_KEY, passphrase);
+    return true;
+}
+
+export function getBackupStorageConfig(config = {}) {
+    const storages = [...listStorages(config)];
+    const dedicatedWebDAV = config?.backupWebDAV;
+    if (dedicatedWebDAV?.id === BACKUP_WEBDAV_SOURCE_ID
+        && dedicatedWebDAV.type === 'webdav'
+        && !storages.some(source => source.id === dedicatedWebDAV.id)) {
+        storages.push(dedicatedWebDAV);
+    }
+    return { ...config, storages };
+}
 
 export function normalizeBackupSettings(raw = {}) {
     const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
@@ -49,7 +87,7 @@ export function validateBackupSettingsInput(raw, config) {
     if (!normalizedPath || normalizedPath === '/') throw new Error('请填写有效的远端备份目录');
     if (settings.enabled && !settings.storageId) throw new Error('启用自动备份前，请选择一个存储源');
     if (settings.storageId) {
-        const source = findStorage(config, settings.storageId);
+        const source = findStorage(getBackupStorageConfig(config), settings.storageId);
         if (!source) throw new Error('所选备份存储源不存在');
         if (!ALLOWED_TYPES.has(source.type)) throw new Error('备份目标仅支持 S3、WebDAV 或 Telegram');
         if (source.enabled === false) throw new Error('所选备份存储源已停用');
@@ -73,21 +111,29 @@ export async function saveBackupSettings(kv, settings) {
 }
 
 export async function getBackupDashboard({ kv, config, env }) {
-    const [settings, state, catalog] = await Promise.all([
+    const [settings, state, catalog, encryptionConfigured] = await Promise.all([
         loadBackupSettings(kv),
         readJson(kv, STATE_KEY, {}),
-        readJson(kv, CATALOG_KEY, [])
+        readJson(kv, CATALOG_KEY, []),
+        isBackupEncryptionKeyConfigured(kv, env)
     ]);
-    const storages = (Array.isArray(config?.storages) ? config.storages : [])
+    const backupStorageConfig = getBackupStorageConfig(config);
+    const storages = (Array.isArray(backupStorageConfig.storages) ? backupStorageConfig.storages : [])
         .filter(source => source && ALLOWED_TYPES.has(source.type))
-        .map(source => ({ id: source.id, type: source.type, name: source.name || source.id, enabled: source.enabled !== false }));
+        .map(source => ({
+            id: source.id,
+            type: source.type,
+            name: source.name || source.id,
+            enabled: source.enabled !== false,
+            backupOnly: source.backupOnly === true
+        }));
     if (!storages.length && config?.storageMode && ALLOWED_TYPES.has(config.storageMode)) {
         storages.push({ id: config.storageMode, type: config.storageMode, name: config.storageMode, enabled: true });
     }
 
     return {
         settings,
-        encryptionConfigured: typeof env?.BACKUP_ENCRYPTION_KEY === 'string' && env.BACKUP_ENCRYPTION_KEY.length >= 12,
+        encryptionConfigured,
         scheduleNote: 'Cloudflare Pages 采用请求驱动：到期后需等下一次站点请求才执行；站点无人访问期间不会运行。',
         state: {
             lastBackupAt: Number(state.lastBackupAt) || null,
@@ -117,20 +163,18 @@ export async function createOnlineBackup(options) {
 async function createOnlineBackupUnlocked({ db, env, reason = 'manual' }) {
     const kv = env?.CONFIG_KV;
     if (!kv) throw new Error('配置 KV 不可用');
-    const encryptionKey = env?.BACKUP_ENCRYPTION_KEY;
-    if (typeof encryptionKey !== 'string' || encryptionKey.length < 12) {
-        throw new Error('请先在 Cloudflare Pages Secrets 中设置至少 12 个字符的 BACKUP_ENCRYPTION_KEY');
-    }
+    const encryptionKey = await getBackupEncryptionKey(kv, env);
 
     const configRevision = Number(await kv.get(BACKUP_CONFIG_REVISION_KEY)) || 0;
     const liveConfig = await new ConfigManager(kv).load({ force: true });
-    const settings = validateBackupSettingsInput(await loadBackupSettings(kv), liveConfig);
+    const storageConfig = getBackupStorageConfig(liveConfig);
+    const settings = validateBackupSettingsInput(await loadBackupSettings(kv), storageConfig);
     if (!settings.storageId) throw new Error('请先选择在线备份目标存储源');
-    const source = findStorage(liveConfig, settings.storageId);
+    const source = findStorage(storageConfig, settings.storageId);
     if (!source || !ALLOWED_TYPES.has(source.type) || source.enabled === false) {
         throw new Error('在线备份目标不存在、已停用或类型不受支持');
     }
-    const storage = getStorageById(source.id, liveConfig, env);
+    const storage = getStorageById(source.id, storageConfig, env);
     const now = Date.now();
     const backupConfig = prepareBackupConfig(liveConfig, env);
     const payload = await createBackupPayload(db, {
@@ -245,19 +289,17 @@ export async function maybeRunAutomaticBackup({ db, env, forceCheck = false }) {
 export async function restoreOnlineBackup({ db, env, backupId }) {
     const kv = env?.CONFIG_KV;
     if (!kv) throw new Error('配置 KV 不可用');
-    const encryptionKey = env?.BACKUP_ENCRYPTION_KEY;
-    if (typeof encryptionKey !== 'string' || encryptionKey.length < 12) {
-        throw new Error('在线备份解密密钥未配置，请设置 BACKUP_ENCRYPTION_KEY');
-    }
+    const encryptionKey = await getBackupEncryptionKey(kv, env);
     const catalog = await readJson(kv, CATALOG_KEY, []);
     const entry = (Array.isArray(catalog) ? catalog : []).find(item => item.id === backupId);
     if (!entry) throw new Error('找不到该在线备份记录');
     const config = await new ConfigManager(kv).load({ force: true });
-    const source = findStorage(config, entry.storageId);
+    const storageConfig = getBackupStorageConfig(config);
+    const source = findStorage(storageConfig, entry.storageId);
     if (!source || source.type !== entry.storageType || !ALLOWED_TYPES.has(source.type)) {
         throw new Error('备份来源不存在或配置已改变；请上传本地备份文件恢复');
     }
-    const storage = getStorageById(source.id, config, env);
+    const storage = getStorageById(source.id, storageConfig, env);
     const bytes = await downloadBackupObject(storage, source.type, entry);
     return decryptBackup(new TextDecoder().decode(bytes), encryptionKey);
 }

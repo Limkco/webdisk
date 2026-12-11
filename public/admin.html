@@ -225,10 +225,19 @@
         <h3><i class="fas fa-shield-alt"></i> 系统备份与恢复</h3>
         <p style="font-size:0.85rem;color:#555;margin-top:0;">
             加密备份包含所有用户账户与权限、目录/文件索引、分享与挂载关系、系统配置及存储源凭据；不包含实际文件内容，文件仍留在原存储源。
-            恢复会替换当前数据库与配置并注销全部登录会话。请妥善保存备份口令。
+            在线与离线备份共用下方设置的备份口令。恢复会替换当前数据库与配置并注销全部登录会话。
         </p>
         <p id="backupEncryptionStatus" style="font-size:0.85rem;padding:10px;border-radius:4px;background:#fff8e1;color:#7a5b00;">
-            正在检查在线备份加密密钥…
+            正在检查统一备份口令…
+        </p>
+        <div class="form-row">
+            <div class="form-group">
+                <label for="backupPassphrase">统一备份口令（长度不限）:</label>
+                <input type="password" id="backupPassphrase" class="form-control" autocomplete="new-password" placeholder="输入后点保存；留空表示不更改">
+            </div>
+        </div>
+        <p style="font-size:0.8rem;color:#777;margin:-8px 0 12px;">
+            口令保存在本部署的 CONFIG_KV 中供自动备份使用，不会写入备份文件；请限制 Cloudflare 项目与 KV 的访问权限。恢复到其他部署时，先设置相同口令。
         </p>
         <div class="form-row">
             <div class="form-group" style="flex:0 0 auto;">
@@ -244,6 +253,34 @@
             <div class="form-group">
                 <label for="backupPath">远端目录 / Telegram 消息分类:</label>
                 <input type="text" id="backupPath" class="form-control" value="webdisk-backups" placeholder="webdisk-backups">
+            </div>
+        </div>
+        <div id="backupWebdavAddForm" style="display:none;margin:0 0 12px;padding:12px;border:1px solid #cfe2ff;border-radius:6px;background:#f8fbff;">
+            <strong>新增 WebDAV 备份源</strong>
+            <p style="font-size:0.8rem;color:#666;margin:4px 0 10px;">此源仅用于系统备份，不会加入文件存储列表、创建挂载目录或改变默认存储。</p>
+            <div class="form-row">
+                <div class="form-group">
+                    <label for="backupWebdavName">名称:</label>
+                    <input type="text" id="backupWebdavName" class="form-control" placeholder="例如：异地备份">
+                </div>
+                <div class="form-group">
+                    <label for="backupWebdavEndpoint">WebDAV 地址:</label>
+                    <input type="url" id="backupWebdavEndpoint" class="form-control" placeholder="https://example.com/dav">
+                </div>
+            </div>
+            <div class="form-row">
+                <div class="form-group">
+                    <label for="backupWebdavUsername">用户名（可留空）:</label>
+                    <input type="text" id="backupWebdavUsername" class="form-control" autocomplete="username">
+                </div>
+                <div class="form-group">
+                    <label for="backupWebdavPassword">密码（可留空）:</label>
+                    <input type="password" id="backupWebdavPassword" class="form-control" autocomplete="new-password">
+                </div>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <button type="button" id="saveBackupWebdavSourceBtn" class="btn primary-btn">保存并选作备份源</button>
+                <button type="button" id="cancelBackupWebdavSourceBtn" class="btn">取消</button>
             </div>
         </div>
         <p id="backupDestinationHelp" style="font-size:0.8rem;color:#777;margin:-8px 0 12px;">
@@ -269,19 +306,18 @@
         </label>
         <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px;">
             <button type="button" id="saveBackupSettingsBtn" class="btn primary-btn">保存自动备份设置</button>
-            <button type="button" id="runBackupNowBtn" class="btn success-btn">立即备份到远端</button>
+            <button type="button" id="runBackupNowBtn" class="btn success-btn" disabled>立即备份到远端</button>
         </div>
         <div id="backupStatus" role="status" style="font-size:0.85rem;margin-bottom:14px;color:#555;"></div>
 
         <hr style="border:0;border-top:1px solid #eee;margin:16px 0;">
         <h4 style="margin:0 0 8px;">离线备份文件</h4>
+        <p style="font-size:0.8rem;color:#777;margin:0 0 10px;">
+            下载与恢复文件自动使用上方保存的统一备份口令，无需重复输入。
+        </p>
         <div class="form-row" style="align-items:flex-end;">
-            <div class="form-group">
-                <label for="backupPassphrase">备份口令（至少 12 个字符）:</label>
-                <input type="password" id="backupPassphrase" class="form-control" autocomplete="new-password">
-            </div>
             <div class="form-group" style="flex:0 0 auto;">
-                <button type="button" id="downloadBackupBtn" class="btn">下载加密备份</button>
+                <button type="button" id="downloadBackupBtn" class="btn" disabled>下载加密备份</button>
             </div>
         </div>
         <div class="form-row" style="align-items:flex-end;">
@@ -289,12 +325,8 @@
                 <label for="restoreBackupFile">选择 .wdbak 备份文件:</label>
                 <input type="file" id="restoreBackupFile" class="form-control" accept=".wdbak,.json,application/json">
             </div>
-            <div class="form-group">
-                <label for="restorePassphrase">该备份的口令:</label>
-                <input type="password" id="restorePassphrase" class="form-control" autocomplete="current-password">
-            </div>
             <div class="form-group" style="flex:0 0 auto;">
-                <button type="button" id="restoreBackupFileBtn" class="btn danger-btn">替换并恢复文件</button>
+                <button type="button" id="restoreBackupFileBtn" class="btn danger-btn" disabled>替换并恢复文件</button>
             </div>
         </div>
         <h4 style="margin:16px 0 8px;">在线备份历史</h4>
