@@ -361,6 +361,70 @@ async function archiveMountedFile(c, db, oldFile, userId, storage, sourceId) {
     }, userId);
 }
 
+function resolveStoredSourceId(file, config, multiSource) {
+    if (file?.storage_id) return file.storage_id;
+    if (!multiSource) return null;
+
+    // Mirror resolveStorageForFile for legacy rows without storage_id. Do not assume the
+    // current upload's target is where an older untagged object lives, especially when
+    // multiple Telegram sources point at different chats.
+    const defaultId = defaultStorageId(config);
+    const sameType = file?.storage_type && file.storage_type !== 'imported'
+        ? listStorages(config).filter(source => source.type === file.storage_type)
+        : [];
+    const preferred = sameType.find(source => String(source.id) === String(defaultId)) || sameType[0];
+    return preferred?.id || defaultId || null;
+}
+
+async function deleteTelegramOverwriteHistory(db, storage, userId, currentFile, versionRows, currentVersionId = null) {
+    const currentMessageId = currentFile?.tg_message_id;
+    const historicalMessageIds = new Map();
+    for (const version of versionRows || []) {
+        const messageId = version.tg_message_id;
+        if (messageId === null || messageId === undefined) continue;
+        if (currentMessageId !== null && currentMessageId !== undefined
+            && String(messageId) === String(currentMessageId)) continue;
+        historicalMessageIds.set(String(messageId), messageId);
+    }
+
+    // Remove chat messages, but preserve file_versions.file_id so old content remains
+    // downloadable/restorable. Null the deleted message IDs to avoid treating archived
+    // versions as live chat messages when they are restored or later removed.
+    if (historicalMessageIds.size) {
+        await storage.remove([...historicalMessageIds.values()].map(tg_message_id => ({ tg_message_id })), [], userId);
+        for (const version of versionRows || []) {
+            if (!historicalMessageIds.has(String(version.tg_message_id))) continue;
+            try {
+                await versions.clearVersionTelegramMessageId(db, version.id, userId);
+            } catch (error) {
+                console.error('清除已删除 Telegram 历史消息编号失败:', error);
+            }
+        }
+    }
+
+    if (currentMessageId !== null && currentMessageId !== undefined) {
+        // This archive row is newly created for the current file. Clear its chat ID before
+        // deletion so a failed Telegram request can be rolled back without losing the active ID.
+        if (currentVersionId) {
+            try {
+                await versions.clearVersionTelegramMessageId(db, currentVersionId, userId);
+            } catch (error) {
+                console.error('清除 Telegram 当前版本消息编号失败:', error);
+            }
+        }
+        await storage.remove([{ tg_message_id: currentMessageId }], [], userId);
+        for (const version of versionRows || []) {
+            if (version.tg_message_id === null || version.tg_message_id === undefined
+                || String(version.tg_message_id) !== String(currentMessageId)) continue;
+            try {
+                await versions.clearVersionTelegramMessageId(db, version.id, userId);
+            } catch (error) {
+                console.error('清除已删除 Telegram 版本消息编号失败:', error);
+            }
+        }
+    }
+}
+
 /**
  * 源级配额检查（①）：只有配置了 storages 且该源设了 quotaBytes 时才生效。
  * 返回 null 表示通过；返回字符串表示拒绝原因。
@@ -2208,8 +2272,7 @@ app.post('/upload', async (c) => {
         // 旧配置（没有 storages 列表）不写 storage_id，避免切换 storageMode 后旧记录指向不存在的源。
         const multiSource = Array.isArray(config.storages) && config.storages.length > 0;
         let targetStorageId = multiSource ? (c.get('storageId') || null) : null;
-        // 记录「实际写入的源类型」：多源配置下没有 storageMode，取实际源的 type，
-        // 这样 storage_type 始终有值（便于排查，也是源被删除时按类型回退的依据）
+        // 保留旧 storageMode 优先级用于兼容既有错误提示；实际上传类型在下方按目标源 ID 解析。
         let targetStorageType = config.storageMode
             || (targetStorageId ? findStorage(config, targetStorageId)?.type : null)
             || findStorage(config, defaultStorageId(config))?.type
@@ -2252,6 +2315,8 @@ app.post('/upload', async (c) => {
             targetStorageType = 'webdav';
             await syncMountedWebDAVFolder(c, folder);
         }
+        const actualTargetStorageType = (targetStorageId ? findStorage(config, targetStorageId)?.type : null)
+            || targetStorageType;
         if (!storage) {
             return c.json({
                 success: false,
@@ -2322,8 +2387,38 @@ app.post('/upload', async (c) => {
                     thumb_file_id: existing.thumb_file_id,
                     storage_type: existing.storage_type,
                     storage_id: existing.storage_id,
-                    size: existing.size
+                    size: existing.size,
+                    date: existing.date,
+                    mimetype: existing.mimetype
                 } : null;
+                const previousStorageId = existing
+                    ? resolveStoredSourceId(existing, config, multiSource)
+                    : null;
+                const effectiveTargetStorageId = targetStorageId || (multiSource ? defaultStorageId(config) : null);
+                const previousStorageType = existing
+                    ? (previousStorageId
+                        ? findStorage(config, previousStorageId)?.type || null
+                        : (STORAGE_MODES.includes(existing.storage_type)
+                            ? existing.storage_type
+                            : (!multiSource ? config.storageMode : null)) || null)
+                    : null;
+                const telegramOverwrite = !!(existing && !mountContext && conflictMode === 'overwrite'
+                    && actualTargetStorageType === 'telegram' && previousStorageType === 'telegram');
+                let telegramCleanupStorage = storage;
+                if (telegramOverwrite && previousStorageId
+                    && String(previousStorageId) !== String(effectiveTargetStorageId ?? '')) {
+                    telegramCleanupStorage = getStorageById(previousStorageId, config, c.env || {});
+                }
+                let telegramVersionRows = [];
+                if (telegramOverwrite) {
+                    const allVersions = await versions.getVersionsForFile(db, existing.message_id, user.id);
+                    telegramVersionRows = allVersions.filter(version => {
+                        const versionStorageId = resolveStoredSourceId(version, config, multiSource);
+                        const sameVersionSource = String(versionStorageId ?? '') === String(previousStorageId ?? '');
+                        return sameVersionSource && (version.storage_type === 'telegram'
+                            || version.tg_message_id !== null && version.tg_message_id !== undefined);
+                    });
+                }
                 if (mountContext && existing && conflictMode === 'overwrite' && oldFile.file_id) {
                     await archiveMountedFile(c, db, oldFile, user.id, storage, targetStorageId);
                 }
@@ -2338,7 +2433,7 @@ app.post('/upload', async (c) => {
                 // Telegram 只上传原文件，跳过客户端缩略图，避免在频道额外产生文件消息；
                 // 其他后端仍以独立对象保存缩略图。
                 let thumbFileId = up.thumbId || null;
-                if (!mountContext && targetStorageType !== 'telegram' && !thumbFileId && thumb && thumb.size > 0 && file.size > 0) {
+                if (!mountContext && actualTargetStorageType !== 'telegram' && !thumbFileId && thumb && thumb.size > 0 && file.size > 0) {
                     try {
                         const thumbUp = await storage.upload(thumb, `${finalName}.thumb.jpg`, 'image/jpeg', user.id, folderId, config);
                         thumbFileId = thumbUp.fileId || null;
@@ -2357,7 +2452,9 @@ app.post('/upload', async (c) => {
                         thumb_file_id: existing.thumb_file_id,
                         storage_type: existing.storage_type,
                         storage_id: existing.storage_id,
-                        size: existing.size
+                        size: existing.size,
+                        date: existing.date,
+                        mimetype: existing.mimetype
                     };
 
                     await data.updateFile(db, existing.message_id, {
@@ -2367,13 +2464,78 @@ app.post('/upload', async (c) => {
                         mimetype: file.type,
                         thumb_file_id: thumbFileId,
                         tg_message_id: up.tgMessageId || null,
-                        storage_type: targetStorageType || existing.storage_type || null,
+                        storage_type: actualTargetStorageType || existing.storage_type || null,
                         storage_id: targetStorageId || existing.storage_id || null
                     }, user.id);
 
                     // 非挂载 WebDAV 后端使用随机对象 key，上传成功后再归档旧对象。
                     // 挂载文件已在 PUT 前 COPY 到版本区；若旧 key 与新 key 不同，再清理旧路径。
-                    if (!mountContext && previousFile.file_id && previousFile.file_id !== up.fileId) {
+                    if (telegramOverwrite) {
+                        let archivedVersionId = null;
+                        try {
+                            if (previousFile.file_id) {
+                                const archivedVersion = await versions.addVersion(db, {
+                                    messageId: previousFile.message_id,
+                                    userId: user.id,
+                                    fileId: previousFile.file_id,
+                                    tgMessageId: previousFile.tg_message_id ?? null,
+                                    thumbFileId: previousFile.thumb_file_id ?? null,
+                                    storageType: previousStorageType,
+                                    storageId: previousStorageId ?? previousFile.storage_id ?? null,
+                                    size: Number(previousFile.size) || 0
+                                });
+                                archivedVersionId = archivedVersion.id || null;
+                            }
+                            await deleteTelegramOverwriteHistory(
+                                db, telegramCleanupStorage, user.id, previousFile,
+                                telegramVersionRows, archivedVersionId
+                            );
+                        } catch (deleteError) {
+                            console.warn('Telegram 覆盖时删除旧消息失败:', deleteError?.message || deleteError);
+                            let recordRestored = false;
+                            try {
+                                const rollback = await data.updateFile(db, existing.message_id, {
+                                    file_id: previousFile.file_id,
+                                    size: previousFile.size,
+                                    date: previousFile.date,
+                                    mimetype: previousFile.mimetype,
+                                    thumb_file_id: previousFile.thumb_file_id,
+                                    tg_message_id: previousFile.tg_message_id,
+                                    storage_type: previousFile.storage_type,
+                                    storage_id: previousFile.storage_id
+                                }, user.id);
+                                if (!rollback.changes) throw new Error('原文件记录未能恢复');
+                                recordRestored = true;
+                            } catch (rollbackError) {
+                                console.error('Telegram 覆盖失败后恢复原文件记录失败:', rollbackError);
+                            }
+
+                            let newMessageRemoved = up.tgMessageId === null || up.tgMessageId === undefined;
+                            if (recordRestored && !newMessageRemoved) {
+                                try {
+                                    await storage.remove([{ tg_message_id: up.tgMessageId }], [], user.id);
+                                    newMessageRemoved = true;
+                                } catch (cleanupError) {
+                                    console.error('Telegram 覆盖回滚时清理新消息失败:', cleanupError);
+                                }
+                            }
+                            const rollbackMessage = !recordRestored
+                                ? '自动回滚未完成，请检查文件状态'
+                                : newMessageRemoved
+                                    ? '已恢复原文件'
+                                    : '原文件已恢复，但新消息清理失败';
+                            throw new Error(`Telegram 上传失败：无法删除覆盖前的旧消息，${rollbackMessage}`);
+                        }
+
+                        if (archivedVersionId) {
+                            try {
+                                const evicted = await versions.pruneVersions(db, existing.message_id, user.id);
+                                if (evicted.length > 0) recycleObjects(c, evicted, user.id);
+                            } catch (pruneError) {
+                                console.error('Telegram 覆盖后整理版本历史失败:', pruneError);
+                            }
+                        }
+                    } else if (!mountContext && previousFile.file_id && previousFile.file_id !== up.fileId) {
                         await archiveOrRecycle(c, db, previousFile, user.id);
                     } else if (mountContext && previousFile.file_id && previousFile.file_id !== up.fileId) {
                         await storage.remove([{ file_id: previousFile.file_id }], [], user.id);
@@ -2389,7 +2551,7 @@ app.post('/upload', async (c) => {
                         thumb_file_id: thumbFileId,
                         tg_message_id: up.tgMessageId || null,
                         date: Date.now()
-                    }, folderId, user.id, targetStorageType, targetStorageId);
+                    }, folderId, user.id, actualTargetStorageType, targetStorageId);
                 }
                 recordUsage(c, user.id, 'upload', file.size);
                 results.push({ name: finalName, success: true });

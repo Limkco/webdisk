@@ -298,6 +298,250 @@ test('Telegram 图片上传跳过客户端缩略图，永久删除时清除原�
     await app.settle();
 });
 
+test('Telegram 覆盖会清理旧聊天消息并保留可恢复版本', async t => {
+    const originalFetch = globalThis.fetch;
+    const sentMessageIds = [];
+    const deletedMessageBatches = [];
+    const filePayloads = new Map([['tg-file-99', 'older history']]);
+    let nextMessageId = 100;
+    globalThis.fetch = async (input, init = {}) => {
+        const url = String(input);
+        if (url.endsWith('/sendDocument')) {
+            const messageId = ++nextMessageId;
+            sentMessageIds.push(messageId);
+            filePayloads.set(`tg-file-${messageId}`, messageId === 101 ? 'old version' : 'new version');
+            return new Response(JSON.stringify({ ok: true, result: {
+                message_id: messageId,
+                document: { file_id: `tg-file-${messageId}` }
+            } }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (url.includes('/getFile?file_id=')) {
+            const fileId = new URL(url).searchParams.get('file_id');
+            const content = filePayloads.get(fileId) || '';
+            return new Response(JSON.stringify({ ok: true, result: {
+                file_path: `files/${fileId}.bin`, file_size: Buffer.byteLength(content)
+            } }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (url.includes('/file/bot123456:TEST/files/')) {
+            const fileId = url.split('/').pop().replace(/\.bin$/, '');
+            return new Response(filePayloads.get(fileId) || '', {
+                status: 200, headers: { 'Content-Type': 'text/plain', 'Content-Length': String((filePayloads.get(fileId) || '').length) }
+            });
+        }
+        if (url.endsWith('/deleteMessages')) {
+            const batch = JSON.parse(init.body);
+            deletedMessageBatches.push(batch);
+            return new Response(JSON.stringify({ ok: true, result: true }), {
+                status: 200, headers: { 'Content-Type': 'application/json' }
+            });
+        }
+        throw new Error(`Unexpected Telegram request: ${url}`);
+    };
+    t.after(() => { globalThis.fetch = originalFetch; });
+
+    const app = await createTestApp({ config: {
+        storageMode: 'telegram',
+        telegram: { botToken: '123456:TEST', chatId: '789' }
+    } });
+    t.after(() => app.d1.close());
+
+    const first = await app.upload([{ name: 'report.txt', content: 'old version' }]);
+    assert.equal((await first.json()).success, true);
+    const originalRow = app.d1.query(
+        `SELECT CAST(message_id AS TEXT) AS message_id FROM files WHERE fileName = 'report.txt'`
+    )[0];
+    assert.ok(originalRow);
+    await app.db.run(
+        `INSERT INTO file_versions (message_id, user_id, file_id, tg_message_id, storage_type, size, created_at)
+         VALUES (?, ?, ?, ?, 'telegram', ?, ?)`,
+        [originalRow.message_id, app.accounts.tester.id, 'tg-file-99', 99, 11, Date.now() - 1000]
+    );
+
+    const replacement = await app.upload([{ name: 'report.txt', content: 'new version' }], 'overwrite');
+    const replacementBody = await replacement.json();
+    assert.equal(replacement.status, 200);
+    assert.equal(replacementBody.success, true, JSON.stringify(replacementBody));
+    assert.deepEqual(sentMessageIds, [101, 102]);
+    assert.deepEqual(deletedMessageBatches, [
+        { chat_id: '789', message_ids: [99] },
+        { chat_id: '789', message_ids: [101] }
+    ], 'the prior history and current Telegram message are deleted after replacement succeeds');
+
+    const currentRows = app.d1.query(
+        `SELECT CAST(message_id AS TEXT) AS message_id, file_id, tg_message_id, size
+         FROM files WHERE fileName = 'report.txt' AND user_id = ? AND is_deleted = 0 AND deleted_at IS NULL`,
+        [app.accounts.tester.id]
+    );
+    assert.equal(currentRows.length, 1, 'overwrite keeps one current file row');
+    assert.equal(currentRows[0].message_id, originalRow.message_id);
+    assert.equal(currentRows[0].file_id, 'tg-file-102');
+    assert.equal(currentRows[0].tg_message_id, 102);
+    assert.equal(currentRows[0].size, Buffer.byteLength('new version'));
+    const retainedVersions = await app.db.all(
+        'SELECT id, file_id, tg_message_id, size FROM file_versions WHERE message_id = ? ORDER BY id',
+        [originalRow.message_id]
+    );
+    assert.equal(retainedVersions.length, 2, 'the previous current file and prior history remain as WebDisk versions');
+    assert.deepEqual(retainedVersions.map(version => version.file_id), ['tg-file-99', 'tg-file-101']);
+    assert.ok(retainedVersions.every(version => version.tg_message_id === null),
+        'deleted Telegram chat messages are detached from the retained version records');
+
+    const archivedCurrent = retainedVersions.find(version => version.file_id === 'tg-file-101');
+    const historyDownload = await app.request(
+        `/api/file/version/download?messageId=${originalRow.message_id}&versionId=${archivedCurrent.id}`
+    );
+    assert.equal(historyDownload.status, 200);
+    assert.equal(await historyDownload.text(), 'old version', 'the Telegram file_id remains usable for version downloads');
+
+    const restored = await app.json('/api/file/version/restore', {
+        messageId: originalRow.message_id,
+        versionId: archivedCurrent.id
+    });
+    assert.deepEqual(await restored.json(), { success: true, size: Buffer.byteLength('old version') });
+    const restoredDownload = await app.request(`/download/proxy/${originalRow.message_id}`);
+    assert.equal(await restoredDownload.text(), 'old version', 'the restored version remains downloadable without a live chat message');
+
+    const overwrittenAgain = await app.upload([{ name: 'report.txt', content: 'after restore' }], 'overwrite');
+    const overwrittenAgainBody = await overwrittenAgain.json();
+    assert.equal(overwrittenAgainBody.success, true, JSON.stringify(overwrittenAgainBody));
+    assert.deepEqual(sentMessageIds, [101, 102, 103]);
+    assert.deepEqual(deletedMessageBatches.slice(2), [{ chat_id: '789', message_ids: [102] }],
+        'a Telegram version restored without a chat message can be overwritten normally');
+    await app.settle();
+});
+
+test('Telegram 覆盖时旧消息删除失败会恢复原索引并清理新消息', async t => {
+    const originalFetch = globalThis.fetch;
+    const sentMessageIds = [];
+    const deletedMessageBatches = [];
+    let nextMessageId = 200;
+    globalThis.fetch = async (input, init = {}) => {
+        const url = String(input);
+        if (url.endsWith('/sendDocument')) {
+            const messageId = ++nextMessageId;
+            sentMessageIds.push(messageId);
+            return new Response(JSON.stringify({ ok: true, result: {
+                message_id: messageId,
+                document: { file_id: `tg-file-${messageId}` }
+            } }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (url.endsWith('/deleteMessages')) {
+            const batch = JSON.parse(init.body);
+            deletedMessageBatches.push(batch);
+            const result = batch.message_ids.includes(201) ? false : true;
+            return new Response(JSON.stringify({ ok: result, result }), {
+                status: 200, headers: { 'Content-Type': 'application/json' }
+            });
+        }
+        throw new Error(`Unexpected Telegram request: ${url}`);
+    };
+    t.after(() => { globalThis.fetch = originalFetch; });
+
+    const app = await createTestApp({ config: {
+        storageMode: 'telegram',
+        telegram: { botToken: '123456:TEST', chatId: '789' }
+    } });
+    t.after(() => app.d1.close());
+
+    const first = await app.upload([{ name: 'report.txt', content: 'old version' }]);
+    assert.equal((await first.json()).success, true);
+    const originalRow = app.d1.query(
+        `SELECT CAST(message_id AS TEXT) AS message_id FROM files WHERE fileName = 'report.txt'`
+    )[0];
+
+    const replacement = await app.upload([{ name: 'report.txt', content: 'new version' }], 'overwrite');
+    const replacementBody = await replacement.json();
+    assert.equal(replacementBody.success, false);
+    assert.equal(replacementBody.results[0].error,
+        'Telegram 上传失败：无法删除覆盖前的旧消息，已恢复原文件');
+    assert.deepEqual(sentMessageIds, [201, 202]);
+    assert.deepEqual(deletedMessageBatches, [
+        { chat_id: '789', message_ids: [201] },
+        { chat_id: '789', message_ids: [202] }
+    ], 'failed cleanup keeps the old message and removes the newly uploaded message');
+
+    const current = await app.db.get(
+        'SELECT file_id, tg_message_id, size FROM files WHERE message_id = ?', [originalRow.message_id]
+    );
+    assert.deepEqual(current, {
+        file_id: 'tg-file-201', tg_message_id: 201, size: Buffer.byteLength('old version')
+    });
+    const retainedAfterFailure = await app.db.get(
+        'SELECT file_id, tg_message_id FROM file_versions WHERE message_id = ?', [originalRow.message_id]
+    );
+    assert.deepEqual(retainedAfterFailure, { file_id: 'tg-file-201', tg_message_id: null },
+        'the archived content remains available even when remote cleanup fails');
+    await app.settle();
+});
+
+test('多 Telegram 源覆盖旧记录时，从旧文件所属的聊天删除消息', async t => {
+    const originalFetch = globalThis.fetch;
+    const sendRequests = [];
+    const deleteRequests = [];
+    globalThis.fetch = async (input, init = {}) => {
+        const url = String(input);
+        if (url.endsWith('/sendDocument')) {
+            sendRequests.push(url);
+            return new Response(JSON.stringify({ ok: true, result: {
+                message_id: 301,
+                document: { file_id: 'tg-file-new' }
+            } }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (url.endsWith('/deleteMessages')) {
+            const body = JSON.parse(init.body);
+            deleteRequests.push({ url, body });
+            return new Response(JSON.stringify({ ok: true, result: true }), {
+                status: 200, headers: { 'Content-Type': 'application/json' }
+            });
+        }
+        throw new Error(`Unexpected Telegram request: ${url}`);
+    };
+    t.after(() => { globalThis.fetch = originalFetch; });
+
+    const app = await createTestApp({ config: {
+        defaultStorageId: 'telegram-b',
+        storages: [
+            { id: 'telegram-a', type: 'telegram', name: 'Chat A', enabled: true,
+                config: { botToken: '123456:TOKEN_A', chatId: 'chat-a' } },
+            { id: 'telegram-b', type: 'telegram', name: 'Chat B', enabled: true,
+                config: { botToken: '123456:TOKEN_B', chatId: 'chat-b' } }
+        ]
+    } });
+    t.after(() => app.d1.close());
+
+    const userId = app.accounts.tester.id;
+    const rootId = app.accounts.tester.rootId;
+    await app.db.run('UPDATE folders SET storage_id = ? WHERE id = ?', ['telegram-a', rootId]);
+    await app.db.run(
+        `INSERT INTO files (
+            message_id, fileName, mimetype, file_id, tg_message_id, date, size,
+            folder_id, user_id, storage_type, storage_id
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+        ['legacy-telegram-file', 'legacy.txt', 'text/plain', 'tg-file-old', 77,
+            Date.now() - 1000, 9, rootId, userId, 'telegram']
+    );
+
+    const replacement = await app.upload([{ name: 'legacy.txt', content: 'replacement' }], 'overwrite');
+    const body = await replacement.json();
+    assert.equal(body.success, true, JSON.stringify(body));
+    assert.ok(sendRequests[0]?.includes('TOKEN_A'), 'the replacement is uploaded to the folder source');
+    assert.deepEqual(deleteRequests, [{
+        url: 'https://api.telegram.org/bot123456:TOKEN_B/deleteMessages',
+        body: { chat_id: 'chat-b', message_ids: [77] }
+    }], 'an untagged legacy Telegram row resolves to its configured default source, not the upload target');
+
+    const current = await app.db.get(
+        'SELECT file_id, tg_message_id, storage_id FROM files WHERE message_id = ?', ['legacy-telegram-file']
+    );
+    assert.deepEqual(current, { file_id: 'tg-file-new', tg_message_id: 301, storage_id: 'telegram-a' });
+    const retained = await app.db.get(
+        'SELECT file_id, tg_message_id, storage_id FROM file_versions WHERE message_id = ?', ['legacy-telegram-file']
+    );
+    assert.deepEqual(retained, { file_id: 'tg-file-old', tg_message_id: null, storage_id: 'telegram-b' },
+        'the old chat message is deleted while its file remains restorable from WebDisk history');
+    await app.settle();
+});
+
 test('打包下载：空文件写入 0 字节条目，不请求存储后端', async () => {
     const downloaded = [];
     const storage = {
