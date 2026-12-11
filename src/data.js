@@ -2361,7 +2361,7 @@ export async function getTrashContents(db, userId, { allowHiddenMounts = false, 
     `;
     const sqlFiles = VISIBLE_FOLDER_CTE + `
         SELECT CAST(f.message_id AS TEXT) AS message_id, CAST(f.message_id AS TEXT) AS id,
-               f.fileName as name, f.size, f.deleted_at, 'file' as type
+               f.folder_id, f.fileName as name, f.size, f.deleted_at, 'file' as type
         FROM files f
         JOIN folder_status fs ON fs.id = f.folder_id
         LEFT JOIN folders p ON f.folder_id = p.id AND p.user_id = f.user_id

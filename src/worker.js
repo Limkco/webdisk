@@ -1123,13 +1123,58 @@ function requireUserPermission(c, permission) {
 }
 
 async function isFolderLockedForRequest(c, db, folderId, userId = c.get('user')?.id) {
-    if (userHasPermission(c, 'passwordBypass') && Number(userId) === Number(c.get('user')?.id)) return false;
-    return await data.isFolderPathLocked(db, folderId, userId);
+    const access = await getFolderAccess(c, db, folderId, userId);
+    return !access.allowed;
+}
+
+async function isFolderTreeLockedForRequest(c, db, folderId, userId = c.get('user')?.id) {
+    const subtree = await data.getFolderDeletionData(db, folderId, userId);
+    for (const folder of subtree.folders) {
+        if (await isFolderLockedForRequest(c, db, folder.id, userId)) return true;
+    }
+    return false;
+}
+
+async function isFolderMergeTargetLockedForRequest(c, db, sourceFolderId, targetFolderId, userId, visited = new Set()) {
+    const pair = `${sourceFolderId}:${targetFolderId}`;
+    if (visited.has(pair)) return false;
+    visited.add(pair);
+    if (await isFolderLockedForRequest(c, db, targetFolderId, userId)) return true;
+
+    const sourceChildren = await db.all(
+        'SELECT id, name FROM folders WHERE parent_id = ? AND user_id = ? AND deleted_at IS NULL',
+        [sourceFolderId, userId]
+    );
+    for (const sourceChild of sourceChildren) {
+        const targetChild = await db.get(
+            'SELECT id FROM folders WHERE parent_id = ? AND user_id = ? AND name = ? AND deleted_at IS NULL LIMIT 1',
+            [targetFolderId, userId, sourceChild.name]
+        );
+        if (targetChild && await isFolderMergeTargetLockedForRequest(
+            c, db, sourceChild.id, targetChild.id, userId, visited
+        )) return true;
+    }
+    return false;
 }
 
 async function isItemLockedForRequest(c, db, itemId, itemType, userId = c.get('user')?.id) {
-    if (userHasPermission(c, 'passwordBypass') && Number(userId) === Number(c.get('user')?.id)) return false;
-    return await data.isItemLocked(db, itemId, itemType, userId);
+    let folderId;
+    if (itemType === 'file') {
+        const file = await db.get(
+            'SELECT folder_id FROM files WHERE message_id = ? AND user_id = ?',
+            [String(itemId), userId]
+        );
+        if (!file) return false;
+        folderId = file.folder_id;
+    } else if (itemType === 'folder') {
+        folderId = parseInt(itemId, 10);
+        if (!Number.isInteger(folderId)) return false;
+        const folder = await db.get('SELECT id FROM folders WHERE id = ? AND user_id = ?', [folderId, userId]);
+        if (!folder) return false;
+    } else {
+        return false;
+    }
+    return await isFolderLockedForRequest(c, db, folderId, userId);
 }
 
 // =================================================================================
@@ -2101,7 +2146,21 @@ app.post('/api/folder/lock', async (c) => {
     return c.json({ success: true });
 });
 
-app.get('/api/folders', async (c) => c.json(await data.getAllFolders(c.get('db'), c.get('user').id, userFolderOptions(c))));
+app.get('/api/folders', async (c) => {
+    const db = c.get('db');
+    const userId = c.get('user').id;
+    // The move picker needs to include encrypted destinations only when this request
+    // carries a valid unlock credential for their locked ancestor.
+    const folders = await data.getAllFolders(db, userId, {
+        ...userFolderOptions(c),
+        allowLocked: true
+    });
+    const accessibleFolders = [];
+    for (const folder of folders) {
+        if ((await getFolderAccess(c, db, folder.id, userId)).allowed) accessibleFolders.push(folder);
+    }
+    return c.json(accessibleFolders);
+});
 
 app.post('/api/file/check', async (c) => {
     try {
@@ -2726,17 +2785,35 @@ app.post('/api/move', async (c) => {
                 return c.json({ success: false, message: '源文件夹已加密，禁止移动' }, 403);
             }
             if (!userHasPermission(c, 'passwordBypass')
-                && await data.findLockedDescendantName(db, [folderId], userId)) {
+                && await isFolderTreeLockedForRequest(c, db, folderId, userId)) {
                 return c.json({ success: false, message: '源文件夹中包含受密码保护的内容，禁止移动' }, 403);
             }
         }
 
         const moveMode = ['overwrite', 'skip'].includes(conflictMode) ? conflictMode : 'rename';
+        if (moveMode === 'overwrite') {
+            for (const folderId of parsedFolderIds) {
+                const sourceFolder = await db.get(
+                    'SELECT name FROM folders WHERE id = ? AND user_id = ? AND is_deleted = 0 AND deleted_at IS NULL',
+                    [folderId, userId]
+                );
+                if (!sourceFolder) continue;
+                const targetFolder = await db.get(
+                    'SELECT id FROM folders WHERE parent_id = ? AND user_id = ? AND name = ? AND deleted_at IS NULL LIMIT 1',
+                    [tid, userId, sourceFolder.name]
+                );
+                if (targetFolder && await isFolderMergeTargetLockedForRequest(
+                    c, db, folderId, targetFolder.id, userId
+                )) {
+                    return c.json({ success: false, message: '覆盖目标中包含未解锁的加密目录，禁止移动' }, 403);
+                }
+            }
+        }
         const mountedResult = await moveWebDAVItems(c, parsedFileIds, parsedFolderIds, tid, userId, moveMode);
         if (!mountedResult) {
             await data.moveItems(db, storage, parsedFileIds, parsedFolderIds, tid, userId, moveMode, {
                 config: c.get('config') || {},
-                allowLocked: userHasPermission(c, 'passwordBypass'),
+                allowLocked: true, // 所有源项目与目标目录已按请求的解锁凭证逐项校验
                 allowHiddenMounts: userHasPermission(c, 'viewHidden')
             });
         }
@@ -2907,11 +2984,17 @@ app.post('/api/delete', async (c) => {
             }
             const subtree = await data.getFolderDeletionData(db, folderId, userId);
             if (!userHasPermission(c, 'passwordBypass')) {
-                if (await isFolderLockedForRequest(c, db, folderId, userId)) {
-                    return c.json({ success: false, message: '目录位于已加密路径，禁止删除' }, 403);
-                }
-                if (await data.findLockedDescendantName(db, [folderId], userId)) {
-                    return c.json({ success: false, message: '目录中包含受密码保护的内容，禁止删除' }, 403);
+                for (const nestedFolder of subtree.folders) {
+                    const access = await getFolderAccess(c, db, nestedFolder.id, userId);
+                    if (!access.allowed) {
+                        const isRequestedFolder = Number(nestedFolder.id) === Number(folderId);
+                        return c.json({
+                            success: false,
+                            message: isRequestedFolder
+                                ? '目录位于已加密路径，禁止删除'
+                                : '目录中包含受密码保护的内容，禁止删除'
+                        }, 403);
+                    }
                 }
             }
             if (folder.mount_source_id || subtree.folders.some(item => item.mount_source_id)) {
@@ -2920,9 +3003,11 @@ app.post('/api/delete', async (c) => {
             validFolderIds.push(folderId);
         }
 
-        // 新增检查：禁止删除位于已加密路径下的文件
+        // 文件所在路径已输入密码解锁时允许删除；不能只看路径是否加锁，
+        // 否则有效的 folder_auth 凭证也会被下面的数据层锁检查误拒绝。
         for (const file of accessibleFileRows) {
-            if (await isFolderLockedForRequest(c, db, file.folder_id, userId)) {
+            const access = await getFolderAccess(c, db, file.folder_id, userId);
+            if (!access.allowed) {
                 return c.json({ success: false, message: `文件 "${file.fileName}" 位于已加密目录，禁止删除` }, 403);
             }
         }
@@ -2961,7 +3046,7 @@ app.post('/api/delete', async (c) => {
             }
             if (localFiles.length || localFolders.length) {
                 await data.unifiedDelete(db, storage, null, null, userId, localFiles, localFolders, resolveStorage, {
-                    allowLocked: userHasPermission(c, 'passwordBypass'),
+                    allowLocked: true, // 当前请求已逐项校验密码解锁凭证
                     allowHiddenMounts: userHasPermission(c, 'viewHidden')
                 });
             }
@@ -2982,7 +3067,7 @@ app.post('/api/delete', async (c) => {
             const localFolders = validFolderIds.filter(id => !mountedFolderIds.has(Number(id)));
             if (localFiles.length || localFolders.length) {
                 await data.softDeleteItems(db, localFiles, localFolders, userId, {
-                    allowLocked: userHasPermission(c, 'passwordBypass'),
+                    allowLocked: true, // 当前请求已逐项校验密码解锁凭证
                     allowHiddenMounts: userHasPermission(c, 'viewHidden')
                 });
             }
@@ -2992,7 +3077,25 @@ app.post('/api/delete', async (c) => {
     } catch(e) { return c.json({success: false, message: e.message}, 400); }
 });
 
-app.get('/api/trash', async (c) => c.json(await data.getTrashContents(c.get('db'), c.get('user').id, userFolderOptions(c))));
+app.get('/api/trash', async (c) => {
+    const db = c.get('db');
+    const userId = c.get('user').id;
+    const contents = await data.getTrashContents(db, userId, {
+        ...userFolderOptions(c),
+        allowLocked: true
+    });
+    const folders = [];
+    for (const folder of contents.folders) {
+        if ((await getFolderAccess(c, db, folder.id, userId)).allowed) folders.push(folder);
+    }
+    const files = [];
+    for (const file of contents.files) {
+        if (!(await getFolderAccess(c, db, file.folder_id, userId)).allowed) continue;
+        const { folder_id: _folderId, ...visibleFile } = file;
+        files.push(visibleFile);
+    }
+    return c.json({ folders, files });
+});
 
 app.post('/api/trash/check', async (c) => {
     const body = await c.req.json().catch(() => ({}));
@@ -3012,8 +3115,7 @@ app.post('/api/trash/check', async (c) => {
         if (!folder || (!folder.is_deleted && !folder.deleted_at)) continue;
         const mountContext = await data.getMountContext(db, id, userId);
         if (mountContext?.isHidden && !userHasPermission(c, 'viewHidden')) continue;
-        if (await isFolderLockedForRequest(c, db, id, userId)
-            || (!userHasPermission(c, 'passwordBypass') && await data.findLockedDescendantName(db, [id], userId))) continue;
+        if (await isFolderTreeLockedForRequest(c, db, id, userId)) continue;
         folderIds.push(id);
     }
     const conflicts = await data.checkRestoreConflicts(db, fileIds, folderIds, userId);
@@ -3063,8 +3165,7 @@ app.post('/api/trash/restore', async (c) => {
                 }
             }
             for (const folderId of validFolderIds) {
-                if (await isFolderLockedForRequest(c, db, folderId, userId)
-                    || await data.findLockedDescendantName(db, [folderId], userId)) {
+                if (await isFolderTreeLockedForRequest(c, db, folderId, userId)) {
                     return c.json({ success: false, message: '受密码保护的目录不能在未授权时恢复' }, 403);
                 }
             }
@@ -4324,7 +4425,7 @@ async function moveWebDAVItems(c, fileIds, folderIds, targetId, userId, conflict
 
         await data.moveItems(db, c.get('storage'), fileIds, folderIds, targetId, userId, mode, {
             config,
-            allowLocked: userHasPermission(c, 'passwordBypass'),
+            allowLocked: true, // /api/move 已完成逐项解锁授权
             allowHiddenMounts: userHasPermission(c, 'viewHidden')
         });
     } catch (e) {
