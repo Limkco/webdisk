@@ -8,7 +8,13 @@ import {
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
 
 import Database from './database.js';
-import ConfigManager, { RECORDING_FLAGS } from './config.js';
+import ConfigManager, { RECORDING_FLAGS, invalidateConfigCache, BACKUP_CONFIG_REVISION_KEY, incrementBackupConfigRevision } from './config.js';
+import { BACKUP_LIMITS, createBackupPayload, decryptBackup, encryptBackup, restoreDatabase, validateBackupPayload } from './backup.js';
+import {
+    createOnlineBackup, getBackupDashboard, loadBackupSettings, maybeRunAutomaticBackup,
+    normalizeBackupSettings, prepareBackupConfig, restoreOnlineBackup, saveBackupSettings,
+    saveRestoreState, validateBackupSettingsInput, withBackupLock
+} from './backup-service.js';
 import * as data from './data.js';
 import {
     joinMountedPath, mountPathHasChild, isReservedWebDAVPath, parentMountedPath,
@@ -819,7 +825,7 @@ const redirectToSetupIfUninstalled = async (c, next) => {
 //
 // 关键：缓存值必须带上结构版本号。以前只存一个时间戳，导致升级后再加了新列也
 // 永远不会补——老部署会直接报「no such column」。现在版本号一变就会重跑迁移。
-const SCHEMA_VERSION = '10';
+const SCHEMA_VERSION = '12';
 const schemaInitByBinding = new WeakMap();
 async function ensureSchema(c, db) {
     const binding = c.env && c.env.DB;
@@ -946,6 +952,11 @@ const initMiddleware = async (c, next) => {
             c.set('storageError', safeStorageInitializationMessage(storageErr));
         }
         await next();
+        if (!path.startsWith('/setup') && !path.startsWith('/api/admin/backups')) {
+            c.executionCtx.waitUntil(maybeRunAutomaticBackup({ db: c.get('db'), env: c.env }).catch(error => {
+                console.error('[Backup] 自动备份检查失败:', error);
+            }));
+        }
     } catch (e) { throw e; }
 };
 // 静态资源缓存头：带 ?v=<内容指纹> 的可长缓存（见 versionAssetRefs）
@@ -1080,6 +1091,140 @@ const adminMiddleware = async (c, next) => {
 };
 
 const isDefaultAdminUser = (user) => String(user?.username || '').toLowerCase() === 'admin';
+
+async function applyBackupRestore(c, payload, { alreadyLocked = false } = {}) {
+    validateBackupPayload(payload);
+    const db = c.get('db');
+    const kv = c.env.CONFIG_KV;
+    const manager = c.get('configManager');
+    const restoredSettings = payload.settings
+        ? validateBackupSettingsInput(payload.settings, payload.config)
+        : normalizeBackupSettings({});
+
+    const restore = async () => {
+        const oldConfig = await manager.load({ force: true });
+        const oldSettings = await loadBackupSettings(kv);
+        const oldConfigRevision = Number(await kv.get(BACKUP_CONFIG_REVISION_KEY)) || 0;
+        const rollbackPayload = await createBackupPayload(db, {
+            config: prepareBackupConfig(oldConfig, c.env),
+            settings: oldSettings,
+            configRevision: oldConfigRevision
+        });
+
+        await restoreDatabase(db, payload);
+        try {
+            await kv.put('config', JSON.stringify(payload.config));
+            await incrementBackupConfigRevision(kv);
+            await saveBackupSettings(kv, restoredSettings);
+            invalidateConfigCache();
+        } catch (error) {
+            try { await restoreDatabase(db, rollbackPayload); } catch (rollbackError) {
+                console.error('[Backup] 数据库回滚失败:', rollbackError);
+            }
+            try {
+                await kv.put('config', JSON.stringify(oldConfig));
+                await saveBackupSettings(kv, oldSettings);
+            } catch (rollbackError) {
+                console.error('[Backup] 配置回滚失败:', rollbackError);
+            }
+            invalidateConfigCache();
+            throw error;
+        }
+        try { await saveRestoreState({ kv, db }); } catch (error) {
+            console.error('[Backup] 恢复后更新备份状态失败:', error);
+        }
+    };
+
+    if (alreadyLocked) return restore();
+    return withBackupLock(db, restore);
+}
+
+app.get('/api/admin/backups', adminMiddleware, async (c) => {
+    try {
+        const config = await c.get('configManager').load({ force: true });
+        return c.json(await getBackupDashboard({ kv: c.env.CONFIG_KV, config, env: c.env }));
+    } catch (error) {
+        return c.json({ success: false, message: error.message || '读取备份状态失败' }, 500);
+    }
+});
+
+app.post('/api/admin/backups/settings', adminMiddleware, async (c) => {
+    const body = await c.req.json().catch(() => null);
+    try {
+        const config = await c.get('configManager').load({ force: true });
+        const settings = validateBackupSettingsInput(body, config);
+        await saveBackupSettings(c.env.CONFIG_KV, settings);
+        return c.json({ success: true, settings });
+    } catch (error) {
+        return c.json({ success: false, message: error.message || '保存备份设置失败' }, 400);
+    }
+});
+
+app.post('/api/admin/backups/run', adminMiddleware, async (c) => {
+    try {
+        const result = await createOnlineBackup({ db: c.get('db'), env: c.env, reason: 'manual' });
+        return c.json({ success: true, backup: result });
+    } catch (error) {
+        return c.json({ success: false, message: error.message || '创建在线备份失败' }, 400);
+    }
+});
+
+app.post('/api/admin/backups/export', adminMiddleware, async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    try {
+        const configRevision = Number(await c.env.CONFIG_KV.get(BACKUP_CONFIG_REVISION_KEY)) || 0;
+        const config = await c.get('configManager').load({ force: true });
+        const settings = await loadBackupSettings(c.env.CONFIG_KV);
+        const payload = await createBackupPayload(c.get('db'), {
+            config: prepareBackupConfig(config, c.env),
+            settings,
+            configRevision
+        });
+        if ((Number(await c.env.CONFIG_KV.get(BACKUP_CONFIG_REVISION_KEY)) || 0) !== configRevision) {
+            throw new Error('系统配置在生成备份时发生了变化，请稍后重试');
+        }
+        const archive = await encryptBackup(payload, body?.passphrase);
+        const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z');
+        return c.body(archive, 200, {
+            'Content-Type': 'application/vnd.webdisk.backup+json',
+            'Content-Disposition': `attachment; filename="webdisk-backup-${stamp}.wdbak"`,
+            'Cache-Control': 'no-store'
+        });
+    } catch (error) {
+        return c.json({ success: false, message: error.message || '导出备份失败' }, 400);
+    }
+});
+
+app.post('/api/admin/backups/restore-file', adminMiddleware, async (c) => {
+    try {
+        const body = await c.req.parseBody();
+        const file = body.backupFile || body.file;
+        if (!file || typeof file.text !== 'function') return c.json({ success: false, message: '请选择备份文件' }, 400);
+        if (Number(file.size) > BACKUP_LIMITS.maxEnvelopeBytes) return c.json({ success: false, message: '备份文件超过安全大小上限' }, 400);
+        if (String(body.replace || '') !== 'true') return c.json({ success: false, message: '恢复前必须确认替换现有数据' }, 400);
+        const archive = await file.text();
+        const payload = await decryptBackup(archive, String(body.passphrase || ''));
+        await applyBackupRestore(c, payload);
+        return c.json({ success: true, message: '恢复成功；为保护账户安全，所有登录会话已注销，请重新登录' });
+    } catch (error) {
+        return c.json({ success: false, message: error.message || '恢复备份失败' }, 400);
+    }
+});
+
+app.post('/api/admin/backups/restore-online', adminMiddleware, async (c) => {
+    const parsedBody = await c.req.json().catch(() => ({}));
+    const body = parsedBody && typeof parsedBody === 'object' ? parsedBody : {};
+    if (body.replace !== true) return c.json({ success: false, message: '恢复前必须确认替换现有数据' }, 400);
+    try {
+        await withBackupLock(c.get('db'), async () => {
+            const payload = await restoreOnlineBackup({ db: c.get('db'), env: c.env, backupId: body.backupId });
+            await applyBackupRestore(c, payload, { alreadyLocked: true });
+        });
+        return c.json({ success: true, message: '恢复成功；为保护账户安全，所有登录会话已注销，请重新登录' });
+    } catch (error) {
+        return c.json({ success: false, message: error.message || '恢复在线备份失败' }, 400);
+    }
+});
 
 const USER_PERMISSION_DENIAL_MESSAGES = Object.freeze({
     viewHidden: '当前账号没有查看隐藏挂载目录的权限',
@@ -6700,8 +6845,14 @@ export default {
     async scheduled(event, env, ctx) {
         console.log('[Cron] 开始执行定时清理任务...');
         const db = new Database(env.DB);
+        try {
+            await ensureSchema({ env }, db);
+        } catch (error) {
+            console.error('[Cron] 数据库结构初始化失败，本次任务取消:', error);
+            return;
+        }
         const configManager = new ConfigManager(env.CONFIG_KV);
-        const config = await configManager.load();
+        const config = await configManager.load({ force: true });
         
         ctx.waitUntil((async () => {
             try {
@@ -6739,5 +6890,9 @@ export default {
                 console.error('[Cron] 审计/统计清理失败:', e);
             }
         })());
+
+        ctx.waitUntil(maybeRunAutomaticBackup({ db, env, forceCheck: true }).catch(error => {
+            console.error('[Backup] Cron 自动备份失败:', error);
+        }));
     }
 };

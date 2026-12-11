@@ -102,6 +102,30 @@ test('ConfigManager load: defaults, cache hit, force refresh, and concurrent req
     invalidateConfigCache();
 });
 
+test('forced ConfigManager reads bypass stale in-flight loads without letting them overwrite the fresh cache', async () => {
+    invalidateConfigCache();
+    let reads = 0;
+    let releaseStale;
+    const manager = new ConfigManager({
+        get: async () => {
+            reads++;
+            if (reads === 1) return new Promise(resolve => { releaseStale = resolve; });
+            return { storageMode: 'webdav' };
+        },
+        put: async () => {}
+    });
+
+    const staleRequest = manager.load();
+    await new Promise(resolve => setImmediate(resolve));
+    const fresh = await manager.load({ force: true });
+    assert.equal(fresh.storageMode, 'webdav');
+    assert.equal(reads, 2, 'force must issue a fresh KV read even while another read is pending');
+    releaseStale({ storageMode: 's3' });
+    assert.equal((await staleRequest).storageMode, 's3');
+    assert.equal((await manager.load()).storageMode, 'webdav', 'the stale response must not replace the fresh cache');
+    invalidateConfigCache();
+});
+
 test('ConfigManager cache expires on the documented TTL and malformed stored shapes normalize safely', async (t) => {
     invalidateConfigCache();
     let now = 1_000_000;
@@ -204,7 +228,10 @@ test('ConfigManager save merges object fields and preserves blank secrets', asyn
     };
     const kv = {
         get: async () => structuredClone(stored),
-        put: async (...args) => { writes.push(args); stored = JSON.parse(args[1]); }
+        put: async (...args) => {
+            writes.push(args);
+            if (args[0] === 'config') stored = JSON.parse(args[1]);
+        }
     };
     const manager = new ConfigManager(kv);
     assert.equal(await manager.save({

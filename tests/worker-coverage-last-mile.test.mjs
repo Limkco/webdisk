@@ -100,7 +100,7 @@ test('scheduled cleanup logs token and audit failures and uses the default trash
             waitUntil(promise) { tasks.push(Promise.resolve(promise)); }
         });
         await Promise.all(tasks);
-        assert.equal(tasks.length, 3);
+        assert.equal(tasks.length, 4, 'Cron now also schedules the automatic-backup check');
     } finally {
         Database.prototype.run = originalRun;
         console.error = originalError;
