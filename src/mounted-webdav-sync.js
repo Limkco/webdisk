@@ -2,8 +2,8 @@ import * as data from './data.js';
 import { toSafeStorageKey } from './storage/keys.js';
 
 const SYNC_QUERY_CONCURRENCY = 12;
-const SYNC_UPDATE_ROWS = Math.floor((data.SQL_CHUNK_SIZE - 1) / 8);
-const SYNC_INSERT_ROWS = Math.floor(data.SQL_CHUNK_SIZE / 9);
+const SYNC_UPDATE_ROWS = Math.floor((data.SQL_CHUNK_SIZE - 1) / 9);
+const SYNC_INSERT_ROWS = Math.floor(data.SQL_CHUNK_SIZE / 10);
 
 async function readChunkedRows(values, loadChunk) {
     const chunks = [];
@@ -21,19 +21,19 @@ async function readChunkedRows(values, loadChunk) {
     return rows;
 }
 
-async function flushFileSync(db, userId, updatedFiles, insertedFiles) {
+async function flushFileSync(db, userId, updatedFiles, insertedFiles, syncToken) {
     const statements = [];
     const updateRows = [...updatedFiles.values()];
     for (let i = 0; i < updateRows.length; i += SYNC_UPDATE_ROWS) {
         const rows = updateRows.slice(i, i + SYNC_UPDATE_ROWS);
-        const values = rows.map(() => '(?, ?, ?, ?, ?, ?, ?, ?)').join(', ');
+        const values = rows.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?)').join(', ');
         const params = rows.flatMap(row => [
             row.message_id, row.fileName, row.mimetype, row.size, row.date,
-            row.folder_id, row.file_id, row.storage_id
+            row.folder_id, row.file_id, row.storage_id, syncToken
         ]);
         params.push(userId);
         statements.push({
-            sql: `WITH incoming(message_id, fileName, mimetype, size, date, folder_id, file_id, storage_id)
+            sql: `WITH incoming(message_id, fileName, mimetype, size, date, folder_id, file_id, storage_id, remote_sync_token)
                   AS (VALUES ${values})
                   UPDATE files
                   SET fileName = incoming.fileName,
@@ -43,7 +43,8 @@ async function flushFileSync(db, userId, updatedFiles, insertedFiles) {
                       folder_id = incoming.folder_id,
                       file_id = incoming.file_id,
                       storage_type = 'webdav',
-                      storage_id = incoming.storage_id
+                      storage_id = incoming.storage_id,
+                      remote_sync_token = COALESCE(incoming.remote_sync_token, files.remote_sync_token)
                   FROM incoming
                   WHERE files.message_id = incoming.message_id AND files.user_id = ?`,
             params
@@ -53,15 +54,15 @@ async function flushFileSync(db, userId, updatedFiles, insertedFiles) {
     const newRows = [...insertedFiles.values()];
     for (let i = 0; i < newRows.length; i += SYNC_INSERT_ROWS) {
         const rows = newRows.slice(i, i + SYNC_INSERT_ROWS);
-        const values = rows.map(() => "(?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, 'webdav', ?, 0)").join(', ');
+        const values = rows.map(() => "(?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, 'webdav', ?, ?, 0)").join(', ');
         const params = rows.flatMap(row => [
             row.message_id, row.fileName, row.mimetype, row.file_id, row.date,
-            row.size, row.folder_id, userId, row.storage_id
+            row.size, row.folder_id, userId, row.storage_id, syncToken
         ]);
         statements.push({
             sql: `INSERT INTO files
                   (message_id, fileName, mimetype, file_id, thumb_file_id, tg_message_id,
-                   date, size, folder_id, user_id, storage_type, storage_id, is_deleted)
+                   date, size, folder_id, user_id, storage_type, storage_id, remote_sync_token, is_deleted)
                   VALUES ${values}`,
             params
         });
@@ -87,6 +88,7 @@ export async function syncMountedWebDAVFiles(db, {
     targetMount,
     files = [],
     now = Date.now(),
+    syncToken = null,
     resolveMountContext = async () => null,
     preferCurrentSource = true,
     fallbackForUnrelatedMount = false
@@ -269,6 +271,6 @@ export async function syncMountedWebDAVFiles(db, {
         else updatedFiles.set(String(local.message_id), local);
     }
 
-    await flushFileSync(db, userId, updatedFiles, insertedFiles);
+    await flushFileSync(db, userId, updatedFiles, insertedFiles, syncToken);
     return fileKeys;
 }

@@ -87,7 +87,7 @@ test('worker folder listing reconciles mounted folder/file caches without crossi
     await mirror(app, { messageId: 'deleted-file-cache', folderId: mount.id, name: 'deleted-file.txt', key: 'library/deleted-file.txt' });
     await app.db.run('UPDATE files SET is_deleted = 1 WHERE message_id = ?', ['deleted-file-cache']);
 
-    const response = await app.request(`/api/folder/${encodeURIComponent(app.encryptId(mount.id))}`);
+    const response = await app.request(`/api/folder/${encodeURIComponent(app.encryptId(mount.id))}?syncNow=1`);
     assert.equal(response.status, 200, await response.clone().text());
     const body = await response.json();
 

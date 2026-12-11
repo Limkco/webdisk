@@ -1157,15 +1157,15 @@ test('强制删除非挂载源时清理索引、分享与私有版本但保留�
     assert.equal(readded.status, 200);
     const newSource = await readded.json();
     const newMountId = newSource.mountFolder.id;
-    const rootListing = await app.request(`/api/folder/${encodeURIComponent(app.encryptId(newMountId))}`);
+    const rootListing = await app.request(`/api/folder/${encodeURIComponent(app.encryptId(newMountId))}?syncNow=1`);
     assert.equal(rootListing.status, 200);
     const userDirectory = (await rootListing.json()).contents.folders.find(item => item.name === String(app.accounts.tester.id));
     assert.ok(userDirectory, '扫描应发现远端用户目录');
-    const userListing = await app.request(`/api/folder/${encodeURIComponent(app.encryptId(userDirectory.id))}`);
+    const userListing = await app.request(`/api/folder/${encodeURIComponent(app.encryptId(userDirectory.id))}?syncNow=1`);
     assert.equal(userListing.status, 200);
     const sourceDirectory = (await userListing.json()).contents.folders.find(item => item.name === String(folder.folder.id));
     assert.ok(sourceDirectory, '扫描应发现原远端目录路径');
-    const sourceListing = await app.request(`/api/folder/${encodeURIComponent(app.encryptId(sourceDirectory.id))}`);
+    const sourceListing = await app.request(`/api/folder/${encodeURIComponent(app.encryptId(sourceDirectory.id))}?syncNow=1`);
     assert.equal(sourceListing.status, 200);
     const imported = (await sourceListing.json()).contents.files.find(item => item.file_id === currentFile.file_id);
     assert.ok(imported, '重新扫描应把保留的远端文件重新写入本地索引');

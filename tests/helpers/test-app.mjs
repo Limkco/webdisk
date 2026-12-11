@@ -24,6 +24,7 @@ export function startFakeWebDAV() {
     const objectTypes = new Map();
     const requests = [];
     const failures = new Map();
+    const holds = new Map();
 
     const normalizePath = (value) => {
         const pathname = String(value || '/').split('?')[0].replace(/\/+$/, '') || '/';
@@ -32,6 +33,25 @@ export function startFakeWebDAV() {
     const failNext = (method, path, status = 503, body = '') => {
         const key = `${String(method).toUpperCase()} ${normalizePath(path)}`;
         failures.set(key, [...(failures.get(key) || []), { status, body }]);
+    };
+    const holdNext = (method, path) => {
+        const key = `${String(method).toUpperCase()} ${normalizePath(path)}`;
+        let releaseGate;
+        let signalStarted;
+        let released = false;
+        const gate = new Promise(resolve => { releaseGate = resolve; });
+        const started = new Promise(resolve => { signalStarted = resolve; });
+        const queue = holds.get(key) || [];
+        queue.push({ gate, signalStarted });
+        holds.set(key, queue);
+        return {
+            started,
+            release() {
+                if (released) return;
+                released = true;
+                releaseGate();
+            }
+        };
     };
     const parentPath = (value) => {
         const path = normalizePath(value);
@@ -67,11 +87,18 @@ export function startFakeWebDAV() {
     const server = http.createServer((req, res) => {
         const chunks = [];
         req.on('data', (c) => chunks.push(c));
-        req.on('end', () => {
+        req.on('end', async () => {
             const body = Buffer.concat(chunks);
             requests.push({ method: req.method, url: req.url, headers: req.headers, body });
             const path = normalizePath(req.url);
             const failureKey = `${req.method} ${path}`;
+            const pendingHolds = holds.get(failureKey) || [];
+            if (pendingHolds.length) {
+                const hold = pendingHolds.shift();
+                if (!pendingHolds.length) holds.delete(failureKey);
+                hold.signalStarted();
+                await hold.gate;
+            }
             const pendingFailures = failures.get(failureKey) || [];
             if (pendingFailures.length) {
                 const failure = pendingFailures.shift();
@@ -221,7 +248,7 @@ export function startFakeWebDAV() {
     return new Promise((resolve) => {
         server.listen(0, '127.0.0.1', () => {
             const { port } = server.address();
-            resolve({ server, objects, directories, requests, failNext, endpoint: `http://127.0.0.1:${port}` });
+            resolve({ server, objects, directories, requests, failNext, holdNext, endpoint: `http://127.0.0.1:${port}` });
         });
     });
 }
@@ -341,6 +368,11 @@ export async function createTestApp({ config = {}, env = {}, users = null } = {}
     const save = (id, content) => json('/api/file/save', { id, content });
 
     const settle = () => Promise.allSettled(pending);
+    const closeDatabase = d1.close.bind(d1);
+    d1.close = async () => {
+        await settle();
+        closeDatabase();
+    };
 
     return { d1, db, env: fullEnv, kv: CONFIG_KV, accounts, request, anonymous, json, upload, save, settle, folderId, encryptedRootId, encryptId, pending };
 }

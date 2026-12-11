@@ -615,16 +615,21 @@ export async function checkFileExist(db, folderId, fileName, userId) {
 // 5. 文件夹操作
 // =================================================================================
 
-export async function createFolder(db, name, parentId, userId, storageId = null) {
+export async function createFolder(db, name, parentId, userId, storageId = null, options = {}) {
     // 根目录在数据库中以 "/" 作为名称，不能走 sanitizeName（会变成 "_"）
     if (name !== '/') {
         name = sanitizeName(name);
         if (!name) throw new Error('文件夹名称无效');
     }
 
-    const sql = `INSERT INTO folders (name, parent_id, user_id, storage_id, is_deleted) VALUES (?, ?, ?, ?, 0)`;
+    const mountPath = options?.mountPath ?? null;
+    const remoteSyncToken = options?.remoteSyncToken ?? null;
+    const sql = `INSERT INTO folders
+                 (name, parent_id, user_id, storage_id, mount_path, remote_sync_token, is_deleted)
+                 VALUES (?, ?, ?, ?, ?, ?, 0)`;
+    const insertParams = [name, parentId, userId, storageId, mountPath, remoteSyncToken];
     try {
-        const result = await db.run(sql, [name, parentId, userId, storageId]);
+        const result = await db.run(sql, insertParams);
         let newId = result?.meta?.last_row_id;
         if (!newId) {
             let querySql = ""; let params = [];
@@ -644,7 +649,7 @@ export async function createFolder(db, name, parentId, userId, storageId = null)
                 if (row.deleted_at !== null) {
                     const trashName = `${name}_deleted_${Date.now()}`;
                     await db.run("UPDATE folders SET name = ? WHERE id = ?", [trashName, row.id]);
-                    const retryResult = await db.run(sql, [name, parentId, userId, storageId]);
+                    const retryResult = await db.run(sql, insertParams);
                     return { success: true, id: retryResult.meta.last_row_id };
                 } else {
                     throw new Error('文件夹已存在');
@@ -841,12 +846,13 @@ export async function getFolder(db, folderId, userId, { allowHiddenMounts = fals
     );
 }
 
-export async function getFolderContents(db, folderId, userId, { allowHiddenMounts = false } = {}) {
+export async function getFolderContents(db, folderId, userId, { allowHiddenMounts = false, includeRemoteSyncToken = false } = {}) {
     const visibilityFilter = `fs.is_path_deleted = 0 AND ${allowHiddenMounts ? '1 = 1' : 'fs.is_path_hidden = 0'}`;
+    const syncTokenColumn = includeRemoteSyncToken ? ', f.remote_sync_token' : '';
     const sqlFolders = VISIBLE_FOLDER_CTE + `
         SELECT f.id, f.name, f.parent_id, f.storage_id, f.starred, 'folder' as type,
                (f.password IS NOT NULL AND f.password != '') as is_locked,
-               f.mount_source_id, f.mount_path,
+               f.mount_source_id, f.mount_path${syncTokenColumn},
                CASE WHEN ma.owner_user_id IS NOT NULL AND ma.owner_user_id != f.user_id THEN 1 ELSE 0 END AS is_foreign_mount,
                COALESCE(ma.owner_user_id, f.user_id) AS mount_owner_user_id,
                mount_owner.username AS mount_owner_name
@@ -858,7 +864,7 @@ export async function getFolderContents(db, folderId, userId, { allowHiddenMount
         ORDER BY f.name ASC`;
     const sqlFiles = VISIBLE_FOLDER_CTE + `
         SELECT ${SAFE_SELECT_MESSAGE_ID}, ${ALL_FILE_COLUMNS}, ${SAFE_SELECT_ID_AS_TEXT},
-               f.fileName as name, 'file' as type
+               f.fileName as name, 'file' as type${syncTokenColumn}
         FROM files f JOIN folder_status fs ON fs.id = f.folder_id
         WHERE f.folder_id = ? AND f.user_id = ? AND f.is_deleted = 0 AND f.deleted_at IS NULL
           AND ${visibilityFilter}

@@ -49,7 +49,7 @@ async function setup(t) {
 }
 
 function folderUrl(app, id) {
-    return `/api/folder/${encodeURIComponent(app.encryptId(id))}`;
+    return `/api/folder/${encodeURIComponent(app.encryptId(id))}?syncNow=1`;
 }
 
 function aliasFor(app, userId, mountFolderId) {
