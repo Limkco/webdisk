@@ -321,6 +321,8 @@ export default class Database {
         const indexes = [
             'CREATE INDEX IF NOT EXISTS idx_files_folder ON files(folder_id)',
             'CREATE INDEX IF NOT EXISTS idx_files_user ON files(user_id)',
+            'CREATE INDEX IF NOT EXISTS idx_files_user_file_key ON files(user_id, file_id)',
+            'CREATE INDEX IF NOT EXISTS idx_files_folder_user_name ON files(folder_id, user_id, is_deleted, deleted_at, fileName)',
             'CREATE INDEX IF NOT EXISTS idx_files_message ON files(message_id)',
             'CREATE INDEX IF NOT EXISTS idx_files_deleted ON files(is_deleted)',
             'CREATE INDEX IF NOT EXISTS idx_files_share ON files(share_token)',
@@ -393,5 +395,13 @@ export default class Database {
             console.error('批量操作失败', e);
             throw e;
         }
+    }
+
+    // 将 SQL/参数描述转换为 D1 prepared statements，再通过一次 batch 往返提交。
+    async runBatch(statements) {
+        const prepared = statements.map(({ sql, params = [] }) =>
+            this.d1.prepare(sql).bind(...params)
+        );
+        return await this.batch(prepared);
     }
 }

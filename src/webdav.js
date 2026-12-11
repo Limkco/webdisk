@@ -10,6 +10,7 @@
 // - PUT 覆盖已有文件时直接替换并回收旧对象，不产生版本历史（避免同步盘把历史撑爆）
 
 import * as data from './data.js';
+import { syncMountedWebDAVFiles } from './mounted-webdav-sync.js';
 import { isValidAdminPassword, verifyAccountPassword } from './passwords.js';
 import { resolveStorageForFile, findStorage, defaultStorageId, lookupFolderStorageId, getStorageById } from './storage/index.js';
 import { buildObjectKey, normalizeMountPath, toSafeStorageKey } from './storage/keys.js';
@@ -254,58 +255,23 @@ async function syncOwnedWebDAVFolder(db, folder, userId, config, env, allowHidde
         }
     }
 
-    for (const remote of listing.files || []) {
-        const key = toSafeStorageKey(remote.fileId || '');
-        const name = data.sanitizeName(remote.name);
-        if (!key || !name) continue;
-        let local = await db.get(
-            `SELECT ${data.SAFE_SELECT_MESSAGE_ID}, fileName, file_id, folder_id, storage_id, storage_type, is_deleted, deleted_at
-             FROM files WHERE user_id = ? AND file_id = ?
-               AND (storage_id = ? OR (storage_id IS NULL AND storage_type = 'webdav'))
-             ORDER BY id LIMIT 1`,
-            [userId, key, mount.source.id]
-        );
-        if (local && (local.is_deleted || local.deleted_at)) continue;
-        if (local) {
-            const localMount = await data.getMountContext(db, local.folder_id, userId);
-            if (!localMount || (localMount.isHidden && !allowHiddenMounts)
-                || String(localMount.aliasFolderId) !== String(mount.context.aliasFolderId)) {
-                local = null;
-            }
+    await syncMountedWebDAVFiles(db, {
+        folder,
+        userId,
+        targetMount: {
+            sourceId: mount.source.id,
+            mountRootId: mount.context.aliasFolderId
+        },
+        files: listing.files,
+        now,
+        preferCurrentSource: false,
+        fallbackForUnrelatedMount: true,
+        resolveMountContext: async folderId => {
+            const localMount = await data.getMountContext(db, folderId, userId);
+            if (!localMount || (localMount.isHidden && !allowHiddenMounts)) return null;
+            return { sourceId: mount.source.id, mountRootId: localMount.aliasFolderId };
         }
-        const size = Number.isFinite(Number(remote.size)) ? Math.max(0, Math.floor(Number(remote.size))) : 0;
-        const date = Number.isFinite(Number(remote.updatedAt)) && Number(remote.updatedAt) > 0 ? Number(remote.updatedAt) : now;
-        const mimetype = remote.contentType || 'application/octet-stream';
-        if (local) {
-            await db.run(
-                `UPDATE files SET fileName = ?, mimetype = ?, size = ?, date = ?, folder_id = ?, storage_type = 'webdav', storage_id = ?
-                 WHERE message_id = ? AND user_id = ?`,
-                [name, mimetype, size, date, folder.id, mount.source.id, local.message_id, userId]
-            );
-            continue;
-        }
-        const sameName = await db.get(
-            `SELECT ${data.SAFE_SELECT_MESSAGE_ID}, file_id, storage_id, storage_type, is_deleted, deleted_at
-             FROM files WHERE folder_id = ? AND user_id = ? AND fileName = ? AND is_deleted = 0 AND deleted_at IS NULL
-             ORDER BY id LIMIT 1`,
-            [folder.id, userId, name]
-        );
-        if (sameName) {
-            const sameSource = sameName.storage_id === mount.source.id
-                || (!sameName.storage_id && sameName.storage_type === 'webdav');
-            if (!sameSource) continue;
-            await db.run(
-                `UPDATE files SET file_id = ?, mimetype = ?, size = ?, date = ?, storage_type = 'webdav', storage_id = ?
-                 WHERE message_id = ? AND user_id = ?`,
-                [key, mimetype, size, date, mount.source.id, sameName.message_id, userId]
-            );
-            continue;
-        }
-        await data.addFile(db, {
-            message_id: crypto.randomUUID(), fileName: name, mimetype, file_id: key,
-            size, date, thumb_file_id: null, tg_message_id: null
-        }, folder.id, userId, 'webdav', mount.source.id);
-    }
+    });
     return mount;
 }
 

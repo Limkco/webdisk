@@ -45,10 +45,12 @@ test('旧 schema 标记不会阻止挂载别名迁移与旧 mount_shares 清理'
         ${mountFolderId}, ${admin.id}, ${alice.id}, ${oldAliasId}, 1700000000000
     )`);
     app.d1.exec('ALTER TABLE folders DROP COLUMN mount_auto_created');
+    app.d1.exec('DROP INDEX idx_files_user_file_key');
+    app.d1.exec('DROP INDEX idx_files_folder_user_name');
     await app.env.CONFIG_KV.put('schema_ready_v1', `v5:${Date.now()}`);
     assert.ok(!app.d1.query('PRAGMA table_info(folders)').some(column => column.name === 'mount_auto_created'));
 
-    // 任意一次请求都会走 ensureSchema；旧标记与当前 v7 不匹配，应当执行迁移。
+    // 任意一次请求都会走 ensureSchema；旧标记与当前 v8 不匹配，应当执行迁移。
     const response = await app.request('/api/admin/storages', { headers: { cookie: 'remember_me=test-token' } });
     assert.equal(response.status, 200, '不应因为旧 schema 结构而 500');
 
@@ -66,6 +68,10 @@ test('旧 schema 标记不会阻止挂载别名迁移与旧 mount_shares 清理'
     assert.equal(app.d1.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'mount_shares'").length, 0,
         '旧逐用户授权表应在迁移后删除');
 
+    const syncIndexes = app.d1.query("SELECT name FROM sqlite_master WHERE type = 'index'").map(row => row.name);
+    assert.ok(syncIndexes.includes('idx_files_user_file_key'), 'schema 迁移应创建 WebDAV 对象键索引');
+    assert.ok(syncIndexes.includes('idx_files_folder_user_name'), 'schema 迁移应创建目录文件列表索引');
+
     const permissionColumns = app.d1.query('PRAGMA table_info(users)').map(column => column.name);
     assert.ok(permissionColumns.includes('permissions'), '用户表应新增权限 JSON 列');
     assert.ok(permissionColumns.includes('is_disabled'), '用户表应新增停用状态列');
@@ -75,7 +81,7 @@ test('旧 schema 标记不会阻止挂载别名迁移与旧 mount_shares 清理'
     assert.equal(defaults.is_disabled, 0);
 
     const marker = await app.env.CONFIG_KV.get('schema_ready_v1');
-    assert.match(String(marker), /^v7:/, `标记应升级到 v7，实际是 ${marker}`);
+    assert.match(String(marker), /^v8:/, `标记应升级到 v8，实际是 ${marker}`);
 });
 
 test('并发首次请求共享 schema 迁移，不污染全局 console', async (t) => {
