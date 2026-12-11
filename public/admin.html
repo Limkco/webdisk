@@ -18,26 +18,30 @@
         .form-row { display: flex; gap: 15px; margin-bottom: 15px; }
         .form-row .form-group { flex: 1; margin-bottom: 0; }
         
-        /* 基础按钮样式 */
-        .btn { padding: 8px 16px; border: none; border-radius: 4px; cursor: pointer; font-size: 0.9rem; transition: opacity 0.2s; color: #fff; }
-        .btn:hover { opacity: 0.9; }
-        /* 取消点击后的聚焦轮廓 */
-        .btn:focus, .btn:active { outline: none; box-shadow: none; }
+        /* 基础中性按钮：manager.css 的白色背景不能搭配白色文字，否则白底页面上会不可见。 */
+        .btn {
+            padding: 8px 16px; border: 1px solid #ced4da; border-radius: 4px; cursor: pointer;
+            font-size: 0.9rem; transition: background-color 0.2s, border-color 0.2s, color 0.2s;
+            background-color: #f8f9fa; color: #374151;
+        }
+        .btn:hover { background-color: #e9ecef; border-color: #adb5bd; color: #1f2937; }
+        .btn:focus { outline: none; box-shadow: none; }
+        .btn:focus-visible { outline: 3px solid #111827; outline-offset: 2px; }
         
-        /* 按钮颜色定义 (增加 :hover, :active 覆盖 manager.css 的默认白色背景) */
-        .primary-btn { background-color: #007bff; color: #fff; }
-        .primary-btn:hover, .primary-btn:active { background-color: #0069d9; color: #fff; }
+        /* 深色填充色与白字保持足够对比度，并覆盖 manager.css 的通用按钮状态。 */
+        .primary-btn { background-color: #0069d9; color: #fff; }
+        .primary-btn:hover, .primary-btn:active { background-color: #0056b3; color: #fff; }
 
-        .success-btn { background-color: #28a745; color: #fff; }
-        .success-btn:hover, .success-btn:active { background-color: #218838; color: #fff; } /* 修复：点击变白问题 */
+        .success-btn { background-color: #1e7e34; color: #fff; }
+        .success-btn:hover, .success-btn:active { background-color: #19692c; color: #fff; }
 
-        .danger-btn { background-color: #dc3545; color: #fff; }
-        .danger-btn:hover, .danger-btn:active { background-color: #c82333; color: #fff; }
+        .danger-btn { background-color: #c82333; color: #fff; }
+        .danger-btn:hover, .danger-btn:active { background-color: #b02a37; color: #fff; }
 
         .warning-btn { background-color: #ffc107; color: #333; }
         .warning-btn:hover, .warning-btn:active { background-color: #e0a800; color: #333; }
 
-        /* 管理后台的基础 .btn 默认白字；存储源操作按钮必须显式给浅色背景和深色文字。 */
+        /* 存储源操作按钮在浅色背景上使用深色文字。 */
         .storage-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
         .storage-actions .btn:not(.danger-btn) {
             padding: 4px 8px; border: 1px solid #ced4da; background-color: #fff; color: #374151;
@@ -46,8 +50,8 @@
         .storage-actions .btn:not(.danger-btn):hover { background-color: #f1f5f9; border-color: #adb5bd; color: #1f2937; }
         .storage-actions [data-storage-toggle][data-enabled="0"] { background-color: #fff8e1; border-color: #f1d889; color: #8a5a00; }
         .storage-actions [data-storage-toggle][data-enabled="1"] { background-color: #e8f5e9; border-color: #b7dfbf; color: #25723a; }
-        .storage-actions .danger-btn { border: 1px solid #dc3545; background-color: #dc3545; color: #fff; }
-        .storage-actions .danger-btn:hover { border-color: #c82333; background-color: #c82333; color: #fff; }
+        .storage-actions .danger-btn { border: 1px solid #c82333; background-color: #c82333; color: #fff; }
+        .storage-actions .danger-btn:hover { border-color: #b02a37; background-color: #b02a37; color: #fff; }
         .storage-action-cell { min-width: 250px; }
 
         .quota-input-wrap { display: flex; width: 100%; }
