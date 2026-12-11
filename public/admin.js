@@ -248,7 +248,7 @@
     async function addUser() {
         const u = document.getElementById('newUsername').value;
         const p = document.getElementById('newPassword').value;
-        if(!u || !p) return showMsg('请输入用户名和密码', 'error');
+        if (!u) return showMsg('请输入用户名', 'error');
         try {
             await axios.post('/api/admin/add-user', { username: u, password: p });
             showMsg('用户添加成功');
@@ -259,7 +259,7 @@
     }
 
     async function promoteUser(id, username) {
-        if (!confirm(`确定将用户“${username}”提升为管理员？管理员可以访问系统管理与全站挂载目录。`)) return;
+        if (!confirm(`确定将用户“${username}”提升为管理员？管理员密码必须至少 6 位；如果当前密码不足，请先修改密码。管理员可以访问系统管理与全站挂载目录。`)) return;
         try {
             await axios.post('/api/admin/promote-user', { userId: id });
             showMsg(`用户 ${username} 已设为管理员`);
@@ -270,9 +270,8 @@
     }
 
     async function changePassword(id, username) {
-        const newPass = prompt(`请输入用户 "${username}" 的新密码:`);
+        const newPass = prompt(`请输入用户 "${username}" 的新密码（普通用户可留空；管理员至少 6 位）:`);
         if (newPass === null) return; // Cancelled
-        if (!newPass.trim()) return showMsg('密码不能为空', 'error');
 
         try {
             await axios.post('/api/admin/change-password', { userId: id, newPassword: newPass });

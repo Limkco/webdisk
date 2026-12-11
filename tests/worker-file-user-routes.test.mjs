@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import bcrypt from 'bcryptjs';
+import { verifyAccountPassword } from '../src/passwords.js';
 import { DEFAULT_USER_PERMISSIONS } from '../src/permissions.js';
 import { createTestApp, startFakeWebDAV } from './helpers/test-app.mjs';
 
@@ -73,8 +73,10 @@ test('file-exists checks cover invalid JSON, invalid/missing/locked folders, and
     });
 });
 
-test('user password change validates input, preserves the current session, and revokes other sessions', async t => {
-    const app = await createTestApp();
+test('regular users can use blank, short, and unlimited-length passwords while password changes preserve only the current session', async t => {
+    const app = await createTestApp({ users: [
+        { username: 'tester', password: 'password123', isAdmin: false, session: 'test-token' }
+    ] });
     t.after(() => app.d1.close());
     const userId = app.accounts.tester.id;
     await app.db.run(
@@ -87,21 +89,14 @@ test('user password change validates input, preserves the current session, and r
     assert.equal(malformed.status, 400);
     assert.equal((await malformed.json()).message, '请求格式错误');
 
-    const missing = await app.json('/api/user/change-password', { oldPassword: '', newPassword: 'new-password' });
+    const missing = await app.json('/api/user/change-password', { newPassword: 'new-password' });
     assert.equal(missing.status, 400);
     assert.equal((await missing.json()).message, '参数不完整');
 
-    const tooShort = await app.json('/api/user/change-password', {
+    const shortPassword = await app.json('/api/user/change-password', {
         oldPassword: 'password123', newPassword: 'short'
     });
-    assert.equal(tooShort.status, 400);
-    assert.equal((await tooShort.json()).message, '新密码长度需在 6-256 个字符之间');
-
-    const tooLong = await app.json('/api/user/change-password', {
-        oldPassword: 'password123', newPassword: 'x'.repeat(257)
-    });
-    assert.equal(tooLong.status, 400);
-    assert.equal((await tooLong.json()).message, '新密码长度需在 6-256 个字符之间');
+    assert.equal(shortPassword.status, 200, '普通用户可以设置少于 6 位的密码');
 
     const wrongOld = await app.json('/api/user/change-password', {
         oldPassword: 'wrong-password', newPassword: 'new-password'
@@ -109,16 +104,26 @@ test('user password change validates input, preserves the current session, and r
     assert.equal(wrongOld.status, 403);
     assert.equal((await wrongOld.json()).message, '旧密码错误');
 
-    const changed = await app.json('/api/user/change-password', {
-        oldPassword: 'password123', newPassword: 'new-password'
+    const changedToBlank = await app.json('/api/user/change-password', {
+        oldPassword: 'short', newPassword: ''
     });
-    assert.equal(changed.status, 200);
+    assert.equal(changedToBlank.status, 200, '普通用户可以将密码改为空');
+    const blankAccount = await app.db.get('SELECT password FROM users WHERE id = ?', [userId]);
+    assert.equal(await verifyAccountPassword('', blankAccount.password), true);
+
+    const longPassword = 'x'.repeat(300);
+    const changed = await app.json('/api/user/change-password', {
+        oldPassword: '', newPassword: longPassword
+    });
+    assert.equal(changed.status, 200, '普通用户密码不设最大长度');
     assert.deepEqual(await changed.json(), { success: true });
 
     const tokens = await app.db.all('SELECT token FROM auth_tokens WHERE user_id = ? ORDER BY token', [userId]);
     assert.deepEqual(tokens.map(row => row.token), ['test-token']);
     const account = await app.db.get('SELECT password FROM users WHERE id = ?', [userId]);
-    assert.equal(bcrypt.compareSync('new-password', account.password), true);
+    assert.equal(await verifyAccountPassword(longPassword, account.password), true);
+    assert.equal(await verifyAccountPassword(`${longPassword}different`, account.password), false,
+        '长密码后缀也必须参与校验，而不是被 bcrypt 截断');
 });
 
 test('trash conflict preview ignores live/invalid selections and reports deleted collisions', async t => {

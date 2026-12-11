@@ -111,9 +111,12 @@ test('registration form errors and rate limit are enforced before account creati
     assert.equal(badName.status, 400);
     assert.match(await badName.text(), /用户名需为/);
 
-    const badPassword = await postForm(app, '/register', { username: 'new-user', password: 'short' }, 'register-bad-password');
-    assert.equal(badPassword.status, 400);
-    assert.match(await badPassword.text(), /密码长度/);
+    const missingPassword = await postForm(app, '/register', { username: 'new-user' }, 'register-missing-password');
+    assert.equal(missingPassword.status, 400);
+    assert.equal(await missingPassword.text(), '密码参数无效');
+
+    const shortPassword = await postForm(app, '/register', { username: 'new-user', password: 'short' }, 'register-short-password');
+    assert.equal(shortPassword.status, 302, '普通用户密码没有最小长度限制');
 
     for (let i = 0; i < 5; i++) {
         const response = await postForm(app, '/register', { username: 'x', password: 'password123' }, 'register-rate-limit');

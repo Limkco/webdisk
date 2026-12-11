@@ -1,8 +1,8 @@
 // 测试用应用装配：真实 SQL（sql.js）+ 内存 KV + 假 WebDAV 存储后端。
 import http from 'node:http';
-import bcrypt from 'bcryptjs';
 
 import Database from '../../src/database.js';
+import { hashAccountPassword } from '../../src/passwords.js';
 import worker from '../../src/worker.js';
 import { DEPLOY_VERSION } from '../../src/version.js';
 import { initCrypto, encrypt } from '../../src/crypto.js';
@@ -251,7 +251,8 @@ export async function createTestApp({ config = {}, env = {}, users = null } = {}
     const seedUsers = users || [{ username: 'tester', password: 'password123', isAdmin: true, session: 'test-token' }];
     const accounts = {};
     for (const spec of seedUsers) {
-        const hash = bcrypt.hashSync(spec.password || 'password123', 4);
+        const password = spec.password ?? 'password123';
+        const hash = await hashAccountPassword(password, 4);
         // Most legacy integration fixtures exercise write paths, so they retain a writable role;
         // pass DEFAULT_USER_PERMISSIONS explicitly when a test targets production defaults.
         const testPermissions = spec.permissions ?? { ...DEFAULT_USER_PERMISSIONS, storageManage: true };
@@ -268,7 +269,7 @@ export async function createTestApp({ config = {}, env = {}, users = null } = {}
                 [row.id, spec.session, Date.now() + 3600_000, Date.now(), 'node-test', '127.0.0.1']
             );
         }
-        accounts[spec.username] = { id: row.id, rootId: root.id, token: spec.session || null, password: spec.password || 'password123' };
+        accounts[spec.username] = { id: row.id, rootId: root.id, token: spec.session || null, password };
     }
 
     const store = new Map([

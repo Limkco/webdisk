@@ -1,6 +1,10 @@
 import { Hono } from 'hono';
 import { TrieRouter } from 'hono/router/trie-router';
 import bcrypt from './bcrypt-random.js';
+import {
+    hashAccountPassword, isValidAdminPassword, passwordHashMeetsAdminMinimum,
+    verifyAccountPassword
+} from './passwords.js';
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
 
 import Database from './database.js';
@@ -1395,13 +1399,13 @@ function bootstrapPage({ mode = 'form', password = '', error = '', setupTokenReq
              <form method="POST" action="/setup">
                <label>当前的 admin 密码<input name="currentPassword" type="password" autocomplete="current-password" placeholder="已彻底丢失时留空，改用 SETUP_TOKEN"></label>
                <label>SETUP_TOKEN（若部署时设置过）<input name="token" type="text" autocomplete="off"></label>
-               <label>新的密码（留空自动生成）<input name="password" type="password" autocomplete="new-password"></label>
+               <label>新的密码（至少 6 位，留空自动生成）<input name="password" type="password" autocomplete="new-password" placeholder="至少 6 位，留空自动生成"></label>
                <button class="btn secondary" type="submit">重置密码</button>
              </form>
            </details>`
         : `<form method="POST" action="/setup">
              ${tokenField}
-             <label>初始管理员密码（可留空自动生成）<input name="password" type="password" autocomplete="new-password" placeholder="至少 6 位，留空自动生成"></label>
+             <label>初始管理员密码（至少 6 位，可留空自动生成）<input name="password" type="password" autocomplete="new-password" placeholder="至少 6 位，留空自动生成"></label>
              <button type="submit">创建管理员并显示密码</button>
            </form>`;
 
@@ -1478,12 +1482,28 @@ app.all('/setup', async (c) => {
 
         // ---- POST：初始化 / 重置 ----
         const requestedPassword = typeof body.password === 'string' ? body.password : '';
+        const configuredPassword = typeof c.env.INITIAL_ADMIN_PASSWORD === 'string'
+            ? c.env.INITIAL_ADMIN_PASSWORD
+            : '';
+        const selectedPassword = configuredPassword || requestedPassword;
+        if (selectedPassword && !isValidAdminPassword(selectedPassword)) {
+            const message = configuredPassword
+                ? 'INITIAL_ADMIN_PASSWORD 至少需要 6 个字符'
+                : '管理员密码至少需要 6 个字符；留空将自动生成随机密码';
+            if (wantsHtml) {
+                return c.html(bootstrapPage({
+                    mode: existingAdmin ? 'done' : 'form',
+                    setupTokenRequired: !!setupToken,
+                    error: message
+                }), 400, BOOTSTRAP_FORM_HEADERS);
+            }
+            return c.text(message, 400);
+        }
 
         if (!existingAdmin) {
-            const initialPassword = c.env.INITIAL_ADMIN_PASSWORD
-                || (requestedPassword.length >= 6 ? requestedPassword : crypto.randomUUID().replace(/-/g, '').slice(0, 16));
+            const initialPassword = selectedPassword || crypto.randomUUID().replace(/-/g, '').slice(0, 16);
 
-            const newUser = await data.createUser(db, 'admin', bcrypt.hashSync(initialPassword, 10));
+            const newUser = await data.createUser(db, 'admin', await hashAccountPassword(initialPassword, 10));
             await data.createFolder(db, '/', null, newUser.id);
             await data.ensureGlobalMountAliasesForUser(db, newUser.id);
             await db.run('UPDATE users SET is_admin = 1 WHERE id = ?', [newUser.id]);
@@ -1498,7 +1518,7 @@ app.all('/setup', async (c) => {
         // 已初始化：重置需要凭据（原密码或 SETUP_TOKEN），避免任何人 POST 就接管
         const adminRow = await db.get('SELECT id, password FROM users WHERE id = ?', [existingAdmin.id]);
         const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : '';
-        const passwordProven = currentPassword && adminRow && bcrypt.compareSync(currentPassword, adminRow.password);
+        const passwordProven = adminRow && await verifyAccountPassword(currentPassword, adminRow.password);
         if (!setupToken && !passwordProven) {
             if (!rateLimit(`setup-reset-denied:${clientIp(c)}`, 10, 60 * 60 * 1000)) {
                 return c.text('尝试次数过多，请稍后再试', 429);
@@ -1515,9 +1535,8 @@ app.all('/setup', async (c) => {
             return c.text('尝试次数过多，请稍后再试', 429);
         }
 
-        const resetPassword = c.env.INITIAL_ADMIN_PASSWORD
-            || (requestedPassword.length >= 6 ? requestedPassword : crypto.randomUUID().replace(/-/g, '').slice(0, 16));
-        await db.run('UPDATE users SET password = ? WHERE id = ?', [bcrypt.hashSync(resetPassword, 10), existingAdmin.id]);
+        const resetPassword = selectedPassword || crypto.randomUUID().replace(/-/g, '').slice(0, 16);
+        await db.run('UPDATE users SET password = ? WHERE id = ?', [await hashAccountPassword(resetPassword, 10), existingAdmin.id]);
         await db.run('DELETE FROM auth_tokens WHERE user_id = ?', [existingAdmin.id]);
 
         if (wantsHtml) {
@@ -1662,13 +1681,15 @@ app.post('/login', async (c) => {
     }
 
     const username = typeof body.username === 'string' ? body.username.trim() : '';
-    const password = typeof body.password === 'string' ? body.password : '';
-    if (!username || !password || username.length > 64 || password.length > 256) {
+    const password = typeof body.password === 'string' ? body.password : null;
+    if (!username || password === null || username.length > 64) {
         return c.text('账号或密码错误', 401);
     }
 
     const user = await data.findUserByName(db, username);
-    if (!user || !bcrypt.compareSync(password, user.password)) {
+    if (!user
+        || (user.is_admin && !isValidAdminPassword(password))
+        || !await verifyAccountPassword(password, user.password)) {
         audit(c, 'login_failed', { target: username });
         return c.text('账号或密码错误', 401);
     }
@@ -1763,7 +1784,7 @@ app.post('/register', async (c) => {
     }
 
     const username = typeof body.username === 'string' ? body.username.trim() : '';
-    const password = typeof body.password === 'string' ? body.password : '';
+    const password = typeof body.password === 'string' ? body.password : null;
     const inviteCode = invites.normalizeInviteCode(body.inviteCode);
 
     if (!openRegistration && !inviteCode) {
@@ -1773,9 +1794,7 @@ app.post('/register', async (c) => {
     if (!/^[^\s/\\]{2,32}$/u.test(username)) {
         return c.text('用户名需为 2-32 个字符，且不能包含空格或斜杠', 400);
     }
-    if (password.length < 6 || password.length > 256) {
-        return c.text('密码长度需在 6-256 个字符之间', 400);
-    }
+    if (password === null) return c.text('密码参数无效', 400);
     if (await data.findUserByName(db, username)) return c.text('用户已存在', 400);
 
     // 先原子扣减邀请码，避免并发注册超发
@@ -1788,7 +1807,7 @@ app.post('/register', async (c) => {
     }
 
     try {
-        const user = await data.createUser(db, username, bcrypt.hashSync(password, 10));
+        const user = await data.createUser(db, username, await hashAccountPassword(password, 10));
         await data.createFolder(db, '/', null, user.id);
         await data.ensureGlobalMountAliasesForUser(db, user.id);
         audit(c, 'register', { userId: user.id, target: username, detail: consumed ? `invite=${inviteCode}` : null });
@@ -2554,19 +2573,19 @@ app.post('/api/user/change-password', async (c) => {
         return c.json({ success: false, message: '请求格式错误' }, 400);
     }
 
-    const oldPassword = typeof body?.oldPassword === 'string' ? body.oldPassword : '';
-    const newPassword = typeof body?.newPassword === 'string' ? body.newPassword : '';
-    if (!oldPassword || !newPassword) return c.json({ success: false, message: '参数不完整' }, 400);
-    if (newPassword.length < 6 || newPassword.length > 256) {
-        return c.json({ success: false, message: '新密码长度需在 6-256 个字符之间' }, 400);
-    }
+    const oldPassword = typeof body?.oldPassword === 'string' ? body.oldPassword : null;
+    const newPassword = typeof body?.newPassword === 'string' ? body.newPassword : null;
+    if (oldPassword === null || newPassword === null) return c.json({ success: false, message: '参数不完整' }, 400);
 
     const userInfo = await data.findUserByName(db, user.username);
-    if (!userInfo || !bcrypt.compareSync(oldPassword, userInfo.password)) {
+    if (!userInfo || !await verifyAccountPassword(oldPassword, userInfo.password)) {
         return c.json({ success: false, message: '旧密码错误' }, 403);
     }
+    if (userInfo.is_admin && !isValidAdminPassword(newPassword)) {
+        return c.json({ success: false, message: '管理员密码至少需要 6 个字符' }, 400);
+    }
 
-    await data.changeUserPassword(db, user.id, bcrypt.hashSync(newPassword, 10));
+    await data.changeUserPassword(db, user.id, await hashAccountPassword(newPassword, 10));
 
     // 修改密码后注销其他会话
     const currentToken = getCookie(c, 'remember_me');
@@ -4320,8 +4339,8 @@ app.post('/api/sessions/revoke-others', async (c) => {
 // ---- 两步验证 (TOTP) ----
 const verifyUserPassword = async (db, userId, password) => {
     const row = await data.findUserById(db, userId);
-    if (!row || typeof password !== 'string' || !password) return null;
-    return bcrypt.compareSync(password, row.password) ? row : null;
+    if (!row || typeof password !== 'string') return null;
+    return await verifyAccountPassword(password, row.password) ? row : null;
 };
 
 app.get('/api/2fa/status', async (c) => {
@@ -4487,6 +4506,12 @@ app.post('/api/admin/promote-user', adminMiddleware, async (c) => {
     const target = await data.findUserById(c.get('db'), userId);
     if (!target) return c.json({ success: false, message: '用户不存在' }, 404);
     if (target.is_admin) return c.json({ success: true, alreadyAdmin: true });
+    if (!passwordHashMeetsAdminMinimum(target.password)) {
+        return c.json({
+            success: false,
+            message: '管理员密码至少需要 6 个字符，请先为该用户设置至少 6 位密码'
+        }, 400);
+    }
 
     await c.get('db').run('UPDATE users SET is_admin = 1 WHERE id = ?', [userId]);
     audit(c, 'user_promote_admin', { userId: c.get('user').id, target: String(userId) });
@@ -5902,20 +5927,18 @@ app.post('/api/admin/scan', adminMiddleware, async (c) => {
 app.post('/api/admin/add-user', adminMiddleware, async (c) => {
     const body = await c.req.json().catch(() => ({}));
     const username = typeof body.username === 'string' ? body.username.trim() : '';
-    const password = typeof body.password === 'string' ? body.password : '';
+    const password = typeof body.password === 'string' ? body.password : null;
 
     if (!/^[^\s/\\]{2,32}$/u.test(username)) {
         return c.json({ success: false, message: '用户名需为 2-32 个字符，且不能包含空格或斜杠' }, 400);
     }
-    if (password.length < 6 || password.length > 256) {
-        return c.json({ success: false, message: '密码长度需在 6-256 个字符之间' }, 400);
-    }
+    if (password === null) return c.json({ success: false, message: '密码参数无效' }, 400);
     if (await data.findUserByName(c.get('db'), username)) {
         return c.json({ success: false, message: '用户已存在' }, 400);
     }
 
     const db = c.get('db');
-    const created = await data.createUser(db, username, bcrypt.hashSync(password, 10));
+    const created = await data.createUser(db, username, await hashAccountPassword(password, 10));
     if (created && created.id) {
         await data.createFolder(db, '/', null, created.id);
         await data.ensureGlobalMountAliasesForUser(db, created.id);
@@ -5926,19 +5949,20 @@ app.post('/api/admin/add-user', adminMiddleware, async (c) => {
 app.post('/api/admin/change-password', adminMiddleware, async (c) => {
     const body = await c.req.json().catch(() => ({}));
     const userId = parseInt(body.userId, 10);
-    const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
+    const newPassword = typeof body.newPassword === 'string' ? body.newPassword : null;
 
     if (!Number.isInteger(userId)) return c.json({ success: false, message: '无效的用户 ID' }, 400);
-    if (newPassword.length < 6 || newPassword.length > 256) {
-        return c.json({ success: false, message: '密码长度需在 6-256 个字符之间' }, 400);
-    }
+    if (newPassword === null) return c.json({ success: false, message: '密码参数无效' }, 400);
     const target = await data.findUserById(c.get('db'), userId);
     if (!target) return c.json({ success: false, message: '用户不存在' }, 404);
     if (isDefaultAdminUser(target) && !isDefaultAdminUser(c.get('user'))) {
         return c.json({ success: false, message: '非默认管理员不能修改默认管理员密码' }, 403);
     }
+    if (target.is_admin && !isValidAdminPassword(newPassword)) {
+        return c.json({ success: false, message: '管理员密码至少需要 6 个字符' }, 400);
+    }
 
-    await data.changeUserPassword(c.get('db'), userId, bcrypt.hashSync(newPassword, 10));
+    await data.changeUserPassword(c.get('db'), userId, await hashAccountPassword(newPassword, 10));
     await data.deleteAuthTokensForUser(c.get('db'), userId);
     return c.json({ success: true });
 });

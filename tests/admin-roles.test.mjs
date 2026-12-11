@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import bcrypt from 'bcryptjs';
-
+import { verifyAccountPassword } from '../src/passwords.js';
 import { createTestApp, startFakeWebDAV } from './helpers/test-app.mjs';
 
 test('管理员可提升普通用户；仅默认管理员不可删除，非默认管理员不能修改其密码', async (t) => {
@@ -116,7 +115,7 @@ test('管理员可提升普通用户；仅默认管理员不可删除，非默�
     });
     assert.equal(defaultAdminSelfPasswordChange.status, 200);
     const updatedDefaultAdmin = await app.db.get('SELECT password FROM users WHERE id = ?', [app.accounts.admin.id]);
-    assert.ok(bcrypt.compareSync('default-admin-new-password', updatedDefaultAdmin.password),
+    assert.equal(await verifyAccountPassword('default-admin-new-password', updatedDefaultAdmin.password), true,
         '默认管理员仍可以自行修改密码');
 
     await app.settle();

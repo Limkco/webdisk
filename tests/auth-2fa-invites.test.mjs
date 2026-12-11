@@ -67,7 +67,29 @@ test('开放注册（ALLOW_REGISTRATION=true）时无需邀请码', async (t) =>
     assert.equal(app.d1.query(`SELECT COUNT(*) AS n FROM users WHERE username = 'free'`)[0].n, 1);
 
     const weak = await form(app, '/register', { username: 'weak', password: '123' }, '10.1.0.2');
-    assert.equal(weak.status, 400);
+    assert.equal(weak.status, 302, '普通用户可以设置短密码');
+    const blank = await form(app, '/register', { username: 'blank', password: '' }, '10.1.0.2');
+    assert.equal(blank.status, 302, '普通用户可以使用空密码');
+    const blankLogin = await form(app, '/login', { username: 'blank', password: '' }, '10.1.0.3');
+    assert.equal(blankLogin.status, 302, '空密码账号可以正常登录');
+});
+
+test('passwordless regular users can verify an empty password for two-factor setup', async t => {
+    const app = await createTestApp({ users: [
+        { username: 'blank-user', password: '', isAdmin: false, session: 'blank-token' }
+    ] });
+    t.after(() => app.d1.close());
+
+    const response = await app.request('/api/2fa/setup', {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+            Cookie: 'remember_me=blank-token'
+        },
+        body: JSON.stringify({ password: '' })
+    });
+    assert.equal(response.status, 200, await response.clone().text());
+    assert.equal((await response.json()).success, true);
 });
 
 test('两步验证：设置 → 启用 → 登录需要验证码 → 防重放 → 恢复码 → 关闭', async (t) => {
