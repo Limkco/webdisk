@@ -45,6 +45,14 @@ export async function deleteVersion(db, versionId, userId) {
     return (result?.meta?.changes || 0) > 0;
 }
 
+export async function clearVersionTelegramMessageId(db, versionId, userId) {
+    const result = await db.run(
+        `UPDATE file_versions SET tg_message_id = NULL WHERE id = ? AND user_id = ?`,
+        [versionId, userId]
+    );
+    return (result?.meta?.changes || 0) > 0;
+}
+
 // 取出某个文件全部版本（用于清空历史、永久删除文件时回收对象）
 export async function getVersionsForFile(db, messageId, userId) {
     return await db.all(
