@@ -17,6 +17,7 @@ import {
 import * as shares from './shares.js';
 import * as versions from './versions.js';
 import * as invites from './invites.js';
+import { syncMountedWebDAVFiles } from './mounted-webdav-sync.js';
 import { initStorage, getStorage, getStorageById, resolveStorageForFile, resolveStorageIdForFolder, lookupFolderStorageId, listStorages, defaultStorageId, findStorage, DEFAULT_STORAGE_NAMES, STORAGE_MODES } from './storage/index.js';
 import { buildObjectKey, normalizeMountPath, toSafeStorageKey } from './storage/keys.js';
 import { initCrypto, encrypt, decrypt, createSignedToken, verifySignedToken } from './crypto.js';
@@ -754,7 +755,7 @@ const redirectToSetupIfUninstalled = async (c, next) => {
 //
 // 关键：缓存值必须带上结构版本号。以前只存一个时间戳，导致升级后再加了新列也
 // 永远不会补——老部署会直接报「no such column」。现在版本号一变就会重跑迁移。
-const SCHEMA_VERSION = '7';
+const SCHEMA_VERSION = '8';
 const schemaInitByBinding = new WeakMap();
 async function ensureSchema(c, db) {
     const binding = c.env && c.env.DB;
@@ -3481,13 +3482,12 @@ async function syncMountedWebDAVFolder(c, folder, userId = c.get('user').id) {
     if (typeof storage.listDirectory !== 'function') return null;
     const listing = await storage.listDirectory(context.path);
     const folderPaths = new Set();
-    const fileKeys = new Set();
     const now = Date.now();
     const mountedFolderCache = new Map();
-    const getCachedMountedContext = async (folderId) => {
+    const getCachedMountedContext = (folderId) => {
         const key = String(folderId);
         if (!mountedFolderCache.has(key)) {
-            mountedFolderCache.set(key, await getWebDAVMountContext(c, db, folderId, userId, config));
+            mountedFolderCache.set(key, getWebDAVMountContext(c, db, folderId, userId, config));
         }
         return mountedFolderCache.get(key);
     };
@@ -3539,69 +3539,14 @@ async function syncMountedWebDAVFolder(c, folder, userId = c.get('user').id) {
         folderPaths.add(path);
     }
 
-    for (const remote of listing.files || []) {
-        const key = toSafeStorageKey(remote.fileId || '');
-        const name = data.sanitizeName(remote.name);
-        if (!key || !name) continue;
-        fileKeys.add(key);
-
-        let local = await db.get(
-            `SELECT ${data.SAFE_SELECT_MESSAGE_ID}, fileName, file_id, folder_id, storage_id, storage_type, is_deleted, deleted_at
-             FROM files WHERE user_id = ? AND file_id = ? AND (storage_id = ? OR (storage_id IS NULL AND storage_type = 'webdav'))
-             ORDER BY CASE WHEN storage_id = ? THEN 0 ELSE 1 END, id LIMIT 1`,
-            [userId, key, context.sourceId, context.sourceId]
-        );
-        if (local && (local.is_deleted || local.deleted_at)) continue;
-        if (local) {
-            const existingContext = await getCachedMountedContext(local.folder_id);
-            const sameMount = existingContext?.sourceId === context.sourceId
-                && String(existingContext.mountRootId) === String(context.mountRootId);
-            if (!sameMount) {
-                const isOtherMount = existingContext?.sourceId === context.sourceId;
-                if (isOtherMount) {
-                    // 另一个挂载/共享别名必须保留自己的本地镜像记录，不能把现有行搬到当前别名。
-                    local = null;
-                } else {
-                    // 普通目录中的同源对象不能被挂载镜像接管。
-                    continue;
-                }
-            }
-        }
-        const size = Number.isFinite(Number(remote.size)) ? Math.max(0, Math.floor(Number(remote.size))) : 0;
-        const date = Number.isFinite(Number(remote.updatedAt)) && Number(remote.updatedAt) > 0 ? Number(remote.updatedAt) : now;
-        const mimetype = remote.contentType || 'application/octet-stream';
-        if (local) {
-            await db.run(
-                `UPDATE files SET fileName = ?, mimetype = ?, size = ?, date = ?, folder_id = ?, storage_type = 'webdav', storage_id = ?
-                 WHERE message_id = ? AND user_id = ?`,
-                [name, mimetype, size, date, folder.id, context.sourceId, local.message_id, userId]
-            );
-        } else {
-            const sameName = await db.get(
-                `SELECT ${data.SAFE_SELECT_MESSAGE_ID}, file_id, storage_id, storage_type, is_deleted, deleted_at
-                 FROM files WHERE folder_id = ? AND user_id = ? AND fileName = ? AND is_deleted = 0 AND deleted_at IS NULL
-                 ORDER BY id LIMIT 1`,
-                [folder.id, userId, name]
-            );
-            if (sameName) {
-                // 同名 WebDAV 条目可能被远端移动/重命名；对同一源的记录更新对象 key，
-                // 不同源的同名文件则保留本站原条目，避免跨源串改。
-                const belongsToSameSource = sameName.storage_id === context.sourceId
-                    || (!sameName.storage_id && sameName.storage_type === 'webdav');
-                if (!belongsToSameSource) continue;
-                await db.run(
-                    `UPDATE files SET file_id = ?, mimetype = ?, size = ?, date = ?, storage_type = 'webdav', storage_id = ?
-                     WHERE message_id = ? AND user_id = ?`,
-                    [key, mimetype, size, date, context.sourceId, sameName.message_id, userId]
-                );
-            } else {
-                await data.addFile(db, {
-                    message_id: crypto.randomUUID(), fileName: name, mimetype, file_id: key,
-                    thumb_file_id: null, tg_message_id: null, date, size
-                }, folder.id, userId, 'webdav', context.sourceId);
-            }
-        }
-    }
+    const fileKeys = await syncMountedWebDAVFiles(db, {
+        folder,
+        userId,
+        targetMount: context,
+        files: listing.files,
+        now,
+        resolveMountContext: getCachedMountedContext
+    });
 
     return { sourceId: context.sourceId, path: context.path, folders: folderPaths, files: fileKeys };
 }

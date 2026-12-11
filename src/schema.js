@@ -71,8 +71,10 @@ export const initSQL = `
     
     -- 索引优化
     CREATE INDEX IF NOT EXISTS idx_files_folder ON files(folder_id);
+    CREATE INDEX IF NOT EXISTS idx_files_folder_user_name ON files(folder_id, user_id, is_deleted, deleted_at, fileName);
     CREATE INDEX IF NOT EXISTS idx_folders_parent ON folders(parent_id);
     CREATE INDEX IF NOT EXISTS idx_files_user ON files(user_id);
+    CREATE INDEX IF NOT EXISTS idx_files_user_file_key ON files(user_id, file_id);
     CREATE INDEX IF NOT EXISTS idx_folders_user ON folders(user_id);
     
     -- 分享查询索引
