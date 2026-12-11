@@ -67,6 +67,57 @@ test('Basic authentication rejects malformed/oversized credentials, tolerates KV
     assert.equal(limited.status, 429);
 });
 
+test('WebDAV account authentication accepts blank and unlimited regular-user passwords but enforces the admin minimum', async t => {
+    const webdav = await startFakeWebDAV();
+    t.after(() => webdav.server.close());
+    const app = await createTestApp({
+        config: { storageMode: 'webdav', webdav: { endpoint: webdav.endpoint } },
+        users: [
+            { username: 'admin', password: 'admin-password', isAdmin: true, session: 'admin-token' },
+            { username: 'short-admin', password: 'short', isAdmin: true },
+            { username: 'blank-user', password: '', isAdmin: false },
+            { username: 'long-user', password: 'p'.repeat(300), isAdmin: false }
+        ]
+    });
+    t.after(() => app.d1.close());
+
+    const requestWithPassword = (username, password) => app.anonymous('/dav/', {
+        method: 'PROPFIND',
+        headers: {
+            Authorization: `Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`,
+            'CF-Connecting-IP': `198.51.100.${Math.floor(Math.random() * 200) + 1}`
+        }
+    });
+
+    assert.equal((await requestWithPassword('blank-user', '')).status, 207,
+        '普通用户空密码应可用于 WebDAV Basic 认证');
+    assert.equal((await requestWithPassword('long-user', 'p'.repeat(300))).status, 207,
+        '超过 256 个字符的密码应可用于 WebDAV Basic 认证');
+    assert.equal((await requestWithPassword('long-user', `${'p'.repeat(300)}x`)).status, 401,
+        '长密码的末尾字符必须参与验证');
+    assert.equal((await requestWithPassword('admin', '')).status, 401,
+        '管理员空密码必须被拒绝');
+    assert.equal((await requestWithPassword('short-admin', 'short')).status, 401,
+        '管理员少于 6 位的密码必须被拒绝');
+    assert.equal((await requestWithPassword('admin', 'admin-password')).status, 207);
+
+    const oldLongPassword = 'p'.repeat(300);
+    assert.equal((await requestWithPassword('long-user', oldLongPassword)).status, 207);
+    const newLongPassword = 'q'.repeat(300);
+    const changed = await app.request('/api/admin/change-password', {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+            Cookie: 'remember_me=admin-token'
+        },
+        body: JSON.stringify({ userId: app.accounts['long-user'].id, newPassword: newLongPassword })
+    });
+    assert.equal(changed.status, 200);
+    assert.equal((await requestWithPassword('long-user', oldLongPassword)).status, 401,
+        'cached Basic credentials must stop working immediately after a password change');
+    assert.equal((await requestWithPassword('long-user', newLongPassword)).status, 207);
+});
+
 test('DAV edge routes cover collection/file responses, malformed targets, preconditions, and type guards', async t => {
     const { app, webdav } = await setup(t);
     const { id: userId, rootId } = app.accounts.tester;

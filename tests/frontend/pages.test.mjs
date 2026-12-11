@@ -681,5 +681,37 @@ test('register.html：密码确认与邀请码提交', async () => {
     assert.equal(post[2].get('username'), 'alice');
     assert.equal(post[2].get('inviteCode'), 'abcd-efgh-jklm');
     assert.equal(post[2].get('password'), 'secret123');
+
+    assert.equal(document.getElementById('password').required, false, '普通用户注册密码可以留空');
+    assert.equal(document.getElementById('confirm_password').required, false);
+    assert.equal(document.getElementById('password').hasAttribute('maxlength'), false, '密码输入不设长度上限');
+    document.getElementById('username').value = 'blank-user';
+    document.getElementById('inviteCode').value = '';
+    document.getElementById('password').value = '';
+    document.getElementById('confirm_password').value = '';
+    submit(window, document.getElementById('registerForm'));
+    await tick(30);
+    const blankPost = calls.filter(c => c[0] === 'POST' && c[1] === '/register').at(-1);
+    assert.equal(blankPost[2].get('password'), '', '空密码应发给服务器校验/创建');
     assert.deepEqual(errors, []);
+});
+
+test('account password inputs allow empty values and have no password maxlength', () => {
+    const loginPage = boot('login.html');
+    const loginPassword = loginPage.document.getElementById('password');
+    assert.equal(loginPassword.required, false);
+    assert.equal(loginPassword.hasAttribute('maxlength'), false);
+
+    const adminPage = boot('admin.html');
+    const newPassword = adminPage.document.getElementById('newPassword');
+    assert.equal(newPassword.type, 'password');
+    assert.equal(newPassword.required, false);
+    assert.equal(newPassword.hasAttribute('maxlength'), false);
+
+    const managerPage = boot('manager.html');
+    for (const id of ['oldPasswordInput', 'newPasswordInput']) {
+        const input = managerPage.document.getElementById(id);
+        assert.equal(input.required, false);
+        assert.equal(input.hasAttribute('maxlength'), false);
+    }
 });

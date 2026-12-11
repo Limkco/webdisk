@@ -2209,7 +2209,6 @@ document.addEventListener('DOMContentLoaded', () => {
         submitChangePasswordBtn.addEventListener('click', async () => {
             const oldPwd = oldPasswordInput ? oldPasswordInput.value : '';
             const newPwd = newPasswordInput ? newPasswordInput.value : '';
-            if (!oldPwd || !newPwd) return alert('请输入旧密码和新密码');
 
             submitChangePasswordBtn.disabled = true;
             submitChangePasswordBtn.textContent = '提交中...';
@@ -2894,12 +2893,12 @@ document.addEventListener('keydown', (e) => {
                 body.innerHTML = `
                     <p>两步验证 <span class="badge badge-current">已开启</span>，剩余恢复码 ${res.data.backupCodesLeft} 个。</p>
                     <div class="inline-form">
-                        <input type="password" id="twofaPassword" class="form-control" placeholder="当前密码">
+                        <input type="password" id="twofaPassword" class="form-control" placeholder="当前密码（普通用户可留空）">
                         <input type="text" id="twofaCode" class="form-control" placeholder="验证码 / 恢复码">
                         <button type="button" class="btn danger-btn" id="twofaDisableBtn">关闭两步验证</button>
                     </div>
                     <div class="inline-form">
-                        <input type="password" id="twofaRegenPassword" class="form-control" placeholder="当前密码">
+                        <input type="password" id="twofaRegenPassword" class="form-control" placeholder="当前密码（普通用户可留空）">
                         <button type="button" class="btn" id="twofaRegenBtn">重新生成恢复码</button>
                     </div>
                     <div id="twofaResult"></div>`;
@@ -2907,7 +2906,7 @@ document.addEventListener('keydown', (e) => {
                 document.getElementById('twofaDisableBtn').addEventListener('click', async () => {
                     const password = document.getElementById('twofaPassword').value;
                     const code = document.getElementById('twofaCode').value.trim();
-                    if (!password || !code) return alert('请输入当前密码和验证码（或恢复码）');
+                    if (!code) return alert('请输入验证码（或恢复码）');
                     try {
                         await axios.post('/api/2fa/disable', { password, code });
                         renderTwoFactor(body);
@@ -2918,7 +2917,6 @@ document.addEventListener('keydown', (e) => {
 
                 document.getElementById('twofaRegenBtn').addEventListener('click', async () => {
                     const password = document.getElementById('twofaRegenPassword').value;
-                    if (!password) return alert('请输入当前密码');
                     try {
                         const regen = await axios.post('/api/2fa/backup-codes', { password });
                         showBackupCodes(document.getElementById('twofaResult'), regen.data.backupCodes || []);
@@ -2932,14 +2930,13 @@ document.addEventListener('keydown', (e) => {
             body.innerHTML = `
                 <p>两步验证未开启。开启后，登录时除了密码还需要输入身份验证器应用生成的 6 位验证码。</p>
                 <div class="inline-form">
-                    <input type="password" id="twofaPassword" class="form-control" placeholder="当前密码">
+                    <input type="password" id="twofaPassword" class="form-control" placeholder="当前密码（普通用户可留空）">
                     <button type="button" class="btn primary-btn" id="twofaSetupBtn">开始设置</button>
                 </div>
                 <div id="twofaResult"></div>`;
 
             document.getElementById('twofaSetupBtn').addEventListener('click', async () => {
                 const password = document.getElementById('twofaPassword').value;
-                if (!password) return alert('请输入当前密码');
                 try {
                     const setup = await axios.post('/api/2fa/setup', { password });
                     const result = document.getElementById('twofaResult');

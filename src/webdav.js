@@ -9,8 +9,8 @@
 // - 普通项目的 DELETE 走回收站；全局挂载内容的 DELETE 立即作用于远端共享对象
 // - PUT 覆盖已有文件时直接替换并回收旧对象，不产生版本历史（避免同步盘把历史撑爆）
 
-import bcrypt from './bcrypt-random.js';
 import * as data from './data.js';
+import { isValidAdminPassword, verifyAccountPassword } from './passwords.js';
 import { resolveStorageForFile, findStorage, defaultStorageId, lookupFolderStorageId, getStorageById } from './storage/index.js';
 import { buildObjectKey, normalizeMountPath, toSafeStorageKey } from './storage/keys.js';
 import { sha256Hex } from './twofa.js';
@@ -111,28 +111,39 @@ async function authenticate(c) {
     if (separator < 0) return null;
     const username = decoded.slice(0, separator);
     const password = decoded.slice(separator + 1);
-    if (!username || !password || username.length > 64 || password.length > 256) return null;
+    if (!username || username.length > 64) return null;
 
     const db = c.get('db');
     const kv = c.env.CONFIG_KV;
     const cacheKey = `dav_auth:${await sha256Hex(header)}`;
 
-    // 命中缓存时仍要确认用户存在（账号可能已被删除）
+    // 缓存包含认证时的密码哈希版本；改密后必须重新验证，不能继续接受旧凭据。
     try {
         const cached = await kv.get(cacheKey);
         if (cached) {
-            const cachedUser = await data.findUserById(db, Number(cached));
-            if (cachedUser && !cachedUser.is_disabled) return cachedUser;
+            const [cachedId, cachedPasswordHash] = String(cached).split(':');
+            const cachedUser = await data.findUserById(db, Number(cachedId));
+            if (cachedUser
+                && !cachedUser.is_disabled
+                && cachedUser.username === username
+                && cachedPasswordHash
+                && cachedPasswordHash === cachedUser.password
+                && (!cachedUser.is_admin || isValidAdminPassword(password))) {
+                return cachedUser;
+            }
         }
     } catch (e) {
         // 缓存读取失败不影响正常认证
     }
 
     const user = await data.findUserByName(db, username);
-    if (!user || user.is_disabled || !bcrypt.compareSync(password, user.password)) return null;
+    if (!user
+        || user.is_disabled
+        || (user.is_admin && !isValidAdminPassword(password))
+        || !await verifyAccountPassword(password, user.password)) return null;
 
     try {
-        await kv.put(cacheKey, String(user.id), { expirationTtl: AUTH_CACHE_TTL });
+        await kv.put(cacheKey, `${user.id}:${user.password}`, { expirationTtl: AUTH_CACHE_TTL });
     } catch (e) {
         // 缓存写入失败不影响本次请求
     }

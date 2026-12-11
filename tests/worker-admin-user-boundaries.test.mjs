@@ -60,6 +60,17 @@ test('admin user permission and promotion routes reject malformed, stale, and in
     assert.equal(alreadyAdmin.status, 200);
     assert.deepEqual(await alreadyAdmin.json(), { success: true, alreadyAdmin: true });
 
+    const setShortPassword = await app.json('/api/admin/change-password', { userId: memberId, newPassword: 'short' });
+    assert.equal(setShortPassword.status, 200, '管理员可以为普通用户设置短密码');
+    const cannotPromote = await app.json('/api/admin/promote-user', { userId: memberId });
+    assert.equal(cannotPromote.status, 400);
+    assert.equal((await cannotPromote.json()).message,
+        '管理员密码至少需要 6 个字符，请先为该用户设置至少 6 位密码');
+    const setAdminPassword = await app.json('/api/admin/change-password', {
+        userId: memberId, newPassword: 'member-admin-password'
+    });
+    assert.equal(setAdminPassword.status, 200);
+
     const promoted = await app.json('/api/admin/promote-user', { userId: memberId });
     assert.equal(promoted.status, 200);
     assert.deepEqual(await promoted.json(), { success: true, userId: memberId, isAdmin: true });

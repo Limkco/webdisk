@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import bcrypt from 'bcryptjs';
+import { verifyAccountPassword } from '../src/passwords.js';
 
 import worker from '../src/worker.js';
 import { createTestApp } from './helpers/test-app.mjs';
@@ -106,6 +106,40 @@ test('未配置 SESSION_SECRET 时生成的新密码可以真正登录', async (
     assert.match(login.headers.get('set-cookie') || '', /remember_me=/);
 });
 
+test('/setup refuses short admin passwords, while blank input still generates a strong password', async (t) => {
+    const { d1, env } = await buildWorkerEnv();
+    t.after(() => d1.close());
+    silence();
+    t.after(restore);
+
+    const tooShort = await createAdmin(env, new URLSearchParams({ password: 'short' }));
+    assert.equal(tooShort.status, 400);
+    assert.match(await tooShort.text(), /管理员密码至少需要 6 个字符/);
+    assert.equal(d1.query('SELECT id FROM users WHERE is_admin = 1').length, 0);
+
+    env.INITIAL_ADMIN_PASSWORD = 'short';
+    const invalidEnvironment = await createAdmin(env, new URLSearchParams({ password: 'valid-admin-password' }));
+    assert.equal(invalidEnvironment.status, 400);
+    assert.match(await invalidEnvironment.text(), /INITIAL_ADMIN_PASSWORD 至少需要 6 个字符/);
+    assert.equal(d1.query('SELECT id FROM users WHERE is_admin = 1').length, 0);
+    delete env.INITIAL_ADMIN_PASSWORD;
+
+    const created = await createAdmin(env);
+    assert.equal(created.status, 200);
+    const initialPassword = /<code id="pw">([0-9a-f]{16})<\/code>/.exec(await created.text())?.[1];
+    assert.ok(initialPassword);
+    const originalHash = d1.query('SELECT password FROM users WHERE username = ?', ['admin'])[0].password;
+
+    const shortReset = await call(env, '/setup', {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ currentPassword: initialPassword, password: 'short' })
+    });
+    assert.equal(shortReset.status, 400);
+    assert.equal(d1.query('SELECT password FROM users WHERE username = ?', ['admin'])[0].password, originalHash,
+        'a rejected reset must leave the current credential untouched');
+});
+
 test('全新部署：直接打开 /login 会被引导到 /setup', async (t) => {
     const { d1, env } = await buildWorkerEnv();
     t.after(() => d1.close());
@@ -154,7 +188,7 @@ test('/setup 自动建表并创建 admin（无需迁移、无需环境变量）'
 
     const user = d1.query('SELECT username, password, is_admin FROM users WHERE username = ?', ['admin'])[0];
     assert.equal(user.is_admin, 1);
-    assert.ok(bcrypt.compareSync(password, user.password));
+    assert.equal(await verifyAccountPassword(password, user.password), true);
 
     const root = d1.query('SELECT id FROM folders WHERE user_id = ? AND parent_id IS NULL', [
         d1.query('SELECT id FROM users WHERE username = ?', ['admin'])[0].id
