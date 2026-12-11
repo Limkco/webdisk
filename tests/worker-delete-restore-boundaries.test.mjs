@@ -102,6 +102,83 @@ test('delete route covers malformed requests, missing/active/root/locked folders
     assert.equal(await app.db.get('SELECT message_id FROM files WHERE message_id = ?', ['soft-delete-file']), null);
 });
 
+test('delete route accepts password-unlocked file and folder paths', async t => {
+    const app = await createTestApp({ config: {
+        storageMode: 'telegram', telegram: { botToken: '123456:TEST', chatId: '789' }
+    }, users: [{
+        username: 'tester', password: 'password123', isAdmin: false, session: 'test-token',
+        permissions: { ...DEFAULT_USER_PERMISSIONS, passwordBypass: false, storageManage: true }
+    }] });
+    t.after(() => app.d1.close());
+    const userId = app.accounts.tester.id;
+    const rootId = app.accounts.tester.rootId;
+    const lockedFolder = await createFolder(app.db, 'Delete after unlock', rootId, userId);
+    const lock = await app.json('/api/folder/lock', {
+        folderId: app.encryptId(lockedFolder.id), password: 'folder-secret'
+    });
+    assert.equal(lock.status, 200, await lock.clone().text());
+    await addFileRow(app, { id: 'delete-after-unlock', folderId: lockedFolder.id, fileId: '' });
+
+    const denied = await app.json('/api/delete', {
+        files: ['delete-after-unlock'], folders: [], permanent: false
+    });
+    assert.equal(denied.status, 403, 'a locked path still rejects deletion without an unlock credential');
+
+    const auth = await app.json('/api/folder/auth', {
+        folderId: app.encryptId(lockedFolder.id), password: 'folder-secret'
+    });
+    assert.equal(auth.status, 200, await auth.clone().text());
+    const authCookie = (auth.headers.get('set-cookie') || '').split(';')[0];
+    assert.match(authCookie, new RegExp(`^folder_auth_${lockedFolder.id}=`));
+    const deleteWithAuth = (body) => app.request('/api/delete', {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+            Cookie: `remember_me=test-token; ${authCookie}`
+        },
+        body: JSON.stringify(body)
+    });
+
+    const softDelete = await deleteWithAuth({
+        files: ['delete-after-unlock'], folders: [], permanent: false
+    });
+    assert.equal(softDelete.status, 200, await softDelete.clone().text());
+    assert.equal((await app.db.get(
+        'SELECT is_deleted FROM files WHERE message_id = ?', ['delete-after-unlock']
+    )).is_deleted, 1);
+
+    const permanentDelete = await deleteWithAuth({
+        files: ['delete-after-unlock'], folders: [], permanent: true
+    });
+    assert.equal(permanentDelete.status, 200, await permanentDelete.clone().text());
+    assert.equal(await app.db.get(
+        'SELECT message_id FROM files WHERE message_id = ?', ['delete-after-unlock']
+    ), null);
+
+    const folderDeleteTarget = await createFolder(app.db, 'Delete locked folder after unlock', rootId, userId);
+    const folderLock = await app.json('/api/folder/lock', {
+        folderId: app.encryptId(folderDeleteTarget.id), password: 'another-secret'
+    });
+    assert.equal(folderLock.status, 200, await folderLock.clone().text());
+    const folderAuth = await app.json('/api/folder/auth', {
+        folderId: app.encryptId(folderDeleteTarget.id), password: 'another-secret'
+    });
+    assert.equal(folderAuth.status, 200, await folderAuth.clone().text());
+    const folderAuthCookie = (folderAuth.headers.get('set-cookie') || '').split(';')[0];
+    const folderDelete = await app.request('/api/delete', {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+            Cookie: `remember_me=test-token; ${folderAuthCookie}`
+        },
+        body: JSON.stringify({ files: [], folders: [folderDeleteTarget.id], permanent: false })
+    });
+    assert.equal(folderDelete.status, 200, await folderDelete.clone().text());
+    assert.equal((await app.db.get(
+        'SELECT is_deleted FROM folders WHERE id = ?', [folderDeleteTarget.id]
+    )).is_deleted, 1);
+});
+
 test('trash restore refuses locked file paths and folders containing locked descendants', async t => {
     const app = await createTestApp({ config: {}, users: [{
         username: 'tester', password: 'password123', isAdmin: false, session: 'test-token',
