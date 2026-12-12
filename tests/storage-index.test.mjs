@@ -37,10 +37,10 @@ const withWarnings = async (fn) => {
 
 test('storage source listing, default selection, and file/folder source resolution cover legacy and malformed configs', async () => {
     clearStorageCache();
-    assert.deepEqual(STORAGE_MODES, ['s3', 'webdav', 'telegram', 'r2']);
+    assert.deepEqual(STORAGE_MODES, ['s3', 'webdav', 'telegram', 'r2', 'local']);
     assert.equal(STORAGE_TYPES, STORAGE_MODES);
     assert.deepEqual(DEFAULT_STORAGE_NAMES, {
-        s3: 'S3 兼容存储', webdav: 'WebDAV', telegram: 'Telegram Bot', r2: 'Cloudflare R2'
+        s3: 'S3 兼容存储', webdav: 'WebDAV', telegram: 'Telegram Bot', r2: 'Cloudflare R2', local: '本地文件系统'
     });
 
     assert.deepEqual(listStorages({ storages: [{ id: '', type: 's3' }, null, { id: 'bad', type: 'unknown' }] }), []);
@@ -88,6 +88,8 @@ test('storage source listing, default selection, and file/folder source resoluti
 test('storage factories validate modes, cache by configuration and binding, and evict old instances', () => {
     clearStorageCache();
     assert.throws(() => getStorage('invalid', {}, {}), /未配置有效的存储模式/);
+    assert.throws(() => getStorage('local', { local: {} }, { NODE_STORAGE_ROOT: '/tmp/local' }), /仅支持普通 Node.js 自托管/,
+        'Worker/Pages storage modules do not import or auto-register the Node filesystem adapter');
     assert.throws(() => getStorageById(undefined, {}, {}), /未指定/);
     assert.throws(() => getStorageById('off', { storages: [storage('off', 'telegram', { enabled: false, name: '' })] }), /已停用/);
 

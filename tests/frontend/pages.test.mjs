@@ -316,6 +316,8 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
     assert.equal(document.getElementById('telegramSection'), null, '不应再有独立的 Telegram 配置区块');
     assert.ok(document.getElementById('multiStorageSection'), '应有存储源区块');
     assert.ok(document.getElementById('newStorageType'), '添加存储源时应能选类型');
+    assert.equal(document.querySelector('#newStorageType option[value="local"]').disabled, true,
+        'Cloudflare Pages 上应禁用仅 Node 自托管可用的本地源');
     assert.ok(document.getElementById('newStorageMountName'), '添加源时仍可指定挂载目录名称');
     assert.ok(document.getElementById('newStorageMountPath'), '添加源时仍可指定远端路径');
     assert.equal(document.getElementById('newStorageQuota').type, 'number', '容量上限应以数字输入 GB');
@@ -515,14 +517,14 @@ test('admin.html：存储源管理权限只开放存储区域，普通用户无�
     assert.deepEqual(viewer.errors, []);
 });
 
-test('admin.html：添加存储源时能选不同类型，两种类型可以共存', async () => {
+test('admin.html：添加存储源可选择本地类型，并根据 Node 能力控制表单', async () => {
     const { window, document, inline, errors } = boot('admin.html');
     const calls = [];
     let created = [];
     stubAxios(window, {
         'GET /api/user/me': { data: { id: 1, username: 'admin', isAdmin: true, permissions: { storageRead: true, storageManage: true } } },
         'GET /api/admin/storage-mode': { data: { mode: 'webdav', available: ['s3', 'webdav', 'telegram', 'r2'], r2Bound: false } },
-        'GET /api/admin/storages': () => ({ data: { defaultStorageId: 'webdav-1', storages: created, orphanUsage: [] } }),
+        'GET /api/admin/storages': () => ({ data: { defaultStorageId: 'webdav-1', storages: created, orphanUsage: [], localStorageAvailable: true } }),
         'POST /api/admin/storages': (url) => ({ data: { success: true, id: 'new' } }),
         'POST /api/admin/storage-test': { data: { success: true, message: '连接成功', latencyMs: 5 } },
         'GET /api/admin/users-with-quota': { data: { users: [] } },
@@ -587,7 +589,22 @@ test('admin.html：添加存储源时能选不同类型，两种类型可以共�
     assert.equal(document.getElementById('newStorageMountName').value, '', '挂载目录名也要复位，否则第二个源会沿用');
     assert.equal(document.getElementById('newStorageMountPath').value, '/');
 
-    // 4) 「测试这个配置」按 type + config 提交，不走全局 mode
+    // 4) Node 自托管返回能力标志后，启用本地文件系统源并只提交根目录下的相对目录
+    assert.equal(document.querySelector('#newStorageType option[value="local"]').disabled, false);
+    changeType('local');
+    assert.notEqual(document.getElementById('newStorageLocalFields').style.display, 'none');
+    assert.equal(document.getElementById('newStorageWebdavFields').style.display, 'none');
+    assert.match(document.getElementById('newStorageMountPathLabel').textContent, /本地目录路径/);
+    document.getElementById('newStorageName').value = '本地归档';
+    document.getElementById('newStorageLocalDirectory').value = 'archive';
+    submit();
+    await tick(30);
+    call = calls.filter(c => c[0] === 'POST' && c[1] === '/api/admin/storages').pop();
+    assert.equal(call[2].type, 'local');
+    assert.equal(call[2].config.directory, 'archive');
+    assert.deepEqual(Object.keys(call[2].config), ['directory']);
+
+    // 5) 「测试这个配置」按 type + config 提交，不走全局 mode
     document.getElementById('newStorageType').value = 'webdav';
     document.getElementById('newStorageWebdavEndpoint').value = 'http://dav.example';
     window.testNewStorageSource();

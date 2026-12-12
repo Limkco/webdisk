@@ -164,13 +164,13 @@ test('切换密钥后旧签名失效（initCrypto 真的换了密钥）', () => 
     assert.equal(verifySignedToken('scope:rotate', createSignedToken('scope:rotate', 60_000)), true);
 });
 
-test('源码不再引用 node: 内建模块（nodejs_compat 不再是必需）', async () => {
+test('Cloudflare Worker 源码不引用 node: 内建模块（nodejs_compat 不再是必需）', async () => {
     const { readFile, readdir } = await import('node:fs/promises');
     const root = new URL('../src/', import.meta.url);
     const files = await readdir(root, { recursive: true });
     const offenders = [];
     for (const file of files) {
-        if (!file.endsWith('.js')) continue;
+        if (!file.endsWith('.js') || file.startsWith('node/')) continue;
         const content = await readFile(new URL(file, root), 'utf8');
         if (/from ['"]node:/.test(content) || /require\(['"]node:/.test(content)) offenders.push(file);
     }

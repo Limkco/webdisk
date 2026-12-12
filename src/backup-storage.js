@@ -41,8 +41,12 @@ export async function uploadBackupObject(storage, type, path, fileName, body) {
         if (!response.ok) throw new Error(`WebDAV 备份上传失败：HTTP ${response.status}`);
         return { key, fileId: key, telegramMessageId: null };
     }
+    if (type === 'local') {
+        const result = await storage.putObject(key, body, BACKUP_CONTENT_TYPE);
+        return { key, fileId: result.fileId, telegramMessageId: null };
+    }
 
-    throw new Error('备份目标仅支持 S3、WebDAV 或 Telegram');
+    throw new Error('备份目标仅支持 S3、WebDAV、Node.js 本地文件系统或 Telegram');
 }
 
 export async function downloadBackupObject(storage, type, backup) {

@@ -1,3 +1,57 @@
+## 🖥️ 普通 Node.js 服务器部署（自托管）
+
+项目也可直接由 Node.js HTTP 服务器运行，不需要 Cloudflare Workers/Pages 运行时。
+
+### Linux systemd 一键安装
+
+适用于已启用 systemd 的 Linux 服务器（x86_64、ARM64 或 ARMv7）。脚本会安装 Node.js 22 最新维护版、应用生产依赖，并创建以非 root 用户运行的 systemd 服务；数据保存在 `/var/lib/webdisk`，不会放在程序目录中。
+
+```bash
+sudo bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/Limkco/webdisk/main/scripts/install-node.sh | bash'
+```
+
+安装完成后打开 `http://<服务器 IP>:8100/setup` 创建管理员。脚本不会修改防火墙；直接访问时请自行开放 TCP 8100，或在前面配置 HTTPS 反向代理。安装脚本会从 GitHub 下载源码、从 Node.js 官方站点下载运行时，并通过 SHA-256 校验 Node.js 安装包。已克隆仓库时，也可以直接运行 `sudo bash scripts/install-node.sh`；上面的远程命令使用 GitHub `main` 分支版本。
+
+```bash
+sudo systemctl status webdisk          # 查看状态
+sudo journalctl -u webdisk -f          # 查看实时日志
+sudo systemctl restart webdisk         # 重启
+sudo nano /etc/webdisk/webdisk.env     # 修改端口、存储路径或反向代理设置；修改后需重启
+```
+
+安装脚本位于 `scripts/install-node.sh`。已有 Webdisk 源码目录会被保留并复用；非空的其他目录、已有 systemd 服务或配置文件不会被覆盖。如需自定义路径/端口，可在运行时传入 `INSTALL_DIR`、`NODE_DATA_DIR`、`NODE_STORAGE_ROOT`、`NODE_DB_PATH`、`HOST`、`PORT` 等变量，例如：
+
+```bash
+sudo env PORT=8181 INSTALL_DIR=/srv/webdisk NODE_DATA_DIR=/srv/webdisk-data \
+  bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/Limkco/webdisk/main/scripts/install-node.sh | bash'
+```
+
+安装器要求 systemd、curl、tar 和 SHA-256 工具，且服务器可访问 GitHub、Node.js 官方站点及 npm registry。
+
+### 手动启动
+
+```bash
+npm install
+npm start
+```
+
+Node 运行时要求 **Node.js 22.13 或更新版本**（使用内置 `node:sqlite`）。默认监听 `0.0.0.0:8100`；首次打开站点会进入 `/setup` 初始化。
+
+| 环境变量 | 默认值 | 用途 |
+| --- | --- | --- |
+| `HOST` / `PORT` | `0.0.0.0` / `8100` | HTTP 监听地址和端口 |
+| `NODE_DATA_DIR` | `./data` | 持久化数据目录 |
+| `NODE_DB_PATH` | `NODE_DATA_DIR/webdisk.sqlite` | SQLite 数据库文件路径 |
+| `NODE_STORAGE_ROOT` | `NODE_DATA_DIR/storage` | 本地文件系统存储源的受限根目录 |
+| `NODE_ASSETS_DIR` | `./public` | 前端静态资源目录 |
+| `SESSION_SECRET` | 自动生成并保存到本地 KV | 建议自行设置并妥善备份 |
+| `NODE_SCHEDULE_INTERVAL_MS` | `3600000` | Worker 定时维护的检查间隔；设为 `0` 或 `off` 可关闭 |
+| `NODE_TRUST_PROXY` | `false` | 仅在受信任的反向代理后设为 `true`，以读取转发的 HTTPS 协议和客户端 IP；代理必须覆盖而不是追加客户端传来的 `X-Forwarded-For` |
+
+Node 模式将 D1 数据保存在 SQLite 文件中，`CONFIG_KV` 也存于同一数据库；请持久化并备份 `data/`（或你配置的数据库路径）。SQLite 使用 WAL；复制数据库文件做离线备份前请先停止服务，或使用管理后台的系统备份。单机部署可直接使用，**不要让多个 Node 进程同时写同一个数据库文件**。本地存储源也仅在普通 Node.js 自托管中提供：它只能读写 `NODE_STORAGE_ROOT` 下的文件（默认 `./data/storage`）；每个新源默认使用自动隔离的子目录，也可在管理界面填写该根目录下的相对路径。绝对路径、`..` 路径和源目录内部的符号链接都会被拒绝。删除本地存储源配置不会删除其实际文件；请单独备份本地存储目录。Cloudflare Workers/Pages 无法访问主机文件系统；Cloudflare R2 绑定仅适用于 Cloudflare，自托管也可选择 S3、WebDAV 或 Telegram 等外部存储。当前没有自动把 Cloudflare D1/KV 数据迁移到本地 SQLite 的工具，迁移已有实例前请先另行导出并验证备份。
+
+`npm start` 启动普通 Node 服务；`npm run dev` / `npm run start:pages` 仍启动 Wrangler Pages 本地环境，Cloudflare 部署命令不变。
+
 ## ☁️ 部署：一条命令零配置（推荐）
 
 Cloudflare 控制台的「拖拽上传」**只能上传文件**，没法顺带创建并绑定 D1/KV，
@@ -182,14 +236,14 @@ CF_PAGES_URL=https://你的项目.pages.dev npm run bind
 Pages Functions 不支持 `scheduled` 事件，因此应用会在请求路径上执行“每天最多一次”的兜底清理（过期会话、回收站超过保留期的内容）；管理员也可以调用 `POST /api/admin/maintenance` 手动触发。若以 Worker + Cron Trigger 方式部署，`scheduled` 处理器同样会工作。
 
 ### 系统备份与恢复
-管理后台「系统备份与恢复」支持加密下载、上传恢复，以及将加密备份自动写入已配置的 WebDAV、S3 或 Telegram 存储源。
+管理后台「系统备份与恢复」支持加密下载、上传恢复，以及将加密备份自动写入已配置的 WebDAV、S3 或 Telegram 存储源；普通 Node.js 自托管还支持本地文件系统源。
 
 * 备份包含所有用户账户资料（含密码哈希与两步验证资料）、权限、目录/文件索引、分享、挂载关系、系统配置和存储源凭据；不会包含实际文件内容，文件对象仍在原存储源。
 * 登录会话令牌不写入备份；恢复时会清空所有会话，所有用户需要重新登录。恢复会替换当前数据库与配置，操作前会要求确认。
 * 备份使用 AES-GCM 加密。在线备份、离线下载和文件恢复统一使用管理后台设置的同一个口令：首次在备份设置中输入任意非空口令并保存即可，不限制长度；口令保存在 `CONFIG_KV`，不会写入备份文件。迁移部署时先在新部署保存相同口令；更换口令后，旧备份仍需原口令才能解密。旧部署若已设置 `BACKUP_ENCRYPTION_KEY` Pages Secret，在后台口令尚未设置时仍会使用该 Secret 作为兼容后备。
-* 默认每 24 小时备份一次；S3 / WebDAV 默认按每个存储源与目录分别保留最近 7 份。后台可自定义频率、保留份数和变更后的合并等待时间。Pages 采用请求驱动：达到时间/变更条件后，需等下一次站点请求才执行；站点无人访问期间不会运行。Worker + Cron 部署也会在定时事件中检查备份。
+* 默认每 24 小时备份一次；S3 / WebDAV 以及 Node 自托管的本地源默认按每个存储源与目录分别保留最近 7 份。后台可自定义频率、保留份数和变更后的合并等待时间。Pages 采用请求驱动：达到时间/变更条件后，需等下一次站点请求才执行；站点无人访问期间不会运行。Worker + Cron 部署也会在定时事件中检查备份。
 * 在线备份目标下拉框支持直接新增专用 WebDAV 目标；该目标仅用于备份，不会加入普通存储源列表、创建挂载目录或改变默认存储。普通存储源也可作为备份目标。
-* S3 / WebDAV 将备份文件写入指定远端目录。Telegram Bot API 没有真实目录，备份作为独立文档发到配置的 Chat，目录字段会写入消息说明。为确保历史消息及文件 ID 不被清除、旧版本仍可下载和恢复，Telegram 备份不会按保留份数自动删除；请注意 Telegram Chat 的长期占用。
+* S3 / WebDAV 将备份文件写入指定远端目录；Node 自托管的本地源将备份文件放在该源目录中。Telegram Bot API 没有真实目录，备份作为独立文档发到配置的 Chat，目录字段会写入消息说明。为确保历史消息及文件 ID 不被清除、旧版本仍可下载和恢复，Telegram 备份不会按保留份数自动删除；请注意 Telegram Chat 的长期占用。
 * 建议在变更部署、轮换存储凭据或清理远端备份前，先下载一份离线 `.wdbak` 并验证口令。
 ### 重置账户密码
 执行 SQL 语句
@@ -237,14 +291,14 @@ UPDATE folders SET password = NULL WHERE id = 文件夹ID
 
 **账号与安全**
 * 两步验证（TOTP）与备份码、登录会话管理（查看 / 踢出其他设备）、操作记录、用量统计。
-* 管理员后台：存储连接测试、存储对账（找出丢失对象与孤儿对象）、邀请码、用量与审计、强制下线、用户存储模式切换（S3 / WebDAV / Telegram / R2）。扫描导入保留远端对象 key 的子目录；`userId/folderId/objectKey` 会映射回仍存在的本地目录，隐藏、不安全、挂载或跨源冲突路径会跳过。
-* **多存储源**：同时挂载多个存储后端（例如「主 S3 + 家里 NAS 的 WebDAV + R2」），类型可混搭，支持按目录挂载、按源限额与用量统计。
+* 管理员后台：存储连接测试、存储对账（找出丢失对象与孤儿对象）、邀请码、用量与审计、强制下线、存储源管理（S3 / WebDAV / Telegram / R2；本地文件系统仅在 Node 自托管开放）。扫描导入保留远端对象 key 的子目录；`userId/folderId/objectKey` 会映射回仍存在的本地目录，隐藏、不安全、挂载或跨源冲突路径会跳过。
+* **多存储源**：同时挂载多个存储后端（例如「主 S3 + 家里 NAS 的 WebDAV + R2」；Node 自托管还可添加本地文件系统源），类型可混搭，支持按目录挂载、按源限额与用量统计。
 
 ### 多存储源怎么用
 
 后台只有一个**存储源**列表，没有「存储模式」这种全局切换——和 OpenList 一样，所有后端都是平等的源。
 
-1. 后台 → **存储源** → 「+ 添加存储源」，**先选类型**（WebDAV / S3 / Telegram / R2）再填参数、命名（例如「家里 NAS」）。
+1. 后台 → **存储源** → 「+ 添加存储源」，**先选类型**（WebDAV / S3 / Telegram / R2；Node 自托管还可选本地文件系统）再填参数、命名（例如「家里 NAS」）。
    每种类型都可以添加任意多个，不同类型的源可以同时存在，互不影响。
 2. 同一个表单里填 **挂载目录名称**（例如「家里 NAS」）和可选的**远端路径**，保存后系统会自动在你的根目录建一个同名文件夹并挂到这个源上。
    之后直接往这个文件夹里上传即可，不用再去别处填目录 ID。

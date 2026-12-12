@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import { BACKUP_LIMITS } from '../src/backup.js';
 import { buildBackupObjectKey, deleteBackupObject, downloadBackupObject, uploadBackupObject } from '../src/backup-storage.js';
+import { validateBackupSettingsInput } from '../src/backup-service.js';
 
 function streamOf(bytes) {
     return new ReadableStream({
@@ -43,6 +44,37 @@ test('S3 backup adapter uploads, downloads within the archive size limit, and pr
 
     await deleteBackupObject(storage, 's3', uploaded);
     assert.deepEqual(removed, [{ file_id: 'system/backups/snapshot.wdbak' }]);
+});
+
+test('Node local sources can be backup targets, while Cloudflare rejects local-only backup configuration', async () => {
+    const archive = new TextEncoder().encode('{"local":"backup"}');
+    const objects = new Map();
+    const removed = [];
+    const local = {
+        async putObject(key, body, contentType) {
+            assert.equal(contentType, 'application/vnd.webdisk.backup+json');
+            objects.set(key, new Uint8Array(await body.arrayBuffer()));
+            return { fileId: key };
+        },
+        async download(key) {
+            return { stream: streamOf(objects.get(key)), headers: { 'Content-Length': String(objects.get(key).byteLength) } };
+        },
+        async remove(files) {
+            for (const file of files) {
+                removed.push(file.file_id);
+                objects.delete(file.file_id);
+            }
+        }
+    };
+    const uploaded = await uploadBackupObject(local, 'local', 'system/backups', 'snapshot.wdbak', new Blob([archive]));
+    assert.deepEqual([...await downloadBackupObject(local, 'local', uploaded)], [...archive]);
+    await deleteBackupObject(local, 'local', uploaded);
+    assert.deepEqual(removed, ['system/backups/snapshot.wdbak']);
+
+    const raw = { enabled: true, storageId: 'disk', path: 'system/backups' };
+    const config = { storages: [{ id: 'disk', type: 'local', enabled: true }] };
+    assert.throws(() => validateBackupSettingsInput(raw, config, {}), /仅支持普通 Node.js 自托管/);
+    assert.equal(validateBackupSettingsInput(raw, config, { NODE_SELF_HOSTED: true }).storageId, 'disk');
 });
 
 test('backup download rejects oversized declared objects and Telegram cleanup is always disabled', async () => {

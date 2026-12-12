@@ -101,7 +101,7 @@
     <div class="section" id="multiStorageSection">
         <h3><i class="fas fa-server"></i> 存储源</h3>
         <p style="font-size:0.85rem; color:#666; margin-top:0;">
-            这里就是全部存储后端：可以添加任意多个源，<b>每个源各自选类型</b>（S3 / WebDAV / Telegram / R2），
+            这里就是全部存储后端：可以添加任意多个源，<b>每个源各自选类型</b>（S3 / WebDAV / Telegram / R2 / 本地），
             类型互不影响。上传时写入「目标目录所属的源」，历史文件始终从自己的源读取。
             其中「默认源」负责没有指定归属的目录；<b>每个源最多配置一个挂载目录</b>，自动生成的用户别名不算额外挂载。
             如果发现旧数据重复挂载，页面会明确提示；停用源不会解除或清理既有挂载关系。
@@ -135,6 +135,7 @@
                         <option value="s3">S3 兼容存储 (AWS / MinIO / R2 S3 API / OSS)</option>
                         <option value="telegram">Telegram Bot</option>
                         <option value="r2">Cloudflare R2（使用 Worker 的 R2 绑定）</option>
+                        <option value="local">本地文件系统（仅 Node.js 自托管）</option>
                     </select>
                 </div>
                 <div class="form-group">
@@ -155,7 +156,7 @@
                     <input type="text" id="newStorageMountName" class="form-control" placeholder="例如：家里 NAS（留空则不建目录）">
                 </div>
                 <div class="form-group">
-                    <label>远端路径（选填）:</label>
+                    <label id="newStorageMountPathLabel">远端路径（选填）:</label>
                     <input type="text" id="newStorageMountPath" class="form-control" value="/" placeholder="/">
                 </div>
             </div>
@@ -209,6 +210,15 @@
                     <input type="text" id="newStorageTgChat" class="form-control">
                 </div>
             </div>
+            <div class="form-row" id="newStorageLocalFields" style="display:none;">
+                <div class="form-group">
+                    <label for="newStorageLocalDirectory">本地子目录（选填）:</label>
+                    <input type="text" id="newStorageLocalDirectory" class="form-control" placeholder="留空：自动分配隔离目录">
+                </div>
+            </div>
+            <p id="newStorageLocalHint" style="display:none; font-size:0.85rem; color:#856404;">
+                目录路径必须是 NODE_STORAGE_ROOT 下的相对路径（默认 data/storage）；留空会给每个源分配独立目录。不要填写绝对路径或包含 ..。此类型仅适用于普通 Node.js 自托管，不适用于 Cloudflare Workers/Pages。
+            </p>
             <p id="newStorageR2Hint" style="display:none; font-size:0.85rem; color:#856404;">
                 R2 使用 Worker 的 R2 绑定，无需填写密钥（需先在 wrangler 配置里绑定 R2）。
             </p>
@@ -251,7 +261,7 @@
                 <select id="backupStorageId" class="form-control"></select>
             </div>
             <div class="form-group">
-                <label for="backupPath">远端目录 / Telegram 消息分类:</label>
+                <label for="backupPath">备份目录 / Telegram 消息分类:</label>
                 <input type="text" id="backupPath" class="form-control" value="webdisk-backups" placeholder="webdisk-backups">
             </div>
         </div>
@@ -284,7 +294,7 @@
             </div>
         </div>
         <p id="backupDestinationHelp" style="font-size:0.8rem;color:#777;margin:-8px 0 12px;">
-            S3 与 WebDAV 会写入所选源的该目录；Telegram 不支持真实文件夹，会将该路径写入消息说明。为保证历史备份仍可恢复，Telegram 消息不会按保留份数自动删除。
+            S3 与 WebDAV 会写入所选源的该目录；Node 自托管可将备份写入本地文件系统源。Telegram 不支持真实文件夹，会将该路径写入消息说明；为保证历史备份仍可恢复，Telegram 消息不会按保留份数自动删除。
         </p>
         <div class="form-row">
             <div class="form-group">
@@ -306,7 +316,7 @@
         </label>
         <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px;">
             <button type="button" id="saveBackupSettingsBtn" class="btn primary-btn">保存自动备份设置</button>
-            <button type="button" id="runBackupNowBtn" class="btn success-btn" disabled>立即备份到远端</button>
+            <button type="button" id="runBackupNowBtn" class="btn success-btn" disabled>立即创建备份</button>
         </div>
         <div id="backupStatus" role="status" style="font-size:0.85rem;margin-bottom:14px;color:#555;"></div>
 

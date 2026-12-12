@@ -47,12 +47,13 @@ document.addEventListener('DOMContentLoaded', () => {
         storageSelect.replaceChildren();
         const first = document.createElement('option');
         first.value = '';
-        first.textContent = '-- 选择已启用的 S3 / WebDAV / Telegram 源 --';
+        first.textContent = '-- 选择已启用的备份存储源 --';
         storageSelect.appendChild(first);
+        const typeLabels = { s3: 'S3', webdav: 'WebDAV', telegram: 'Telegram', local: '本地文件系统' };
         (sources || []).forEach(source => {
             const option = document.createElement('option');
             option.value = source.id;
-            option.textContent = `${source.name} (${String(source.type).toUpperCase()})${source.backupOnly ? ' - 仅备份' : ''}${source.enabled ? '' : ' - 已停用'}`;
+            option.textContent = `${source.name} (${typeLabels[source.type] || String(source.type).toUpperCase()})${source.backupOnly ? ' - 仅备份' : ''}${source.enabled ? '' : ' - 已停用'}`;
             option.disabled = !source.enabled;
             storageSelect.appendChild(option);
         });
@@ -68,7 +69,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!historyEl) return;
         historyEl.replaceChildren();
         if (!Array.isArray(backups) || backups.length === 0) {
-            historyEl.textContent = '还没有在线备份。启用自动备份或点击“立即备份到远端”创建一份。';
+            historyEl.textContent = '还没有在线备份。启用自动备份或点击“立即创建备份”创建一份。';
             return;
         }
         backups.forEach(backup => {
@@ -212,7 +213,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     async function restoreOnlineBackup(backup) {
-        if (!dashboard?.encryptionConfigured) return setStatus('在线备份密钥未配置，无法解密远端备份。', true);
+        if (!dashboard?.encryptionConfigured) return setStatus('在线备份密钥未配置，无法解密备份。', true);
         if (!await confirmReplacement()) return;
         setStatus('正在下载、解密并替换系统数据…');
         try {

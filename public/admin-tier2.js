@@ -243,7 +243,7 @@
     }
 
     function storageTypeLabel(type) {
-        return ({ s3: 'S3', webdav: 'WebDAV', telegram: 'Telegram', r2: 'R2' })[type] || type;
+        return ({ s3: 'S3', webdav: 'WebDAV', telegram: 'Telegram', r2: 'R2', local: '本地' })[type] || type;
     }
 
     async function loadStorageSources() {
@@ -251,6 +251,15 @@
         try {
             const res = await axios.get('/api/admin/storages');
             storageSources = res.data.storages || [];
+            const localOption = document.querySelector('#newStorageType option[value="local"]');
+            if (localOption) {
+                const available = res.data.localStorageAvailable === true;
+                localOption.disabled = !available;
+                localOption.textContent = available
+                    ? '本地文件系统（Node.js 自托管）'
+                    : '本地文件系统（仅 Node.js 自托管）';
+                localOption.title = available ? '' : 'Cloudflare Workers/Pages 无法访问主机文件系统';
+            }
             const defaultId = res.data.defaultStorageId;
             defaultStorageSourceId = defaultId || null;
             updateMaintenanceStorageSelects();
@@ -259,7 +268,7 @@
             if (storageSources.length === 0) {
                 // 一个源都没有时，直接把添加表单展开，别让人在空表里找入口
                 if (addDetails) addDetails.open = true;
-                tbody.innerHTML = '<tr><td colspan="5" style="color:#999;">还没有存储源。点下面的「+ 添加存储源」，选一个类型（S3 / WebDAV / Telegram / R2）并填参数。</td></tr>';
+                tbody.innerHTML = '<tr><td colspan="5" style="color:#999;">还没有存储源。点下面的「+ 添加存储源」，选一个类型（S3 / WebDAV / Telegram / R2 / 本地）并填参数。</td></tr>';
                 return;
             }
             const byId = new Map(storageSources.map(s => [s.id, s]));
@@ -365,7 +374,11 @@
         show('newStorageWebdavFields', type === 'webdav');
         show('newStorageS3Fields', type === 's3');
         show('newStorageTelegramFields', type === 'telegram');
+        show('newStorageLocalFields', type === 'local');
+        show('newStorageLocalHint', type === 'local');
         show('newStorageR2Hint', type === 'r2');
+        const mountPathLabel = document.getElementById('newStorageMountPathLabel');
+        if (mountPathLabel) mountPathLabel.textContent = type === 'local' ? '本地目录路径（选填）:' : '远端路径（选填）:';
     }
 
     function collectNewStorageConfig(type) {
@@ -384,6 +397,9 @@
         }
         if (type === 'telegram') {
             return { botToken: document.getElementById('newStorageTgToken')?.value || '', chatId: val('newStorageTgChat') };
+        }
+        if (type === 'local') {
+            return { directory: val('newStorageLocalDirectory') };
         }
         return {};
     }
@@ -454,6 +470,7 @@
         setStorageField('newStorageS3Secret', '');
         setStorageField('newStorageTgToken', '');
         setStorageField('newStorageTgChat', cfg.chatId);
+        setStorageField('newStorageLocalDirectory', cfg.directory);
 
         // 密码留空 = 保持原值，用 placeholder 说明
         const pass = document.getElementById('newStorageWebdavPass');

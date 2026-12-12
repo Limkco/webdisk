@@ -23,8 +23,18 @@ const DEFAULT_SETTINGS = Object.freeze({
     backupOnChange: true,
     changeDebounceMinutes: 15
 });
-const ALLOWED_TYPES = new Set(['s3', 'webdav', 'telegram']);
+const ALLOWED_TYPES = new Set(['s3', 'webdav', 'telegram', 'local']);
 const MAX_TELEGRAM_ARCHIVE_BYTES = 19 * 1024 * 1024;
+
+function isAllowedBackupType(type, env = {}) {
+    return ALLOWED_TYPES.has(type) && (type !== 'local' || env.NODE_SELF_HOSTED === true);
+}
+
+function backupTypeError(type) {
+    return type === 'local'
+        ? '本地文件系统备份仅支持普通 Node.js 自托管部署'
+        : '备份目标仅支持 S3、WebDAV 或 Telegram';
+}
 const BACKUP_LOCK_TTL = 10 * 60 * 1000;
 const FAILED_RETRY_DELAY = 10 * 60 * 1000;
 let lastAutomaticCheckAt = 0;
@@ -80,16 +90,16 @@ export function normalizeBackupSettings(raw = {}) {
     };
 }
 
-export function validateBackupSettingsInput(raw, config) {
+export function validateBackupSettingsInput(raw, config, env = {}) {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('备份设置格式无效');
     const settings = normalizeBackupSettings(raw);
     const normalizedPath = normalizeMountPath(typeof raw.path === 'string' ? raw.path : '');
-    if (!normalizedPath || normalizedPath === '/') throw new Error('请填写有效的远端备份目录');
+    if (!normalizedPath || normalizedPath === '/') throw new Error('请填写有效的备份目标目录');
     if (settings.enabled && !settings.storageId) throw new Error('启用自动备份前，请选择一个存储源');
     if (settings.storageId) {
         const source = findStorage(getBackupStorageConfig(config), settings.storageId);
         if (!source) throw new Error('所选备份存储源不存在');
-        if (!ALLOWED_TYPES.has(source.type)) throw new Error('备份目标仅支持 S3、WebDAV 或 Telegram');
+        if (!isAllowedBackupType(source.type, env)) throw new Error(backupTypeError(source.type));
         if (source.enabled === false) throw new Error('所选备份存储源已停用');
         if (source.type === 'webdav' && isReservedWebDAVPath(settings.path)) {
             throw new Error('备份目录不能使用 WebDAV 系统保留路径');
@@ -119,7 +129,7 @@ export async function getBackupDashboard({ kv, config, env }) {
     ]);
     const backupStorageConfig = getBackupStorageConfig(config);
     const storages = (Array.isArray(backupStorageConfig.storages) ? backupStorageConfig.storages : [])
-        .filter(source => source && ALLOWED_TYPES.has(source.type))
+        .filter(source => source && isAllowedBackupType(source.type, env))
         .map(source => ({
             id: source.id,
             type: source.type,
@@ -127,7 +137,7 @@ export async function getBackupDashboard({ kv, config, env }) {
             enabled: source.enabled !== false,
             backupOnly: source.backupOnly === true
         }));
-    if (!storages.length && config?.storageMode && ALLOWED_TYPES.has(config.storageMode)) {
+    if (!storages.length && config?.storageMode && isAllowedBackupType(config.storageMode, env)) {
         storages.push({ id: config.storageMode, type: config.storageMode, name: config.storageMode, enabled: true });
     }
 
@@ -167,10 +177,10 @@ async function createOnlineBackupUnlocked({ db, env, reason = 'manual' }) {
     const encryptionKey = await getBackupEncryptionKey(kv, env);
     const liveConfig = await new ConfigManager(kv).load({ force: true });
     const storageConfig = getBackupStorageConfig(liveConfig);
-    const settings = validateBackupSettingsInput(await loadBackupSettings(kv), storageConfig);
+    const settings = validateBackupSettingsInput(await loadBackupSettings(kv), storageConfig, env);
     if (!settings.storageId) throw new Error('请先选择在线备份目标存储源');
     const source = findStorage(storageConfig, settings.storageId);
-    if (!source || !ALLOWED_TYPES.has(source.type) || source.enabled === false) {
+    if (!source || !isAllowedBackupType(source.type, env) || source.enabled === false) {
         throw new Error('在线备份目标不存在、已停用或类型不受支持');
     }
     const storage = getStorageById(source.id, storageConfig, env);
@@ -301,7 +311,7 @@ export async function restoreOnlineBackup({ db, env, backupId }) {
     const config = await new ConfigManager(kv).load({ force: true });
     const storageConfig = getBackupStorageConfig(config);
     const source = findStorage(storageConfig, entry.storageId);
-    if (!source || source.type !== entry.storageType || !ALLOWED_TYPES.has(source.type)) {
+    if (!source || source.type !== entry.storageType || !isAllowedBackupType(source.type, env)) {
         throw new Error('备份来源不存在或配置已改变；请上传本地备份文件恢复');
     }
     const storage = getStorageById(source.id, storageConfig, env);

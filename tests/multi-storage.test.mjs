@@ -251,7 +251,8 @@ test('存储源 CRUD：新增、校验、默认源、占用保护、删除', asy
     assert.equal(list.storages.length, 1);
     assert.equal(list.storages[0].id, idB);
     assert.equal(list.defaultStorageId, idB, '第一个源自动成为默认源');
-    assert.deepEqual(list.types, STORAGE_MODES);
+    assert.deepEqual(list.types, STORAGE_MODES.filter(type => type !== 'local'),
+        'Cloudflare Workers/Pages advertises only storage backends supported by its runtime');
 
     // 改名
     const renamed = await (await app.request('/api/admin/storages/update', {
