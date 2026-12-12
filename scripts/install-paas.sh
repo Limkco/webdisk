@@ -60,9 +60,18 @@ fi
 
 TMP_DIR="$(mktemp -d)"
 NODE_STAGING_DIR=''
+remove_tree() {
+    local path="$1" attempt
+    for attempt in 1 2 3; do
+        rm -rf -- "$path" 2>/dev/null || true
+        [[ ! -e "$path" ]] && return 0
+        sleep 1
+    done
+    return 1
+}
 cleanup() {
-    [[ -z "$NODE_STAGING_DIR" ]] || rm -rf -- "$NODE_STAGING_DIR"
-    rm -rf -- "$TMP_DIR"
+    [[ -z "$NODE_STAGING_DIR" ]] || remove_tree "$NODE_STAGING_DIR" || true
+    remove_tree "$TMP_DIR" || log "警告：临时目录未能完全清理：$TMP_DIR"
 }
 trap cleanup EXIT
 
@@ -204,16 +213,27 @@ fi
 [[ -d "$ASSETS_DIR" ]] || die "静态资源目录不存在：$ASSETS_DIR"
 
 log '正在安装生产依赖…'
-# Use an isolated, disposable cache instead of the account-wide ~/.npm cache.
+# Isolate the cache and serialize registry fetches; both help on quota-limited PaaS filesystems.
 NPM_CACHE_DIR="$TMP_DIR/npm-cache"
-if ! (
-    cd -- "$INSTALL_DIR"
-    PATH="$(dirname -- "$NODE_BIN"):$PATH" "$NPM_BIN" install \
-        --omit=dev --no-audit --no-fund --cache "$NPM_CACHE_DIR"
-); then
-    die 'npm 生产依赖安装失败；请确认磁盘配额可用，并确保没有其他安装进程同时修改此安装目录。'
-fi
-rm -rf -- "$NPM_CACHE_DIR"
+NPM_INSTALL_SUCCEEDED=false
+for attempt in 1 2; do
+    if (
+        cd -- "$INSTALL_DIR"
+        PATH="$(dirname -- "$NODE_BIN"):$PATH" "$NPM_BIN" install \
+            --omit=dev --no-audit --no-fund --maxsockets=1 --cache "$NPM_CACHE_DIR"
+    ); then
+        NPM_INSTALL_SUCCEEDED=true
+        break
+    fi
+    if (( attempt == 1 )); then
+        log 'npm 安装遇到临时错误，正在清理临时缓存并重试一次…'
+        remove_tree "$NPM_CACHE_DIR" || true
+        NPM_CACHE_DIR="$TMP_DIR/npm-cache-retry"
+    fi
+done
+[[ "$NPM_INSTALL_SUCCEEDED" == true ]] \
+    || die 'npm 生产依赖安装失败；请确认磁盘配额可用，并确保没有其他安装进程同时修改此安装目录。'
+remove_tree "$NPM_CACHE_DIR" || log "警告：npm 临时缓存未能完全清理：$NPM_CACHE_DIR"
 
 RUNNER="$INSTALL_DIR/start-webdisk.sh"
 {
