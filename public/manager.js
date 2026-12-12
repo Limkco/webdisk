@@ -333,21 +333,20 @@ document.addEventListener('DOMContentLoaded', () => {
             contextMenu.style.display = 'none';
             return;
         }
-        const menuWidth = 200; 
-        // 回收站模式菜单项变多了（包含还原、永久删除或清空等），高度预留 120px 防止贴底被截断
-        const menuHeight = isTrashMode ? 120 : 350; 
-        
-        // 边界防溢出检测：如果靠近屏幕右侧或底部，自动向左/向上弹
-        if (x + menuWidth > window.innerWidth) x = window.innerWidth - menuWidth - 10;
-        if (y + menuHeight > window.innerHeight) y = window.innerHeight - menuHeight - 10;
-        
-        // 确保不会贴出屏幕左上边缘
-        if (x < 10) x = 10;
-        if (y < 10) y = 10;
-
-        contextMenu.style.top = `${y}px`;
-        contextMenu.style.left = `${x}px`;
+        const margin = 10;
+        // 先显示菜单再读取实际尺寸；操作项数量和权限会改变菜单高度，不能用固定预估值定位。
+        contextMenu.style.left = `${Math.max(margin, Number(x) || 0)}px`;
+        contextMenu.style.top = `${Math.max(margin, Number(y) || 0)}px`;
         contextMenu.style.display = 'flex';
+        const rect = contextMenu.getBoundingClientRect();
+        const menuWidth = rect.width || contextMenu.offsetWidth;
+        const menuHeight = rect.height || contextMenu.offsetHeight;
+        const maxX = Math.max(margin, window.innerWidth - menuWidth - margin);
+        const maxY = Math.max(margin, window.innerHeight - menuHeight - margin);
+        const left = Math.min(Math.max(Number(x) || 0, margin), maxX);
+        const top = Math.min(Math.max(Number(y) || 0, margin), maxY);
+        contextMenu.style.left = `${left}px`;
+        contextMenu.style.top = `${top}px`;
         
         setTimeout(() => {
             document.addEventListener('click', () => {

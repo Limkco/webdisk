@@ -239,13 +239,27 @@ test('全局挂载默认向所有用户开放完整读写，并保留公开分�
     const sourceUsage = await getSingleSourceUsage(app.db, sourceId, sourceId);
     assert.equal(sourceUsage.files, 2, '同一路径的多个用户镜像只按物理对象计一次');
 
-    // 普通删除在全局挂载中直接删除远端对象，清除所有用户的镜像、版本和分享记录。
+    // 普通删除将共享远端对象放入所有挂载用户的回收站，不触碰远端对象或版本。
     await requestAs('alice', folderUrl(app, aliceAlias.id));
     const deleteSeed = fileRow(app, app.accounts.alice.id, aliceAlias.id, 'seed.txt');
     assert.ok(deleteSeed);
     const deletedSeed = await jsonAs('alice', '/api/delete', { files: [deleteSeed.message_id] });
     assert.equal(deletedSeed.status, 200);
-    assert.equal(webdav.objects.has('/seed.txt'), false);
+    assert.equal(webdav.objects.has('/seed.txt'), true);
+    assert.equal(webdav.objects.has(versionKey), true);
+    assert.equal(app.d1.query(
+        'SELECT COUNT(*) AS n FROM files WHERE fileName = ? AND user_id IN (?, ?, ?) AND is_deleted = 1',
+        ['seed.txt', app.accounts.admin.id, app.accounts.alice.id, app.accounts.bob.id]
+    )[0].n, 3, '所有挂载别名都应看到共享回收站条目');
+    const bobTrash = await (await requestAs('bob', '/api/trash')).json();
+    const bobSeed = bobTrash.files.find(file => file.name === 'seed.txt');
+    assert.ok(bobSeed, '未单独浏览过该文件的挂载用户也应看到共享回收站内容');
+
+    const permanentSeed = await jsonAs('bob', '/api/delete', {
+        files: [bobSeed.message_id], folders: [], permanent: true
+    });
+    assert.equal(permanentSeed.status, 200, await permanentSeed.clone().text());
+    assert.equal(webdav.objects.has('/seed.txt'), false, '只有永久删除才删除共享远端对象');
     assert.equal(webdav.objects.has(versionKey), false);
     assert.equal(app.d1.query(
         'SELECT COUNT(*) AS n FROM files WHERE fileName = ? AND user_id IN (?, ?, ?)',
@@ -258,14 +272,117 @@ test('全局挂载默认向所有用户开放完整读写，并保留公开分�
 
     const deleteDocs = await jsonAs('bob', '/api/delete', { folders: [docsId] });
     assert.equal(deleteDocs.status, 200);
-    assert.equal(webdav.objects.has('/docs/renamed.txt'), false);
-    assert.equal(webdav.directories.has('/docs'), false);
+    assert.equal(webdav.objects.has('/docs/renamed.txt'), true);
+    assert.equal(webdav.directories.has('/docs'), true);
     assert.equal((await app.anonymous(`/api/public/share/${publicShareBody.token}`)).status, 404,
-        '公开链接在其目标远端对象删除后自然失效');
+        '共享目录进入回收站后也应撤销其公开链接');
     assert.equal(app.d1.query(
-        'SELECT COUNT(*) AS n FROM folders WHERE name = ? AND user_id IN (?, ?, ?)',
+        'SELECT COUNT(*) AS n FROM folders WHERE name = ? AND user_id IN (?, ?, ?) AND is_deleted = 1',
         ['docs', app.accounts.admin.id, app.accounts.alice.id, app.accounts.bob.id]
-    )[0].n, 0, '目录删除同步清理所有别名的目录镜像');
+    )[0].n, 3, '共享目录应保留为所有别名可见的回收站镜像');
+});
+
+test('共享 WebDAV 回收站可跨别名查看、还原原路径并永久删除文件和目录', async (t) => {
+    const { app, webdav, requestAs, jsonAs, mount } = await setup(t);
+    webdav.directories.add('/docs');
+    webdav.directories.add('/docs/manuals');
+    webdav.objects.set('/docs/manuals/guide.txt', Buffer.from('shared guide'));
+    webdav.objects.set('/docs/manuals/report.txt', Buffer.from('shared report'));
+
+    const aliceAlias = aliasFor(app, app.accounts.alice.id, mount.id);
+    const bobAlias = aliasFor(app, app.accounts.bob.id, mount.id);
+    const aliceRoot = await (await requestAs('alice', folderUrl(app, aliceAlias.id))).json();
+    const aliceDocs = aliceRoot.contents.folders.find(folder => folder.name === 'docs');
+    assert.ok(aliceDocs);
+    const aliceDocsListing = await (await requestAs('alice', folderUrl(app, aliceDocs.id))).json();
+    const aliceManuals = aliceDocsListing.contents.folders.find(folder => folder.name === 'manuals');
+    assert.ok(aliceManuals);
+    const aliceManualListing = await (await requestAs('alice', folderUrl(app, aliceManuals.id))).json();
+    const guide = aliceManualListing.contents.files.find(file => file.name === 'guide.txt');
+    assert.ok(guide);
+    assert.equal(app.d1.query(
+        'SELECT COUNT(*) AS n FROM files WHERE file_id = ? AND user_id = ?',
+        ['docs/manuals/guide.txt', app.accounts.bob.id]
+    )[0].n, 0, 'Bob 在删除前没有浏览过该文件');
+
+    const softDelete = await jsonAs('alice', '/api/delete', { files: [guide.message_id] });
+    assert.equal(softDelete.status, 200, await softDelete.clone().text());
+    assert.equal(webdav.objects.get('/docs/manuals/guide.txt').toString(), 'shared guide');
+    const bobTrash = await (await requestAs('bob', '/api/trash')).json();
+    const bobGuide = bobTrash.files.find(file => file.name === 'guide.txt');
+    assert.ok(bobGuide, '共享挂载用户即使没有原有镜像也能看到共享回收站条目');
+
+    const restored = await jsonAs('bob', '/api/trash/restore', { files: [bobGuide.message_id], folders: [] });
+    assert.equal(restored.status, 200, await restored.clone().text());
+    assert.equal(webdav.objects.get('/docs/manuals/guide.txt').toString(), 'shared guide', '还原保留原远端路径和内容');
+    assert.equal(app.d1.query(
+        'SELECT COUNT(*) AS n FROM files WHERE file_id = ? AND is_deleted = 0 AND deleted_at IS NULL',
+        ['docs/manuals/guide.txt']
+    )[0].n, 3, '还原状态必须同步到每个用户的别名镜像');
+
+    const trashAgain = await jsonAs('alice', '/api/delete', { files: [guide.message_id] });
+    assert.equal(trashAgain.status, 200);
+    const bobTrashAgain = await (await requestAs('bob', '/api/trash')).json();
+    const bobGuideAgain = bobTrashAgain.files.find(file => file.name === 'guide.txt');
+    assert.ok(bobGuideAgain);
+    const permanentFile = await jsonAs('bob', '/api/delete', {
+        files: [bobGuideAgain.message_id], folders: [], permanent: true
+    });
+    assert.equal(permanentFile.status, 200, await permanentFile.clone().text());
+    assert.equal(webdav.objects.has('/docs/manuals/guide.txt'), false);
+    assert.equal(app.d1.query('SELECT COUNT(*) AS n FROM files WHERE file_id = ?', ['docs/manuals/guide.txt'])[0].n, 0);
+
+    const aliceReport = aliceManualListing.contents.files.find(file => file.name === 'report.txt');
+    // The first listing was made before report was inserted, so refresh the mounted directory once.
+    const refreshedManuals = await (await requestAs('alice', folderUrl(app, aliceManuals.id))).json();
+    const report = refreshedManuals.contents.files.find(file => file.name === 'report.txt');
+    assert.ok(report || aliceReport);
+    const deletedFolder = await jsonAs('alice', '/api/delete', { folders: [aliceManuals.id] });
+    assert.equal(deletedFolder.status, 200, await deletedFolder.clone().text());
+    assert.equal(webdav.objects.has('/docs/manuals/report.txt'), true, '目录软删除不应删除远端子项');
+    const bobFolderTrash = await (await requestAs('bob', '/api/trash')).json();
+    const bobManualsTrash = bobFolderTrash.folders.find(folder => folder.name === 'manuals');
+    assert.ok(bobManualsTrash, '其他挂载用户也应看到共享目录回收站条目');
+
+    const restoredFolder = await jsonAs('bob', '/api/trash/restore', { files: [], folders: [bobManualsTrash.id] });
+    assert.equal(restoredFolder.status, 200, await restoredFolder.clone().text());
+    assert.equal(webdav.objects.get('/docs/manuals/report.txt').toString(), 'shared report', '目录还原应回到原远端目录');
+    assert.equal(app.d1.query(
+        'SELECT COUNT(*) AS n FROM folders WHERE mount_path = ? AND is_deleted = 0 AND deleted_at IS NULL',
+        ['/docs/manuals']
+    )[0].n, 3, '目录还原状态必须同步到每个别名');
+
+    const deleteFolderAgain = await jsonAs('alice', '/api/delete', { folders: [aliceManuals.id] });
+    assert.equal(deleteFolderAgain.status, 200);
+    const bobFolderTrashAgain = await (await requestAs('bob', '/api/trash')).json();
+    const bobManualsTrashAgain = bobFolderTrashAgain.folders.find(folder => folder.name === 'manuals');
+    assert.ok(bobManualsTrashAgain);
+    const permanentFolder = await jsonAs('bob', '/api/delete', {
+        files: [], folders: [bobManualsTrashAgain.id], permanent: true
+    });
+    assert.equal(permanentFolder.status, 200, await permanentFolder.clone().text());
+    assert.equal(webdav.objects.has('/docs/manuals/report.txt'), false);
+    assert.equal(webdav.directories.has('/docs/manuals'), false);
+    assert.equal(app.d1.query('SELECT COUNT(*) AS n FROM folders WHERE mount_path = ?', ['/docs/manuals'])[0].n, 0);
+});
+
+test('清空回收站会永久删除共享挂载对象并清理所有别名', async (t) => {
+    const { app, webdav, requestAs, jsonAs, mount } = await setup(t);
+    const aliceAlias = aliasFor(app, app.accounts.alice.id, mount.id);
+    await requestAs('alice', folderUrl(app, aliceAlias.id));
+    const aliceSeed = fileRow(app, app.accounts.alice.id, aliceAlias.id, 'seed.txt');
+    assert.ok(aliceSeed);
+
+    const trashed = await jsonAs('alice', '/api/delete', { files: [aliceSeed.message_id] });
+    assert.equal(trashed.status, 200);
+    assert.equal(webdav.objects.has('/seed.txt'), true);
+    const bobTrash = await (await requestAs('bob', '/api/trash')).json();
+    assert.ok(bobTrash.files.some(file => file.name === 'seed.txt'));
+
+    const emptied = await jsonAs('bob', '/api/trash/empty', {});
+    assert.equal(emptied.status, 200, await emptied.clone().text());
+    assert.equal(webdav.objects.has('/seed.txt'), false);
+    assert.equal(app.d1.query('SELECT COUNT(*) AS n FROM files WHERE file_id = ?', ['seed.txt'])[0].n, 0);
 });
 
 test('管理员可改名全局挂载入口，并同步别名且源列表不重复列别名', async (t) => {
@@ -590,8 +707,13 @@ test('跨别名镜像清理遇到用户版本删除失败时保留整组行并�
 
     const aliceFile = fileRow(app, app.accounts.alice.id, aliases.alice.id, 'seed.txt');
     assert.ok(aliceFile);
+    const softDelete = await jsonAs('alice', '/api/delete', { files: [aliceFile.message_id] });
+    assert.equal(softDelete.status, 200, await softDelete.clone().text());
+    assert.equal(webdav.objects.has('/seed.txt'), true, '共享软删除不会触碰实时远端对象');
     webdav.failNext('DELETE', versionKey, 503);
-    const failed = await jsonAs('alice', '/api/delete', { files: [aliceFile.message_id] });
+    const failed = await jsonAs('alice', '/api/delete', {
+        files: [aliceFile.message_id], permanent: true
+    });
     assert.equal(failed.status, 400);
     assert.equal(webdav.objects.has('/seed.txt'), false, '远端 DELETE 已完成，但版本清理未完成');
     assert.equal(app.d1.query(
@@ -600,7 +722,7 @@ test('跨别名镜像清理遇到用户版本删除失败时保留整组行并�
     )[0].n, 3, '任何别名行都不应在其他用户版本对象删除失败时提前清除');
     assert.ok(app.d1.query('SELECT id FROM file_versions WHERE id = ?', [bobVersion.id]).length);
 
-    const retried = await jsonAs('alice', '/api/delete', { files: [aliceFile.message_id] });
+    const retried = await jsonAs('alice', '/api/delete', { files: [aliceFile.message_id], permanent: true });
     assert.equal(retried.status, 200);
     assert.equal(app.d1.query(
         'SELECT COUNT(*) AS n FROM files WHERE fileName = ? AND user_id IN (?, ?, ?)',

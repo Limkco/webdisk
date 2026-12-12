@@ -579,6 +579,46 @@ test('manager.js：移动和还原冲突在没有 delete 权限时不提供覆�
     assert.deepEqual(errors, []);
 });
 
+test('manager.js：右键菜单按实际尺寸限制在视口内', async () => {
+    const { window, document, errors } = boot('manager.html', { url: 'http://localhost/view/root' });
+    const calls = [];
+    stubAxios(window, {
+        'GET /api/folder/root': { data: {
+            contents: { folders: [], files: [{
+                message_id: 'edge-file', name: 'edge.txt', fileName: 'edge.txt', type: 'file', size: 1,
+                date: 1, mimetype: 'text/plain'
+            }] },
+            path: [{ id: 1, name: '/', encrypted_id: 'root' }]
+        } },
+        'GET /api/user/quota': { data: { used: 0, max: 1024 } },
+        'GET /api/user/me': { data: { id: 1, username: 'tester', isAdmin: true } },
+        'GET /api/items/starred': { data: { folders: [], files: [] } },
+        'GET /api/items/recent': { data: { folders: [], files: [] } },
+        'GET /api/tags': { data: { tags: [] } }
+    }, calls);
+    await tick(100);
+    window.eval(readPublic('manager.js'));
+    document.dispatchEvent(new window.Event('DOMContentLoaded'));
+    await tick(30);
+
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 320 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 600 });
+    const menu = document.getElementById('contextMenu');
+    menu.getBoundingClientRect = () => ({ width: 210, height: 500, top: 0, right: 210, bottom: 500, left: 0 });
+    document.querySelector('#itemGrid .grid-item').dispatchEvent(new window.MouseEvent('contextmenu', {
+        bubbles: true, cancelable: true, clientX: 300, clientY: 580
+    }));
+
+    assert.equal(menu.style.display, 'flex');
+    assert.equal(menu.style.left, '100px', '菜单宽度应参与右侧边界计算');
+    assert.equal(menu.style.top, '90px', '菜单实际高度应参与底部边界计算');
+    const menuCss = readPublic('manager.css').match(/\.context-menu\s*\{([^}]*)\}/)?.[1] || '';
+    assert.match(menuCss, /max-height:\s*calc\(100vh\s*-\s*20px\)/,
+        '菜单高度应限制在视口内');
+    assert.match(menuCss, /overflow-y:\s*auto/, '视口较小时菜单内容应可滚动');
+    assert.deepEqual(errors, []);
+});
+
 test('manager.js：打包下载使用 STORE（只打一层包），不再 DEFLATE', async () => {
     const managerSource = readPublic('manager.js');
     assert.match(managerSource, /compression:\s*"STORE"/, 'manager.js 的 JSZip 应使用 STORE');

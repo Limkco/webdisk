@@ -243,24 +243,41 @@ test('mounted WebDAV browses existing remote items and keeps CRUD operations liv
     assert.equal(dav.objects.get('/library/made/renamed-sub/renamed.txt').toString(), 'uploaded remotely');
     assert.equal(app.d1.query(`SELECT file_id FROM files WHERE message_id = '${seededFileId}'`)[0].file_id, 'library/made/renamed-sub/inside.txt');
 
-    // Deleting content inside a global alias immediately removes the shared remote object,
-    // rather than placing only the current user's mirror in their personal trash.
+    // 普通删除只把共享镜像放入回收站；还原回原远端路径后，只有永久删除才执行 WebDAV DELETE。
     const deletesBeforeFileDelete = dav.requests.filter((request) => request.method === 'DELETE').length;
     const fileDelete = await postJson(app, '/api/delete', { files: [uploadedId] });
     assert.equal(fileDelete.success, true, JSON.stringify(fileDelete));
+    assert.equal(dav.objects.has('/library/made/renamed-sub/renamed.txt'), true);
+    assert.equal(dav.requests.filter((request) => request.method === 'DELETE').length, deletesBeforeFileDelete);
+    assert.equal(app.d1.query(`SELECT is_deleted FROM files WHERE message_id = '${uploadedId}'`)[0].is_deleted, 1);
+
+    const restored = await postJson(app, '/api/trash/restore', { files: [uploadedId], folders: [] });
+    assert.equal(restored.success, true, JSON.stringify(restored));
+    assert.equal(dav.objects.get('/library/made/renamed-sub/renamed.txt').toString(), 'uploaded remotely');
+    assert.equal(app.d1.query(`SELECT is_deleted FROM files WHERE message_id = '${uploadedId}'`)[0].is_deleted, 0);
+
+    const trashAgain = await postJson(app, '/api/delete', { files: [uploadedId] });
+    assert.equal(trashAgain.success, true, JSON.stringify(trashAgain));
+    const permanentFileDelete = await postJson(app, '/api/delete', { files: [uploadedId], permanent: true });
+    assert.equal(permanentFileDelete.success, true, JSON.stringify(permanentFileDelete));
     assert.equal(dav.objects.has('/library/made/renamed-sub/renamed.txt'), false);
     assert.ok(dav.requests.filter((request) => request.method === 'DELETE').length > deletesBeforeFileDelete);
     assert.equal(app.d1.query(`SELECT COUNT(*) AS n FROM files WHERE message_id = '${uploadedId}'`)[0].n, 0);
 
-    // Deleting a mounted directory recursively removes its remaining remote contents.
+    // 删除共享子目录时先对所有用户软删除，永久删除才递归移除远端目录。
     const folderDelete = await postJson(app, '/api/delete', { folders: [sub.id] });
     assert.equal(folderDelete.success, true, JSON.stringify(folderDelete));
+    assert.equal(dav.objects.has('/library/made/renamed-sub/inside.txt'), true);
+    assert.equal(dav.directories.has('/library/made/renamed-sub'), true);
+    assert.equal(app.d1.query(`SELECT is_deleted FROM folders WHERE id = '${sub.id}'`)[0].is_deleted, 1);
+    const permanentFolderDelete = await postJson(app, '/api/delete', { folders: [sub.id], permanent: true });
+    assert.equal(permanentFolderDelete.success, true, JSON.stringify(permanentFolderDelete));
     assert.equal(dav.objects.has('/library/made/renamed-sub/inside.txt'), false);
     assert.equal(dav.directories.has('/library/made/renamed-sub'), false);
     assert.equal(app.d1.query(`SELECT COUNT(*) AS n FROM files WHERE message_id = '${seededFileId}'`)[0].n, 0);
 });
 
-test('mounted DELETE failures preserve all mirrors and partial remote deletes can be retried', async (t) => {
+test('permanent mounted DELETE failures preserve all mirrors and partial remote deletes can be retried', async (t) => {
     const dav = await startFakeWebDAV();
     dav.directories.add('/library');
     dav.objects.set('/library/first.txt', Buffer.from('first'));
@@ -271,18 +288,22 @@ test('mounted DELETE failures preserve all mirrors and partial remote deletes ca
     const rows = listing.contents.files.filter(file => ['first.txt', 'second.txt'].includes(file.name));
     assert.equal(rows.length, 2);
     const ids = rows.map(file => file.message_id);
-    dav.failNext('DELETE', '/library/first.txt', 503);
+    const trashed = await app.json('/api/delete', { files: ids });
+    assert.equal(trashed.status, 200, await trashed.clone().text());
+    assert.ok(dav.objects.has('/library/first.txt'), '普通删除只隐藏共享镜像');
+    assert.ok(dav.objects.has('/library/second.txt'));
 
-    const failed = await app.json('/api/delete', { files: ids });
+    dav.failNext('DELETE', '/library/first.txt', 503);
+    const failed = await app.json('/api/delete', { files: ids, permanent: true });
     assert.equal(failed.status, 400);
     assert.equal((await failed.json()).success, false);
     assert.ok(dav.objects.has('/library/first.txt'), '失败的远端对象应仍然存在');
     assert.equal(dav.objects.has('/library/second.txt'), false, '同批已完成的远端删除可能部分成功');
     assert.equal(app.d1.query(
         `SELECT COUNT(*) AS n FROM files WHERE message_id IN ('${ids[0]}', '${ids[1]}')`
-    )[0].n, 2, '部分远端失败时应保留整批本地镜像，避免丢失重试信息');
+    )[0].n, 2, '部分永久删除失败时应保留整批本地镜像，避免丢失重试信息');
 
-    const retried = await app.json('/api/delete', { files: ids });
+    const retried = await app.json('/api/delete', { files: ids, permanent: true });
     assert.equal(retried.status, 200, await retried.clone().text());
     assert.equal(dav.objects.has('/library/first.txt'), false);
     assert.equal(dav.objects.has('/library/second.txt'), false, '已删除对象的 404 应按幂等成功处理');
@@ -303,17 +324,21 @@ test('WebDAV collection DELETE 207 partial failures do not clear mounted metadat
     assert.ok(reports);
     const contents = await (await app.request(folderUrl(app, reports.id))).json();
     assert.equal(contents.contents.files.length, 1);
+    const softDelete = await app.json('/api/delete', { folders: [reports.id] });
+    assert.equal(softDelete.status, 200, await softDelete.clone().text());
+    assert.ok(dav.objects.has('/library/reports/annual.txt'), '普通删除不得发出远端 collection DELETE');
+    assert.equal((await app.db.get('SELECT is_deleted FROM folders WHERE id = ?', [reports.id])).is_deleted, 1);
+
     dav.failNext('DELETE', '/library/reports', 207,
         '<D:multistatus xmlns:D="DAV:"><D:response><D:href>/library/reports/annual.txt</D:href>' +
         '<D:status>HTTP/1.1 403 Forbidden</D:status></D:response></D:multistatus>');
-
-    const failure = await app.json('/api/delete', { folders: [reports.id] });
+    const failure = await app.json('/api/delete', { folders: [reports.id], permanent: true });
     assert.equal(failure.status, 400);
     assert.ok(dav.objects.has('/library/reports/annual.txt'));
     assert.ok(await app.db.get('SELECT id FROM folders WHERE id = ?', [reports.id]),
         '207 响应里有失败状态时本地目录镜像必须保留');
 
-    const retried = await app.json('/api/delete', { folders: [reports.id] });
+    const retried = await app.json('/api/delete', { folders: [reports.id], permanent: true });
     assert.equal(retried.status, 200, await retried.clone().text());
     assert.equal(dav.objects.has('/library/reports/annual.txt'), false);
     assert.equal(await app.db.get('SELECT id FROM folders WHERE id = ?', [reports.id]), null);
