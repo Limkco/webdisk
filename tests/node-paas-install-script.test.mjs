@@ -98,6 +98,66 @@ test('rootless PaaS installer creates a start command that honors the platform p
     assert.ok(capturedLines.includes(`NODE_ASSETS_DIR=${join(installDirectory, 'public')}`), capturedEnvironment);
 });
 
+test('rootless PaaS installer skips downloading a duplicate source tree when reusing an existing app', async t => {
+    const temporaryDirectory = await mkdtemp(join(tmpdir(), 'webdisk-paas-reuse-source-'));
+    t.after(() => rm(temporaryDirectory, { recursive: true, force: true }));
+
+    const homeDirectory = join(temporaryDirectory, 'home');
+    const installDirectory = join(homeDirectory, 'webdisk');
+    const installerDirectory = join(temporaryDirectory, 'remote-installer');
+    const fixtureInstaller = join(installerDirectory, 'install-paas.sh');
+    const fakeBin = join(temporaryDirectory, 'fake-bin');
+    await mkdir(join(installDirectory, 'src', 'node'), { recursive: true });
+    await mkdir(join(installDirectory, 'public'), { recursive: true });
+    await mkdir(installerDirectory, { recursive: true });
+    await mkdir(fakeBin, { recursive: true });
+    await writeFile(join(installDirectory, 'package.json'), '{"name":"webdisk-test-fixture"}\n');
+    await writeFile(join(installDirectory, 'src', 'node', 'server.js'), '// fixture\n');
+    await writeFile(join(installDirectory, 'public', 'index.html'), '<h1>fixture</h1>\n');
+    await writeFile(fixtureInstaller, await readFile(installerPath, 'utf8'));
+
+    await makeExecutable(join(fakeBin, 'id'), '#!/bin/sh\nprintf "1000\\n"\n');
+    await makeExecutable(join(fakeBin, 'uname'), [
+        '#!/bin/sh',
+        'case "$1" in -s) printf "Linux\\n" ;; -m) printf "x86_64\\n" ;; esac'
+    ].join('\n') + '\n');
+    await makeExecutable(join(fakeBin, 'node'), [
+        '#!/usr/bin/env bash',
+        'if [[ "${1:-}" == "-e" ]]; then exit 0; fi',
+        'if [[ "${1:-}" == "-p" ]]; then printf "22.13.0\\n"; exit 0; fi',
+        'exit 0'
+    ].join('\n') + '\n');
+    await makeExecutable(join(fakeBin, 'npm'), [
+        '#!/usr/bin/env bash',
+        'if [[ "${1:-}" == "--version" ]]; then printf "10.9.0\\n"; exit 0; fi',
+        'printf "%s\\n" "$@" > "$HOME/npm-args"'
+    ].join('\n') + '\n');
+    await makeExecutable(join(fakeBin, 'curl'), [
+        '#!/usr/bin/env bash',
+        'printf "%s\\n" "$@" >> "$HOME/curl-calls"',
+        'exit 99'
+    ].join('\n') + '\n');
+
+    const baseEnv = { ...process.env };
+    for (const name of ['HOST', 'PORT', 'INSTALL_DIR', 'NODE_DATA_DIR', 'NODE_DB_PATH', 'NODE_STORAGE_ROOT', 'NODE_ASSETS_DIR', 'NODE_INSTALL_ROOT']) {
+        delete baseEnv[name];
+    }
+    const installation = spawnSync('bash', [fixtureInstaller], {
+        encoding: 'utf8',
+        env: {
+            ...baseEnv,
+            HOME: homeDirectory,
+            PATH: `${fakeBin}:${process.env.PATH}`,
+            INSTALL_DIR: installDirectory,
+            NODE_DATA_DIR: join(homeDirectory, 'persistent-data')
+        }
+    });
+    assert.equal(installation.status, 0, installation.stderr || installation.stdout);
+    assert.match(installation.stdout, /复用已有 Webdisk 源码/);
+    assert.doesNotMatch(installation.stdout, /正在下载 Webdisk 源码/);
+    assert.match(await readFile(join(homeDirectory, 'npm-args'), 'utf8'), /--cache/);
+});
+
 test('rootless PaaS Node fallback only extracts runtime and npm and reports quota failures', async t => {
     const temporaryDirectory = await mkdtemp(join(tmpdir(), 'webdisk-paas-node-fallback-'));
     t.after(() => rm(temporaryDirectory, { recursive: true, force: true }));

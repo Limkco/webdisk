@@ -67,24 +67,29 @@ cleanup() {
 trap cleanup EXIT
 
 SOURCE_DIR=''
-SCRIPT_SOURCE="${BASH_SOURCE[0]:-}"
-if [[ -n "$SCRIPT_SOURCE" && -f "$SCRIPT_SOURCE" ]]; then
-    SCRIPT_DIR="$(cd -- "$(dirname -- "$SCRIPT_SOURCE")" && pwd -P)"
-    CANDIDATE_SOURCE="$(cd -- "$SCRIPT_DIR/.." && pwd -P)"
-    if [[ -f "$CANDIDATE_SOURCE/package.json" && -f "$CANDIDATE_SOURCE/src/node/server.js" ]]; then
-        SOURCE_DIR="$CANDIDATE_SOURCE"
+if [[ "$INSTALL_DIR_HAS_APP" == true ]]; then
+    # The app will be reused below, so don't download and unpack a duplicate source tree.
+    SOURCE_DIR="$INSTALL_DIR"
+else
+    SCRIPT_SOURCE="${BASH_SOURCE[0]:-}"
+    if [[ -n "$SCRIPT_SOURCE" && -f "$SCRIPT_SOURCE" ]]; then
+        SCRIPT_DIR="$(cd -- "$(dirname -- "$SCRIPT_SOURCE")" && pwd -P)"
+        CANDIDATE_SOURCE="$(cd -- "$SCRIPT_DIR/.." && pwd -P)"
+        if [[ -f "$CANDIDATE_SOURCE/package.json" && -f "$CANDIDATE_SOURCE/src/node/server.js" ]]; then
+            SOURCE_DIR="$CANDIDATE_SOURCE"
+        fi
     fi
-fi
-if [[ -z "$SOURCE_DIR" ]]; then
-    command -v curl >/dev/null 2>&1 || die '缺少 curl。'
-    log '正在下载 Webdisk 源码…'
-    curl --fail --silent --show-error --location --retry 3 \
-        'https://codeload.github.com/Limkco/webdisk/tar.gz/refs/heads/main' \
-        --output "$TMP_DIR/webdisk.tar.gz"
-    mkdir -p "$TMP_DIR/source"
-    tar -xzf "$TMP_DIR/webdisk.tar.gz" --strip-components=1 -C "$TMP_DIR/source"
-    rm -f -- "$TMP_DIR/webdisk.tar.gz"
-    SOURCE_DIR="$TMP_DIR/source"
+    if [[ -z "$SOURCE_DIR" ]]; then
+        command -v curl >/dev/null 2>&1 || die '缺少 curl。'
+        log '正在下载 Webdisk 源码…'
+        curl --fail --silent --show-error --location --retry 3 \
+            'https://codeload.github.com/Limkco/webdisk/tar.gz/refs/heads/main' \
+            --output "$TMP_DIR/webdisk.tar.gz"
+        mkdir -p "$TMP_DIR/source"
+        tar -xzf "$TMP_DIR/webdisk.tar.gz" --strip-components=1 -C "$TMP_DIR/source"
+        rm -f -- "$TMP_DIR/webdisk.tar.gz"
+        SOURCE_DIR="$TMP_DIR/source"
+    fi
 fi
 [[ -f "$SOURCE_DIR/package.json" && -f "$SOURCE_DIR/src/node/server.js" ]] || die '源码不完整，缺少 Node.js 自托管服务。'
 
