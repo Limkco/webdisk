@@ -246,6 +246,9 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
     assert.match(document.getElementById('userPermissionPath').textContent, /路径：\/.*全局生效/);
     const permissionInputs = [...permissionModal.querySelectorAll('[data-user-permission]')];
     assert.equal(permissionInputs.length, 10, '仅展示当前已实现且可校验的权限项');
+    assert.match(permissionModal.querySelector('[data-user-permission="write"]').parentElement.textContent, /从回收站还原项目/);
+    assert.match(permissionModal.querySelector('[data-user-permission="delete"]').parentElement.textContent, /覆盖已有项目/);
+    assert.match(permissionModal.querySelector('[data-user-permission="share"]').parentElement.textContent, /存储源读取/);
     assert.ok(permissionInputs.filter(input => input.dataset.userPermission !== 'storageManage').every(input => input.checked),
         '未配置的旧用户权限默认开放（读取默认开启）');
     assert.equal(permissionModal.querySelector('[data-user-permission="storageManage"]').checked, false,
@@ -644,6 +647,7 @@ test('editor.html：加载 / Markdown 预览 / 历史版本 / 保存', async () 
     const { window, document, inline, errors } = boot('editor.html', { url: 'http://localhost/editor.html?id=f1&name=readme.md' });
     const calls = [];
     stubAxios(window, {
+        'GET /api/user/me': { data: { isAdmin: true, permissions: { storageRead: true, write: true } } },
         'GET /download/proxy/f1': { data: '# Title\n\nbody' },
         'GET /api/file/versions': { data: { versions: [{ id: 3, size: 5, createdAt: 1700000000000 }] } },
         'POST /api/file/version/restore': { data: { success: true } },
@@ -670,6 +674,37 @@ test('editor.html：加载 / Markdown 预览 / 历史版本 / 保存', async () 
     click(window, document.getElementById('saveBtn'));
     await tick(30);
     assert.ok(calls.some(c => c[0] === 'POST' && c[1] === '/api/file/save' && c[2].content === 'changed'));
+    assert.deepEqual(errors, []);
+});
+
+test('editor.html：只读用户不能看到保存或历史版本恢复操作', async () => {
+    const { window, document, inline, errors } = boot('editor.html', { url: 'http://localhost/editor.html?id=f1&name=readme.md' });
+    const calls = [];
+    const alerts = [];
+    window.alert = message => alerts.push(String(message));
+    stubAxios(window, {
+        'GET /api/user/me': { data: { isAdmin: false, permissions: { storageRead: true, write: false } } },
+        'GET /download/proxy/f1': { data: '# Read only' },
+        'GET /api/file/versions': { data: { versions: [{ id: 3, size: 5, createdAt: 1700000000000 }] } },
+        'POST /api/file/save': { data: { success: true } },
+        'POST /api/file/version/restore': { data: { success: true } }
+    }, calls);
+
+    await tick(100);
+    inline.forEach(code => window.eval(code));
+    await tick(30);
+
+    assert.equal(document.getElementById('saveBtn').style.display, 'none');
+    assert.equal(document.getElementById('versionsBtn').style.display, '');
+    document.getElementById('versionsBtn').click();
+    await tick(20);
+    assert.equal(document.querySelectorAll('#versionsList .restore').length, 0);
+    assert.equal(document.querySelectorAll('#versionsList .download').length, 1);
+
+    document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 's', ctrlKey: true, bubbles: true }));
+    await tick(10);
+    assert.ok(!calls.some(call => call[0] === 'POST' && call[1] === '/api/file/save'));
+    assert.deepEqual(alerts, ['当前账号没有写入权限']);
     assert.deepEqual(errors, []);
 });
 

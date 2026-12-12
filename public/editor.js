@@ -12,6 +12,32 @@
         const versionsList = document.getElementById('versionsList');
         const loadingOverlay = document.getElementById('loading-overlay');
         const statusMsg = document.getElementById('statusMsg');
+        let permissionsLoaded = false;
+        let canRead = false;
+        let canWrite = false;
+        let fileLoaded = false;
+
+        function updatePermissionControls() {
+            if (previewBtn) previewBtn.style.display = permissionsLoaded && canRead ? '' : 'none';
+            if (versionsBtn) versionsBtn.style.display = permissionsLoaded && canRead ? '' : 'none';
+            if (saveBtn) {
+                saveBtn.style.display = permissionsLoaded && canWrite ? '' : 'none';
+                saveBtn.disabled = !(permissionsLoaded && canWrite && fileLoaded);
+            }
+        }
+
+        updatePermissionControls();
+        axios.get('/api/user/me').then(response => {
+            const user = response.data || {};
+            const permissions = user.permissions || {};
+            canRead = !!user.isAdmin || permissions.storageRead === true;
+            canWrite = !!user.isAdmin || permissions.write === true;
+            permissionsLoaded = true;
+            updatePermissionControls();
+        }).catch(() => {
+            permissionsLoaded = true;
+            updatePermissionControls();
+        });
 
         const ext = (fileName.split('.').pop() || '').toLowerCase();
         const isMarkdown = ext === 'md' || ext === 'markdown';
@@ -44,12 +70,13 @@
                     throw new Error('获取内容失败，可能是非文本文件');
                 }
                 editorEl.value = res.data;
+                fileLoaded = true;
                 loadingOverlay.style.display = 'none';
-                saveBtn.disabled = false;
+                updatePermissionControls();
                 showStatus('文件已加载');
             })
             .catch(err => {
-                loadingOverlay.innerHTML = `<span style="color:red">无法加载文件: ${escapeHtml(err.message)}<br>请确认这是否是一个文本文件。</span>`;
+                loadingOverlay.innerHTML = `<span style="color:red">无法加载文件: ${escapeHtml(err.response?.data?.message || err.message)}<br>请确认这是否是一个文本文件。</span>`;
                 console.error(err);
             });
         } else {
@@ -95,6 +122,7 @@
 
         // 3. 历史版本
         async function loadVersions() {
+            if (!canRead) return;
             versionsList.innerHTML = '<div class="version-item">加载中...</div>';
             try {
                 const res = await axios.get(`/api/file/versions?messageId=${encodeURIComponent(fileId)}`);
@@ -116,12 +144,14 @@
                     download.addEventListener('click', () => {
                         window.open(`/api/file/version/download?messageId=${encodeURIComponent(fileId)}&versionId=${version.id}`, '_blank');
                     });
-                    const restore = document.createElement('button');
-                    restore.className = 'restore';
-                    restore.textContent = '恢复';
-                    restore.addEventListener('click', () => restoreVersion(version.id));
                     item.appendChild(download);
-                    item.appendChild(restore);
+                    if (canWrite) {
+                        const restore = document.createElement('button');
+                        restore.className = 'restore';
+                        restore.textContent = '恢复';
+                        restore.addEventListener('click', () => restoreVersion(version.id));
+                        item.appendChild(restore);
+                    }
                     versionsList.appendChild(item);
                 });
             } catch (e) {
@@ -130,6 +160,7 @@
         }
 
         async function restoreVersion(versionId) {
+            if (!canWrite) return alert('当前账号没有写入权限');
             if (!confirm('确定恢复到此版本？当前内容会作为新版本保留。')) return;
             try {
                 await axios.post('/api/file/version/restore', { messageId: fileId, versionId });
@@ -156,7 +187,8 @@
 
         // 4. 保存文件
         async function saveFile() {
-            if (saveBtn.disabled) return;
+            if (!permissionsLoaded || !canWrite) return alert('当前账号没有写入权限');
+            if (!fileLoaded || saveBtn.disabled) return;
 
             saveBtn.disabled = true;
             saveBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> 保存中...';

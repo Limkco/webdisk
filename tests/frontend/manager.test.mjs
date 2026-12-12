@@ -303,7 +303,7 @@ test('manager.js：全局挂载入口和挂载内容都可使用目录密码控�
             mount: { rootFolderId: 40 }
         } },
         'GET /api/user/quota': { data: { used: 0, max: 1024 } },
-        'GET /api/user/me': { data: { id: 2, username: 'alice', isAdmin: false } },
+        'GET /api/user/me': { data: { id: 2, username: 'alice', isAdmin: false, permissions: { storageRead: true, write: true, rename: true, move: true, delete: true, share: true, storageManage: false } } },
         'GET /api/tags': { data: { tags: [] } },
         'POST /api/share/create': { data: { success: true, token: 'share-token', link: '/share/view/file/share-token' } }
     };
@@ -371,7 +371,7 @@ test('manager.js：“最近”视图里双击文件能正常打开，且不会�
             path: [{ id: 1, name: '/', encrypted_id: 'enc-root' }]
         } },
         'GET /api/user/quota': { data: { used: 0, max: 10240 } },
-        'GET /api/user/me': { data: { id: 1, username: 'tester', isAdmin: false } },
+        'GET /api/user/me': { data: { id: 1, username: 'tester', isAdmin: false, permissions: { storageRead: true, write: true, rename: true, move: true, delete: true, share: true, storageManage: false } } },
         'GET /api/items/recent': { data: {
             folders: [],
             files: [
@@ -424,6 +424,161 @@ test('manager.js：“最近”视图里双击文件能正常打开，且不会�
 // 回归：打包下载只压缩一层。
 // - 前端用 STORE（仅打包不压缩），因为 Cloudflare 会再压一次传输，且前端压缩大文件会卡死页面
 // - 旧模块 file-operations.js 未接线、且用 DEFLATE，与主实现分叉，不应再存在
+test('manager.js：按细分权限隐藏无权操作，并为存储管理者显示后台入口', async () => {
+    const { window, document, errors } = boot('manager.html', { url: 'http://localhost/view/root' });
+    const calls = [];
+    stubAxios(window, {
+        'GET /api/folder/root': { data: {
+            contents: {
+                folders: [{ id: 2, name: 'docs', encrypted_id: 'enc-docs', type: 'folder' }],
+                files: [{ message_id: 'f1', name: 'a.txt', fileName: 'a.txt', type: 'file', size: 1, mimetype: 'text/plain' }]
+            },
+            path: [{ id: 1, name: '/', encrypted_id: 'root' }]
+        } },
+        'GET /api/user/quota': { data: { used: 0, max: 1024 } },
+        'GET /api/user/me': { data: { id: 2, username: 'operator', isAdmin: false, permissions: {
+            storageRead: true, storageManage: true, write: false, rename: false, move: false,
+            delete: false, share: false
+        } } }
+    }, calls);
+    await tick(100);
+    window.eval(readPublic('manager.js'));
+    document.dispatchEvent(new window.Event('DOMContentLoaded'));
+    await tick(30);
+
+    const item = document.querySelector('#itemGrid .grid-item[data-id="file:f1"]');
+    item.dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    await tick(60);
+    for (const id of ['editBtn', 'shareBtn', 'moveBtn', 'renameBtn', 'batchRenameBtn', 'starBtn', 'tagsBtn', 'lockBtn', 'deleteBtn']) {
+        assert.equal(document.getElementById(id).style.display, 'none', `${id} must be hidden without its permission`);
+    }
+    for (const id of ['previewBtn', 'downloadBtn', 'versionsBtn']) {
+        assert.equal(document.getElementById(id).style.display, 'flex', `${id} remains available with storageRead`);
+    }
+    assert.equal(document.getElementById('openBtn').style.display, 'none', 'files do not expose the folder-open action');
+    assert.equal(document.getElementById('showUploadModalBtn').style.display, 'none');
+    document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    document.querySelector('.main-content').dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    assert.equal(document.getElementById('ctxCreateFolderBtn').style.display, 'none');
+    assert.equal(document.getElementById('ctxCreateFileBtn').style.display, 'none');
+    assert.equal(document.getElementById('adminBtn').style.display, '', 'storageManage users can find the storage management page');
+    assert.deepEqual(errors, []);
+
+    const writeOnly = boot('manager.html', { url: 'http://localhost/view/root' });
+    stubAxios(writeOnly.window, {
+        'GET /api/folder/root': { data: {
+            contents: { folders: [], files: [] },
+            path: [{ id: 1, name: '/', encrypted_id: 'root' }]
+        } },
+        'GET /api/user/quota': { data: { used: 0, max: 1024 } },
+        'GET /api/user/me': { data: { id: 3, username: 'dropbox', isAdmin: false, permissions: {
+            storageRead: false, storageManage: false, write: true, rename: false, move: false,
+            delete: false, share: true
+        } } }
+    }, []);
+    await tick(100);
+    writeOnly.window.eval(readPublic('manager.js'));
+    writeOnly.document.dispatchEvent(new writeOnly.window.Event('DOMContentLoaded'));
+    await tick(30);
+    assert.equal(writeOnly.document.getElementById('showUploadModalBtn').style.display, '');
+    assert.equal(writeOnly.document.getElementById('starredViewBtn').style.display, 'none');
+    assert.equal(writeOnly.document.getElementById('trashBtn').style.display, 'none');
+    assert.equal(writeOnly.document.getElementById('shareMgrBtn').style.display, 'none');
+    assert.equal(writeOnly.document.querySelector('.search-box').style.display, 'none');
+});
+
+test('manager.js：移动和还原冲突在没有 delete 权限时不提供覆盖或合并', async () => {
+    const runConflict = async ({ folderConflict }) => {
+        const { window, document, errors } = boot('manager.html', { url: 'http://localhost/view/root' });
+        const calls = [];
+        const sourceFile = { message_id: 'f1', name: 'source.txt', fileName: 'source.txt', type: 'file', size: 1, mimetype: 'text/plain' };
+        const sourceFolder = { id: 2, name: 'source-folder', encrypted_id: 'source', type: 'folder' };
+        const destination = { id: 3, name: 'Destination', encrypted_id: 'dest', type: 'folder' };
+        stubAxios(window, {
+            'GET /api/folder/root': { data: {
+                contents: { folders: folderConflict ? [sourceFolder, destination] : [destination], files: folderConflict ? [] : [sourceFile] },
+                path: [{ id: 1, name: '/', encrypted_id: 'root' }]
+            } },
+            'GET /api/folder/dest': { data: { contents: folderConflict
+                ? { folders: [{ id: 4, name: 'source-folder', encrypted_id: 'dest-source', type: 'folder' }], files: [] }
+                : { folders: [], files: [{ message_id: 'f2', name: 'source.txt', fileName: 'source.txt', type: 'file', size: 1 }] },
+                path: [{ id: 1, name: '/', encrypted_id: 'root' }, destination]
+            } },
+            'GET /api/folders': { data: [
+                { id: 1, parent_id: null, name: '/', encrypted_id: 'root' },
+                { id: 2, parent_id: 1, name: 'source-folder', encrypted_id: 'source' },
+                { id: 3, parent_id: 1, name: 'Destination', encrypted_id: 'dest' }
+            ] },
+            'GET /api/user/quota': { data: { used: 0, max: 1024 } },
+            'GET /api/user/me': { data: { isAdmin: false, permissions: {
+                storageRead: true, write: true, rename: true, move: true, delete: false, share: false
+            } } }
+        }, calls);
+        window.alert = message => calls.push(['ALERT', String(message)]);
+        await tick(100);
+        window.eval(readPublic('manager.js'));
+        document.dispatchEvent(new window.Event('DOMContentLoaded'));
+        await tick(30);
+
+        const sourceId = folderConflict ? 'folder:2' : 'file:f1';
+        const sourceCard = document.querySelector(`#itemGrid .grid-item[data-id="${sourceId}"]`);
+        sourceCard.dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+        await tick(60);
+        document.getElementById('moveBtn').click();
+        await tick(20);
+        const destinationNode = [...document.querySelectorAll('#folderTree .folder-item')]
+            .find(node => node.textContent.includes('Destination'));
+        destinationNode.click();
+        document.getElementById('confirmMoveBtn').click();
+        await tick(50);
+
+        assert.equal(document.getElementById('conflictModal').style.display, 'block');
+        assert.equal(document.getElementById('conflictOverwriteBtn').style.display, 'none');
+        assert.equal(document.getElementById('conflictMergeBtn')?.style.display || 'none', 'none');
+        document.getElementById('conflictCancelBtn').click();
+        await tick(30);
+        assert.deepEqual(errors, []);
+    };
+
+    await runConflict({ folderConflict: false });
+    await runConflict({ folderConflict: true });
+
+    const { window, document, errors } = boot('manager.html', { url: 'http://localhost/view/root' });
+    const calls = [];
+    stubAxios(window, {
+        'GET /api/folder/root': { data: {
+            contents: { folders: [], files: [] },
+            path: [{ id: 1, name: '/', encrypted_id: 'root' }]
+        } },
+        'GET /api/trash': { data: { folders: [], files: [{
+            message_id: 'trashed-file', name: 'source.txt', fileName: 'source.txt', type: 'file', size: 1,
+            deleted_at: 1700000000000
+        }] } },
+        'POST /api/trash/check': { data: { conflicts: ['source.txt'] } },
+        'GET /api/user/quota': { data: { used: 0, max: 1024 } },
+        'GET /api/user/me': { data: { isAdmin: false, permissions: {
+            storageRead: true, write: true, delete: false, share: false
+        } } }
+    }, calls);
+    await tick(100);
+    window.eval(readPublic('manager.js'));
+    document.dispatchEvent(new window.Event('DOMContentLoaded'));
+    await tick(30);
+    document.getElementById('trashBtn').click();
+    await tick(30);
+    document.querySelector('#itemGrid .grid-item[data-id="file:trashed-file"]')
+        .dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    document.getElementById('restoreBtn').click();
+    await tick(40);
+    assert.equal(document.getElementById('conflictModal').style.display, 'block');
+    assert.equal(document.getElementById('conflictOverwriteBtn').style.display, 'none',
+        '还原时覆盖现存项目需要 delete 权限');
+    document.getElementById('conflictCancelBtn').click();
+    await tick(20);
+    assert.ok(calls.some(call => call[0] === 'POST' && call[1] === '/api/trash/check'));
+    assert.deepEqual(errors, []);
+});
+
 test('manager.js：打包下载使用 STORE（只打一层包），不再 DEFLATE', async () => {
     const managerSource = readPublic('manager.js');
     assert.match(managerSource, /compression:\s*"STORE"/, 'manager.js 的 JSZip 应使用 STORE');

@@ -158,6 +158,12 @@ test('普通用户默认可读取但无存储源管理权，管理员接口可�
     const forbiddenShare = await jsonAs('alice', '/api/share/create', { itemType: 'file', itemId: 'missing' });
     assert.equal(forbiddenShare.status, 403);
 
+    await setPermissions(jsonAs, app.accounts.admin, app.accounts.alice, { storageRead: false, share: true });
+    const shareWithoutRead = await jsonAs('alice', '/api/share/create', { itemType: 'file', itemId: 'missing' });
+    assert.equal(shareWithoutRead.status, 403);
+    assert.equal((await shareWithoutRead.json()).message, '当前账号没有存储源读取权限',
+        'share creation also requires storageRead so share permission cannot bypass a read restriction');
+
     const davRead = await requestAsWithBasic(app, 'alice', '/dav/', 'PROPFIND');
     assert.equal(davRead.status, 403);
     const davWrite = await requestAsWithBasic(app, 'alice', '/dav/new.txt', 'PUT', 'hello');
@@ -238,6 +244,14 @@ test('普通用户默认可读取但无存储源管理权，管理员接口可�
     assert.equal((await jsonAs('alice', '/api/trash/restore', {
         files: [], folders: [], conflictMode: 'overwrite'
     })).status, 403, '还原时以覆盖模式替换项目需要 delete 权限');
+
+    await setPermissions(jsonAs, app.accounts.admin, app.accounts.alice, { write: false, delete: true });
+    const restoreWithoutWrite = await jsonAs('alice', '/api/trash/restore', {
+        files: ['alice-delete-without-manage']
+    });
+    assert.equal(restoreWithoutWrite.status, 403);
+    assert.equal((await restoreWithoutWrite.json()).message, '当前账号没有写入权限',
+        '普通还原本身由 write 控制，即使用户拥有 delete 权限');
 
     const adminPermissionUpdate = await jsonAs('admin', '/api/admin/user-permissions', {
         userId: app.accounts.admin.id,
