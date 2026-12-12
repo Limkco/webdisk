@@ -310,6 +310,9 @@ check_overlay_conflicts() {
     while IFS= read -r -d '' source_file; do
         relative="${source_file#"$SOURCE_DIR"/}"
         destination="$INSTALL_DIR/$relative"
+        if [[ "$relative" == .gitignore && ( -f "$destination" || -L "$destination" ) ]]; then
+            continue
+        fi
         [[ ! -e "$destination" && ! -L "$destination" ]] \
             || die "目标目录已有同名文件；为保护现有内容，已停止且不会覆盖：$destination"
         parent="$(dirname -- "$destination")"
@@ -334,10 +337,15 @@ fi
 mkdir -p "$INSTALL_DIR" "$DATA_DIR" "$STORAGE_ROOT" "$DB_PARENT"
 if [[ "$INSTALL_DIR_HAS_APP" == false ]]; then
     if [[ "$INSTALL_DIR_OVERLAY" == true ]]; then
-        tar -C "$SOURCE_DIR" \
-            --exclude='.git' --exclude='node_modules' --exclude='data' --exclude='.wrangler' \
-            --exclude='coverage' --exclude='dist' --exclude='out' --exclude='tests' \
-            --exclude='start-webdisk.sh' -cf - . \
+        overlay_excludes=(
+            --exclude='.git' --exclude='node_modules' --exclude='data' --exclude='.wrangler'
+            --exclude='coverage' --exclude='dist' --exclude='out' --exclude='tests'
+            --exclude='start-webdisk.sh'
+        )
+        if [[ -e "$INSTALL_DIR/.gitignore" || -L "$INSTALL_DIR/.gitignore" ]]; then
+            overlay_excludes+=(--exclude='.gitignore')
+        fi
+        tar -C "$SOURCE_DIR" "${overlay_excludes[@]}" -cf - . \
             | tar --keep-old-files -C "$INSTALL_DIR" -xf -
     else
         tar -C "$SOURCE_DIR" \
