@@ -1,36 +1,10 @@
-## 🖥️ 普通 Node.js 服务器部署（自托管）
+## 🖥️ Node.js 自托管部署
 
 项目也可直接由 Node.js HTTP 服务器运行，不需要 Cloudflare Workers/Pages 运行时。
 
-### Linux systemd 一键安装
-
-适用于已启用 systemd 的 Linux 服务器（x86_64、ARM64 或 ARMv7）。脚本会安装 Node.js 22 最新维护版、应用生产依赖，并创建以非 root 用户运行的 systemd 服务；数据保存在 `/var/lib/webdisk`，不会放在程序目录中。
-
-```bash
-sudo bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/Limkco/webdisk/main/scripts/install-node.sh | bash'
-```
-
-安装完成后打开 `http://<服务器 IP>:8100/setup` 创建管理员。脚本不会修改防火墙；直接访问时请自行开放 TCP 8100，或在前面配置 HTTPS 反向代理。安装脚本会从 GitHub 下载源码、从 Node.js 官方站点下载运行时，并通过 SHA-256 校验 Node.js 安装包。已克隆仓库时，也可以直接运行 `sudo bash scripts/install-node.sh`；上面的远程命令使用 GitHub `main` 分支版本。
-
-```bash
-sudo systemctl status webdisk          # 查看状态
-sudo journalctl -u webdisk -f          # 查看实时日志
-sudo systemctl restart webdisk         # 重启
-sudo nano /etc/webdisk/webdisk.env     # 修改端口、存储路径或反向代理设置；修改后需重启
-```
-
-安装脚本位于 `scripts/install-node.sh`。已有 Webdisk 源码目录会被保留并复用；非空的其他目录、已有 systemd 服务或配置文件不会被覆盖。如需自定义路径/端口，可在运行时传入 `INSTALL_DIR`、`NODE_DATA_DIR`、`NODE_STORAGE_ROOT`、`NODE_DB_PATH`、`HOST`、`PORT` 等变量，例如：
-
-```bash
-sudo env PORT=8181 INSTALL_DIR=/srv/webdisk NODE_DATA_DIR=/srv/webdisk-data \
-  bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/Limkco/webdisk/main/scripts/install-node.sh | bash'
-```
-
-安装器要求 systemd、curl、tar 和 SHA-256 工具，且服务器可访问 GitHub、Node.js 官方站点及 npm registry。
-
 ### 无 root 的 PaaS / 容器部署（不需要 systemd）
 
-适用于没有 sudo/root 权限、也没有 systemd 的 Linux PaaS。**不要使用上面的 `install-node.sh` 或 `sudo`**；改用无 root 安装器。建议平台提供 Node.js 22.13+ 和 npm 7+；若没有合适版本，脚本会尝试把 Node.js 22 安装到当前用户目录，且只解压运行时及必要的 npm 文件，不会展开大型开发头文件。Node 可执行文件仍会占用一定空间；如果 PaaS 配额较紧，请优先在平台面板选择 Node.js 22.13+ 运行时。安装器需要 `tar` 和 `realpath`；远程下载安装源码需要 `curl`，如果还要下载 Node.js，则另外需要 `xz`、`sha256sum` 和 `awk`。远程脚本从 GitHub 获取源码，Node.js 回退安装从 Node.js 官方站点下载，npm 安装依赖时需要访问 npm registry。仅支持 glibc Linux（Alpine/musl 不适用）。
+适用于没有 sudo/root 权限、也没有 systemd 的 Linux PaaS。**不要使用 systemd 专用的 `install-node.sh` 或 `sudo`**；请使用无 root 安装器。建议平台提供 Node.js 22.13+ 和 npm 7+；若没有合适版本，脚本会尝试把 Node.js 22 安装到当前用户目录，且只解压运行时及必要的 npm 文件，不会展开大型开发头文件。Node 可执行文件仍会占用一定空间；如果 PaaS 配额较紧，请优先在平台面板选择 Node.js 22.13+ 运行时。安装器需要 `tar` 和 `realpath`；远程下载安装源码需要 `curl`，如果还要下载 Node.js，则另外需要 `xz`、`sha256sum` 和 `awk`。远程脚本从 GitHub 获取源码，Node.js 回退安装从 Node.js 官方站点下载，npm 安装依赖时需要访问 npm registry。仅支持 glibc Linux（Alpine/musl 不适用）。
 
 已克隆仓库时运行：
 
@@ -53,6 +27,32 @@ NODE_DATA_DIR=/data/webdisk bash scripts/install-paas.sh
 ```
 
 也可以在 PaaS 的服务环境变量中设置 `NODE_DATA_DIR`；生成的启动器会在每次启动时读取它，并将 SQLite 数据库和本地存储放在该目录下。未挂载持久化磁盘时，平台重建或重新部署可能会清除数据库及本地存储文件。首次启动后访问平台分配的 URL `/setup` 创建管理员。安装器默认把程序放在 `$HOME/webdisk`、数据放在 `$HOME/.local/share/webdisk`；如果平台提供可靠的 Node.js 22.13+ 运行时，就不会另行下载 Node.js。需要自定义安装位置时，可通过 `INSTALL_DIR` 等环境变量调整，或使用输出的启动器路径。
+
+### Linux systemd 一键安装（需要 root）
+
+仅适用于已启用 systemd 且拥有 root 权限的 Linux 服务器（x86_64、ARM64 或 ARMv7）。脚本会安装 Node.js 22 最新维护版、应用生产依赖，并创建以非 root 用户运行的 systemd 服务；数据保存在 `/var/lib/webdisk`，不会放在程序目录中。**PaaS 或没有 root/systemd 权限时，请使用上面的 `install-paas.sh` 命令，不要运行本节的 `install-node.sh`。**
+
+```bash
+sudo bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/Limkco/webdisk/main/scripts/install-node.sh | bash'
+```
+
+安装完成后打开 `http://<服务器 IP>:8100/setup` 创建管理员。脚本不会修改防火墙；直接访问时请自行开放 TCP 8100，或在前面配置 HTTPS 反向代理。安装脚本会从 GitHub 下载源码、从 Node.js 官方站点下载运行时，并通过 SHA-256 校验 Node.js 安装包。已克隆仓库时，也可以直接运行 `sudo bash scripts/install-node.sh`；上面的远程命令使用 GitHub `main` 分支版本。
+
+```bash
+sudo systemctl status webdisk          # 查看状态
+sudo journalctl -u webdisk -f          # 查看实时日志
+sudo systemctl restart webdisk         # 重启
+sudo nano /etc/webdisk/webdisk.env     # 修改端口、存储路径或反向代理设置；修改后需重启
+```
+
+安装脚本位于 `scripts/install-node.sh`。已有 Webdisk 源码目录会被保留并复用；非空的其他目录、已有 systemd 服务或配置文件不会被覆盖。如需自定义路径/端口，可在运行时传入 `INSTALL_DIR`、`NODE_DATA_DIR`、`NODE_STORAGE_ROOT`、`NODE_DB_PATH`、`HOST`、`PORT` 等变量，例如：
+
+```bash
+sudo env PORT=8181 INSTALL_DIR=/srv/webdisk NODE_DATA_DIR=/srv/webdisk-data \
+  bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/Limkco/webdisk/main/scripts/install-node.sh | bash'
+```
+
+安装器要求 systemd、curl、tar 和 SHA-256 工具，且服务器可访问 GitHub、Node.js 官方站点及 npm registry。
 
 ### 手动启动
 
