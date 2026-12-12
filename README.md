@@ -12,7 +12,7 @@ bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/Limkco/webdisk
 
 程序会直接安装在当前目录，不新建 `webdisk` 子目录。数据库和文件数据放在程序目录的 `data/` 下：`data/webdisk.sqlite` 和 `data/storage/`。每次安装前会清理旧 npm 缓存和安装临时文件，不会删除 `data/`、应用日志或其他业务文件。安装完成后，把安装器打印的启动命令复制到 PaaS 面板即可；首次启动后访问 `/setup` 创建管理员。
 
-当前目录需可写且持久化；否则平台重建时数据可能丢失。安装器会保留不冲突的已有文件，遇到同名文件就停止，不覆盖。PaaS 建议提供 Node.js 22.13+ 和 npm 7+；不满足时脚本会尝试安装用户级 Node.js。仅支持 glibc Linux。旧版默认数据目录 `$HOME/.local/share/webdisk` 不会自动迁移，升级前请先备份旧数据。
+当前目录需可写且持久化；否则平台重建时数据可能丢失。安装器会保留已有文件；已有 `.gitignore` 不会被覆盖，其他应用文件发生同名冲突时会停止。PaaS 建议提供 Node.js 22.13+ 和 npm 7+；不满足时脚本会尝试安装用户级 Node.js。仅支持 glibc Linux。旧版默认数据目录 `$HOME/.local/share/webdisk` 不会自动迁移，升级前请先备份旧数据。
 
 ### Linux systemd 一键安装（需要 root）
 

@@ -203,6 +203,8 @@ test('rootless PaaS installer defaults to the current directory for both app and
     await writeFile(join(sourceDirectory, 'package.json'), '{"name":"webdisk-test-fixture"}\n');
     await writeFile(join(sourceDirectory, 'src', 'node', 'server.js'), '// fixture\n');
     await writeFile(join(sourceDirectory, 'public', 'index.html'), '<h1>fixture</h1>\n');
+    await writeFile(join(sourceDirectory, '.gitignore'), 'node_modules/\ndata/\n');
+    await writeFile(join(installDirectory, '.gitignore'), '# keep existing ignore rules\nprivate-files/\n');
     await writeFile(join(installDirectory, 'admin', 'tmp', 'keep.txt'), 'preserve me\n');
     await writeFile(fixtureInstaller, await readFile(installerPath, 'utf8'));
 
@@ -243,6 +245,7 @@ test('rootless PaaS installer defaults to the current directory for both app and
     assert.match(installation.stdout, /安全合并 Webdisk 文件/);
     assert.doesNotMatch(installation.stdout, /正在下载 Webdisk 源码/);
     assert.equal(await readFile(join(installDirectory, 'admin', 'tmp', 'keep.txt'), 'utf8'), 'preserve me\n');
+    assert.equal(await readFile(join(installDirectory, '.gitignore'), 'utf8'), '# keep existing ignore rules\nprivate-files/\n');
     assert.ok((await readFile(join(installDirectory, 'package.json'), 'utf8')).includes('webdisk-test-fixture'));
     const runner = await readFile(join(installDirectory, 'start-webdisk.sh'), 'utf8');
     const dataDirectory = join(installDirectory, 'data');
