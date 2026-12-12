@@ -104,18 +104,11 @@ npm run deploy:pages                # = node scripts/deploy-pages.mjs
 * **POST**（点按钮）才会建号并给出密码；表单里填了就用你填的。
 * 想自己指定：部署时设 `INITIAL_ADMIN_PASSWORD`，优先级最高。
 
-**忘了密码不用慌**：`/setup` 页面任何时候都能看到「忘了 admin 密码？点这里重置」，
-填**当前密码**或 `SETUP_TOKEN` 换个新的（留空则再随机生成一个，直接显示）。
+**忘了密码不用慌**：访问 `/setup`，用当前管理员密码或部署时设置的 `SETUP_TOKEN` 重置；留空会生成并显示一个新密码。若没有当前密码且尚未配置 `SETUP_TOKEN`，可在运行环境中设置该变量并重启，再通过 `/setup` 重置。PaaS/Node 自托管要在 PaaS 环境变量面板设置，单独在 SSH shell 里 `export` 不会改变正在运行的服务。
 
-两者都丢了：在 D1 控制台执行
+如果设置了 `INITIAL_ADMIN_PASSWORD`，它会覆盖 `/setup` 表单里提交的新密码；要使用表单输入的密码，请先取消该变量并重启，或把变量改成期望的密码。管理员密码至少 6 个字符。不要直接在数据库里写旧版 bcrypt 哈希：Node 自托管使用 SQLite，且旧版示例把密码设为 `admin`（不足 6 位，无法通过管理员登录校验）。
 
-```sql
-UPDATE users SET password = '$2a$10$KgtZ.y6HUmQBTRUA0FVKqO5s0esptlR5HupHYvgh.H.g7gpDkPDl.' WHERE username = 'admin'
-```
-
-把密码重置成 `admin`，登录后立刻改掉。
-
-> 排查用：`GET /setup` 带 `Accept: application/json` 返回
+> 排查用：未启用 `SETUP_TOKEN` 时，`GET /setup` 带 `Accept: application/json` 返回
 > `{"initialized":true,"adminCount":1,"db":true,"kv":true,...}`，能快速确认初始化状态与绑定。
 
 ### 完全不设任何变量也不影响启动
@@ -144,10 +137,9 @@ UPDATE users SET password = '$2a$10$KgtZ.y6HUmQBTRUA0FVKqO5s0esptlR5HupHYvgh.H.g
 ### 忘记密码 / 重置
 
 * 已登录：个人设置或管理后台改密码。
-* 忘记密码：访问 `/setup` 页面里的「忘了 admin 密码？点这里重置」，输入**当前密码**
-  或部署时设置的 `SETUP_TOKEN`，即可重置（不需要登录）。
-* 两者都没有时：在 D1 控制台执行 `DELETE FROM auth_tokens` 清会话，或直接改
-  `users.password`（bcrypt 哈希）。
+* 忘记密码：访问 `/setup` 页面里的重置表单，输入**当前密码**或部署时设置的 `SETUP_TOKEN`，即可重置（不需要登录）。
+* 两者都没有时：先在运行环境配置新的 `SETUP_TOKEN` 并重启，再通过 `/setup` 重置。Node/PaaS 自托管需在 PaaS 环境变量面板配置；Cloudflare 部署需在对应环境配置变量。重置成功后可移除该变量。
+* 不要执行 `DELETE FROM auth_tokens` 期待它重置密码——这只会清除登录会话；也不要直接手工写 `users.password` 哈希。Node/PaaS 使用 SQLite，不是 D1。
 * 没有任何凭据时 `POST /setup` 不会重置密码——否则任何人都能接管实例。
 
 ### 为什么「网页拖拽」一定要补绑定（官方限制，不是本项目的问题）
@@ -258,12 +250,7 @@ Pages Functions 不支持 `scheduled` 事件，因此应用会在请求路径上
 * S3 / WebDAV 将备份文件写入指定远端目录；Node 自托管的本地源将备份文件放在该源目录中。Telegram Bot API 没有真实目录，备份作为独立文档发到配置的 Chat，目录字段会写入消息说明。为确保历史消息及文件 ID 不被清除、旧版本仍可下载和恢复，Telegram 备份不会按保留份数自动删除；请注意 Telegram Chat 的长期占用。
 * 建议在变更部署、轮换存储凭据或清理远端备份前，先下载一份离线 `.wdbak` 并验证口令。
 ### 重置账户密码
-执行 SQL 语句
-登陆 Cloudflare Dashboard，进入 D1 数据库 Console 控制台，执行以下 SQL   
-```bash
-UPDATE users SET password = '$2a$10$KgtZ.y6HUmQBTRUA0FVKqO5s0esptlR5HupHYvgh.H.g7gpDkPDl.' WHERE username = 'admin'
-```  
-可将密码重置为账号 admin / 密码 admin
+管理员密码统一通过 `/setup` 重置；请参阅前文「忘记密码 / 重置」。不要使用旧版将密码设为 `admin` 的 SQL 示例，该密码不满足当前管理员最小长度要求。
 
 ### 重置加密文件夹密码
 执行 SQL 语句

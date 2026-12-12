@@ -1,5 +1,7 @@
 # WebDisk 深度代码审计报告
 
+> **历史报告**：以下内容基于 2026-11-23 的代码快照和 `arena/9dadeccd-webdisk` 分支。后续代码与依赖已有改动；报告中的风险结论、修复状态和行号不代表当前版本，不能替代当前检查。
+
 | 项目 | 内容 |
 | --- | --- |
 | 审计对象 | `Limkco/webdisk`（Cloudflare Workers/Pages 网盘，S3 / WebDAV / Telegram 后端） |
