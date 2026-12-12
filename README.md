@@ -4,27 +4,15 @@
 
 ### 无 root 的 PaaS / 容器部署（不需要 systemd）
 
-适用于没有 sudo/root 权限、也没有 systemd 的 Linux PaaS。**不要使用 systemd 专用的 `install-node.sh` 或 `sudo`**；请使用无 root 安装器。建议平台提供 Node.js 22.13+ 和 npm 7+；若没有合适版本，脚本会尝试把 Node.js 22 安装到当前用户目录，且只解压运行时及必要的 npm 文件，不会展开大型开发头文件。Node 可执行文件仍会占用一定空间；如果 PaaS 配额较紧，请优先在平台面板选择 Node.js 22.13+ 运行时。安装器需要 `tar` 和 `realpath`；合并安装到非空目录还需要 `find`。远程下载安装源码需要 `curl`，如果还要下载 Node.js，则另外需要 `xz`、`sha256sum` 和 `awk`。远程脚本从 GitHub 获取源码，Node.js 回退安装从 Node.js 官方站点下载，npm 安装依赖时需要访问 npm registry。仅支持 glibc Linux（Alpine/musl 不适用）。
-
-安装器默认将程序安装到**运行命令时的当前目录**，不创建 `$HOME/webdisk` 子目录；SQLite 数据库和文件存储也与程序共置：分别是该目录下的 `webdisk.sqlite` 和 `storage/`。已克隆仓库时，在仓库目录运行：
+这是无 root、无需 systemd 的 PaaS 安装方式；不要使用 `sudo` 或 `install-node.sh`。在要安装应用的目录运行这一条命令：
 
 ```bash
-bash scripts/install-paas.sh
+bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/Limkco/webdisk/main/scripts/install-paas.sh | bash'
 ```
 
-远程安装时，先切换到要作为应用根目录的持久化目录，再运行：
+程序会直接安装在当前目录，不新建 `webdisk` 子目录。数据库和文件数据放在程序目录的 `data/` 下：`data/webdisk.sqlite` 和 `data/storage/`。安装完成后，把安装器打印的启动命令复制到 PaaS 面板即可；首次启动后访问 `/setup` 创建管理员。
 
-```bash
-cd /path/to/persistent/app-dir
-INSTALL_DIR="$PWD" NODE_DATA_DIR="$PWD" INSTALL_DIR_ALLOW_NONEMPTY=true \
-  bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/Limkco/webdisk/main/scripts/install-paas.sh | bash'
-```
-
-合并到已有目录时，安装器保留现有文件；只要发现同名文件就会停止，不覆盖。安装完成后，在 PaaS 面板将启动命令设为安装器输出的 `start-webdisk.sh` 完整路径。启动器会绑定 `0.0.0.0`，并优先使用平台注入的 `PORT`；如果平台要求显式配置服务端口，请选择与 `PORT` 一致的端口。
-
-**确保当前目录本身位于持久化磁盘上**；不要把 `NODE_DATA_DIR` 配置到其他目录，这样程序、数据库和文件存储会保持共置。若平台重建或重新部署时会清除该目录，其中的 SQLite 数据库和文件也会丢失。首次启动后访问平台分配的 URL `/setup` 创建管理员。若 PaaS 提供 Node.js 22.13+ 和 npm 7+，安装器会直接使用；否则会尝试将 Node.js 22 安装到当前用户目录。自定义安装位置可用 `INSTALL_DIR` 调整；`NODE_DATA_DIR` 默认跟随 `INSTALL_DIR`。
-
-从旧版默认布局升级时，原有数据可能还在 `$HOME/.local/share/webdisk`；安装器不会自动迁移，升级前请先备份数据库和 `storage/`，再按需迁到新的共置目录。若旧版自定义过 `NODE_DATA_DIR`，请先核对实际数据位置。
+当前目录需可写且持久化；否则平台重建时数据可能丢失。安装器会保留不冲突的已有文件，遇到同名文件就停止，不覆盖。PaaS 建议提供 Node.js 22.13+ 和 npm 7+；不满足时脚本会尝试安装用户级 Node.js。仅支持 glibc Linux。旧版默认数据目录 `$HOME/.local/share/webdisk` 不会自动迁移，升级前请先备份旧数据。
 
 ### Linux systemd 一键安装（需要 root）
 

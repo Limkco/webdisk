@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -212,8 +212,7 @@ test('rootless PaaS installer defaults to the current directory for both app and
         ...baseEnv,
         HOME: homeDirectory,
         PATH: `${fakeBin}:${process.env.PATH}`,
-        PWD: installDirectory,
-        INSTALL_DIR_ALLOW_NONEMPTY: 'true'
+        PWD: installDirectory
     };
     const installation = spawnSync('bash', [fixtureInstaller], {
         encoding: 'utf8',
@@ -226,9 +225,12 @@ test('rootless PaaS installer defaults to the current directory for both app and
     assert.equal(await readFile(join(installDirectory, 'admin', 'tmp', 'keep.txt'), 'utf8'), 'preserve me\n');
     assert.ok((await readFile(join(installDirectory, 'package.json'), 'utf8')).includes('webdisk-test-fixture'));
     const runner = await readFile(join(installDirectory, 'start-webdisk.sh'), 'utf8');
-    assert.ok(runner.includes('export NODE_DATA_DIR="${NODE_DATA_DIR:-' + installDirectory + '}"'), runner);
+    const dataDirectory = join(installDirectory, 'data');
+    assert.ok(runner.includes('export NODE_DATA_DIR="${NODE_DATA_DIR:-' + dataDirectory + '}"'), runner);
     assert.ok(runner.includes('export NODE_DB_PATH="${NODE_DB_PATH:-$NODE_DATA_DIR/webdisk.sqlite}"'), runner);
     assert.ok(runner.includes('export NODE_STORAGE_ROOT="${NODE_STORAGE_ROOT:-$NODE_DATA_DIR/storage}"'), runner);
+    assert.ok((await stat(dataDirectory)).isDirectory());
+    assert.ok((await stat(join(dataDirectory, 'storage'))).isDirectory());
     await assert.rejects(readFile(join(installDirectory, 'webdisk', 'package.json')));
     const npmArgs = (await readFile(join(homeDirectory, 'npm-args'), 'utf8')).trim().split(/\r?\n/);
     assert.ok(npmArgs.includes('--maxsockets=1'), npmArgs.join('\n'));

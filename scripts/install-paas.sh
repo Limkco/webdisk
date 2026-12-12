@@ -28,12 +28,12 @@ paths_overlap() { is_same_or_child "$1" "$2" || is_same_or_child "$2" "$1"; }
 
 CUSTOM_DB_PATH="${NODE_DB_PATH:-}"
 CUSTOM_STORAGE_ROOT="${NODE_STORAGE_ROOT:-}"
-INSTALL_DIR_ALLOW_NONEMPTY="${INSTALL_DIR_ALLOW_NONEMPTY:-false}"
+INSTALL_DIR_ALLOW_NONEMPTY="${INSTALL_DIR_ALLOW_NONEMPTY:-true}"
 [[ "$INSTALL_DIR_ALLOW_NONEMPTY" == true || "$INSTALL_DIR_ALLOW_NONEMPTY" == false ]] \
     || die 'INSTALL_DIR_ALLOW_NONEMPTY 只能设为 true 或 false。'
 CURRENT_DIR="$(pwd -P)" || die '无法读取当前工作目录。'
 INSTALL_DIR="$(normalize_path "${INSTALL_DIR:-$CURRENT_DIR}" "$HOME")"
-DATA_DIR="$(normalize_path "${NODE_DATA_DIR:-${DATA_DIR:-$INSTALL_DIR}}" "$HOME")"
+DATA_DIR="$(normalize_path "${NODE_DATA_DIR:-${DATA_DIR:-$INSTALL_DIR/data}}" "$HOME")"
 STORAGE_ROOT="$(normalize_path "${NODE_STORAGE_ROOT:-$DATA_DIR/storage}" "$DATA_DIR")"
 DB_PATH="$(normalize_path "${NODE_DB_PATH:-$DATA_DIR/webdisk.sqlite}" "$DATA_DIR")"
 DB_PARENT="$(dirname -- "$DB_PATH")"
@@ -41,13 +41,13 @@ ASSETS_DIR="$(normalize_path "${NODE_ASSETS_DIR:-$INSTALL_DIR/public}" "$INSTALL
 DEFAULT_NODE_INSTALL_ROOT="$(normalize_path "$HOME/.local/opt/webdisk-node" "$HOME")"
 NODE_INSTALL_ROOT="$(normalize_path "${NODE_INSTALL_ROOT:-$DEFAULT_NODE_INSTALL_ROOT}" "$HOME")"
 ALLOW_COLOCATED_DATA=false
-if [[ "$DATA_DIR" == "$INSTALL_DIR" ]]; then
+if is_same_or_child "$DATA_DIR" "$INSTALL_DIR"; then
     ALLOW_COLOCATED_DATA=true
 fi
 for path in "$DATA_DIR" "$STORAGE_ROOT" "$DB_PARENT"; do
     if paths_overlap "$INSTALL_DIR" "$path"; then
         [[ "$ALLOW_COLOCATED_DATA" == true ]] && is_same_or_child "$path" "$INSTALL_DIR" \
-            || die "程序目录与数据目录存在不安全重叠；请让 NODE_DATA_DIR 与 INSTALL_DIR 完全相同，或将数据目录移到安装目录之外：$INSTALL_DIR / $path"
+            || die "程序目录与数据目录存在不安全重叠；请将 NODE_DATA_DIR 设为 INSTALL_DIR 或其子目录，或使用完全不重叠的目录：$INSTALL_DIR / $path"
     fi
 done
 if paths_overlap "$INSTALL_DIR" "$NODE_INSTALL_ROOT"; then
