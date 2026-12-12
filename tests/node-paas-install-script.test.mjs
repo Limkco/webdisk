@@ -32,12 +32,14 @@ test('rootless PaaS installer creates a start command that honors the platform p
     const installDirectory = join(temporaryDirectory, 'home', 'webdisk');
     const homeDirectory = join(temporaryDirectory, 'home');
     const fakeBin = join(temporaryDirectory, 'fake-bin');
+    const inheritedTempDirectory = join(temporaryDirectory, 'platform-temp');
     const fixtureInstaller = join(sourceDirectory, 'scripts', 'install-paas.sh');
     await mkdir(join(sourceDirectory, 'src', 'node'), { recursive: true });
     await mkdir(join(sourceDirectory, 'public'), { recursive: true });
     await mkdir(join(sourceDirectory, 'scripts'), { recursive: true });
     await mkdir(fakeBin, { recursive: true });
     await mkdir(homeDirectory, { recursive: true });
+    await mkdir(inheritedTempDirectory, { recursive: true });
     await writeFile(join(sourceDirectory, 'package.json'), '{"name":"webdisk-test-fixture"}\n');
     await writeFile(join(sourceDirectory, 'src', 'node', 'server.js'), '// fixture\n');
     await writeFile(join(sourceDirectory, 'public', 'index.html'), '<h1>fixture</h1>\n');
@@ -68,6 +70,7 @@ test('rootless PaaS installer creates a start command that honors the platform p
         ...baseEnv,
         HOME: homeDirectory,
         PATH: `${fakeBin}:${process.env.PATH}`,
+        TMPDIR: inheritedTempDirectory,
         INSTALL_DIR: installDirectory,
         NODE_DATA_DIR: join(homeDirectory, 'persistent-data'),
         FAKE_NPM_FAIL_ONCE: '1'
@@ -89,7 +92,7 @@ test('rootless PaaS installer creates a start command that honors the platform p
     assert.ok(npmArgs.includes('--omit=dev'), npmArgs.join('\n'));
     const npmCacheOption = npmArgs.indexOf('--cache');
     assert.notEqual(npmCacheOption, -1, npmArgs.join('\n'));
-    assert.match(npmArgs[npmCacheOption + 1], /npm-cache-retry$/);
+    assert.match(npmArgs[npmCacheOption + 1], /^\/tmp\/webdisk-paas\.[^/]+\/npm-cache-retry$/);
     assert.ok(npmArgs.includes('--maxsockets=1'), npmArgs.join('\n'));
     assert.doesNotMatch(npmArgs[npmCacheOption + 1], /\/\.npm\//);
 
