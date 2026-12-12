@@ -59,7 +59,11 @@ if [[ -e "$INSTALL_DIR" ]]; then
 fi
 
 TMP_DIR="$(mktemp -d)"
-cleanup() { rm -rf -- "$TMP_DIR"; }
+NODE_STAGING_DIR=''
+cleanup() {
+    [[ -z "$NODE_STAGING_DIR" ]] || rm -rf -- "$NODE_STAGING_DIR"
+    rm -rf -- "$TMP_DIR"
+}
 trap cleanup EXIT
 
 SOURCE_DIR=''
@@ -79,6 +83,7 @@ if [[ -z "$SOURCE_DIR" ]]; then
         --output "$TMP_DIR/webdisk.tar.gz"
     mkdir -p "$TMP_DIR/source"
     tar -xzf "$TMP_DIR/webdisk.tar.gz" --strip-components=1 -C "$TMP_DIR/source"
+    rm -f -- "$TMP_DIR/webdisk.tar.gz"
     SOURCE_DIR="$TMP_DIR/source"
 fi
 [[ -f "$SOURCE_DIR/package.json" && -f "$SOURCE_DIR/src/node/server.js" ]] || die '源码不完整，缺少 Node.js 自托管服务。'
@@ -88,9 +93,17 @@ node_version_supported() {
         >/dev/null 2>&1
 }
 
+npm_version_supported() {
+    local version major
+    version="$("$1" --version 2>/dev/null)" || return 1
+    major="${version%%.*}"
+    [[ "$major" =~ ^[0-9]+$ ]] && (( major >= 7 ))
+}
+
 NODE_BIN="$(command -v node 2>/dev/null || true)"
 NPM_BIN="$(command -v npm 2>/dev/null || true)"
-if [[ -n "$NODE_BIN" && -n "$NPM_BIN" ]] && node_version_supported "$NODE_BIN"; then
+if [[ -n "$NODE_BIN" && -n "$NPM_BIN" ]] \
+    && node_version_supported "$NODE_BIN" && npm_version_supported "$NPM_BIN"; then
     NODE_VERSION="$("$NODE_BIN" -p 'process.versions.node')"
     log "使用 PaaS 提供的 Node.js $NODE_VERSION。"
 else
@@ -106,32 +119,73 @@ else
     command -v xz >/dev/null 2>&1 || die '当前 Node.js 版本低于 22.13，且系统没有 xz；请在 PaaS 面板选择 Node.js 22.13+ 运行时，或联系平台安装 xz。'
 
     log 'PaaS 未提供 Node.js 22.13+，正在安装用户目录中的 Node.js 22…'
-    curl --fail --silent --show-error --location --retry 3 \
+    if ! curl --fail --silent --show-error --location --retry 3 \
         'https://nodejs.org/dist/latest-v22.x/SHASUMS256.txt' \
-        --output "$TMP_DIR/SHASUMS256.txt"
+        --output "$TMP_DIR/SHASUMS256.txt"; then
+        die '无法下载 Node.js 校验清单；请检查网络连接和 PaaS 磁盘配额。'
+    fi
     NODE_ARCHIVE="$(awk -v arch="$NODE_ARCH" '$2 ~ ("^node-v22\\.[0-9]+\\.[0-9]+-linux-" arch "\\.tar\\.xz$") { print $2; exit }' "$TMP_DIR/SHASUMS256.txt")"
     [[ -n "$NODE_ARCHIVE" ]] || die "Node.js 官方清单中没有 linux-$NODE_ARCH 安装包。"
     NODE_SHA256="$(awk -v file="$NODE_ARCHIVE" '$2 == file { print $1; exit }' "$TMP_DIR/SHASUMS256.txt")"
     [[ "$NODE_SHA256" =~ ^[A-Fa-f0-9]{64}$ ]] || die "无法读取 $NODE_ARCHIVE 的 SHA-256 校验值。"
+    rm -f -- "$TMP_DIR/SHASUMS256.txt"
     NODE_VERSION="${NODE_ARCHIVE#node-v}"
     NODE_VERSION="${NODE_VERSION%%-linux-*}"
+    NODE_PREFIX="node-v${NODE_VERSION}-linux-${NODE_ARCH}"
     NODE_HOME="$NODE_INSTALL_ROOT/v${NODE_VERSION}-linux-${NODE_ARCH}"
     NODE_BIN="$NODE_HOME/bin/node"
-    NPM_BIN="$NODE_HOME/bin/npm"
+    BUNDLED_NPM_BIN="$NODE_HOME/bin/npm"
+    SYSTEM_NPM_BIN="$NPM_BIN"
+    if [[ -n "$SYSTEM_NPM_BIN" ]] && ! npm_version_supported "$SYSTEM_NPM_BIN"; then
+        SYSTEM_NPM_BIN=''
+    fi
 
-    if [[ ! -x "$NODE_BIN" || ! -x "$NPM_BIN" ]]; then
-        curl --fail --silent --show-error --location --retry 3 \
+    NEED_NODE_INSTALL=false
+    [[ -x "$NODE_BIN" ]] || NEED_NODE_INSTALL=true
+    if [[ -z "$SYSTEM_NPM_BIN" && ! -x "$BUNDLED_NPM_BIN" ]]; then
+        NEED_NODE_INSTALL=true
+    fi
+    if [[ "$NEED_NODE_INSTALL" == true ]]; then
+        [[ ! -e "$NODE_HOME" ]] || die "Node.js 目标路径已存在但不完整：$NODE_HOME"
+        if ! curl --fail --silent --show-error --location --retry 3 \
             "https://nodejs.org/dist/latest-v22.x/$NODE_ARCHIVE" \
-            --output "$TMP_DIR/$NODE_ARCHIVE"
+            --output "$TMP_DIR/$NODE_ARCHIVE"; then
+            die '无法下载 Node.js 安装包；请检查网络连接和 PaaS 磁盘配额。'
+        fi
         printf '%s  %s\n' "$NODE_SHA256" "$TMP_DIR/$NODE_ARCHIVE" | sha256sum --check --status \
             || die 'Node.js 安装包 SHA-256 校验失败。'
-        tar -xJf "$TMP_DIR/$NODE_ARCHIVE" -C "$TMP_DIR"
-        EXTRACTED_NODE="$TMP_DIR/node-v${NODE_VERSION}-linux-${NODE_ARCH}"
-        [[ -x "$EXTRACTED_NODE/bin/node" && -x "$EXTRACTED_NODE/bin/npm" ]] || die 'Node.js 安装包内容不完整。'
-        mkdir -p "$NODE_INSTALL_ROOT"
-        [[ ! -e "$NODE_HOME" ]] || die "Node.js 目标路径已存在但不完整：$NODE_HOME"
-        mv -- "$EXTRACTED_NODE" "$NODE_HOME"
+
+        mkdir -p "$NODE_INSTALL_ROOT" \
+            || die "无法创建 Node.js 运行时目录：$NODE_INSTALL_ROOT；请检查 PaaS 磁盘配额。"
+        NODE_STAGING_DIR="$(mktemp -d "$NODE_INSTALL_ROOT/.webdisk-node-install.XXXXXX")" \
+            || die "无法创建 Node.js 临时目录：$NODE_INSTALL_ROOT；请检查 PaaS 磁盘配额。"
+        if [[ -n "$SYSTEM_NPM_BIN" ]]; then
+            if ! tar -xJf "$TMP_DIR/$NODE_ARCHIVE" -C "$NODE_STAGING_DIR" --strip-components=1 \
+                "$NODE_PREFIX/bin/node"; then
+                die 'Node.js 精简运行时解压失败；请检查 PaaS 磁盘配额，或在面板选择 Node.js 22.13+。'
+            fi
+        else
+            if ! tar -xJf "$TMP_DIR/$NODE_ARCHIVE" -C "$NODE_STAGING_DIR" --strip-components=1 \
+                "$NODE_PREFIX/bin/node" "$NODE_PREFIX/bin/npm" "$NODE_PREFIX/lib/node_modules/npm"; then
+                die 'Node.js 精简运行时解压失败；请检查 PaaS 磁盘配额，或在面板选择 Node.js 22.13+。'
+            fi
+        fi
+        [[ -x "$NODE_STAGING_DIR/bin/node" ]] || die 'Node.js 安装包中缺少运行时可执行文件。'
+        if [[ -z "$SYSTEM_NPM_BIN" ]]; then
+            [[ -x "$NODE_STAGING_DIR/bin/npm" ]] || die 'Node.js 安装包中缺少 npm。'
+        fi
+        rm -f -- "$TMP_DIR/$NODE_ARCHIVE"
+        mv -- "$NODE_STAGING_DIR" "$NODE_HOME"
+        NODE_STAGING_DIR=''
     fi
+
+    NODE_BIN="$NODE_HOME/bin/node"
+    if [[ -n "$SYSTEM_NPM_BIN" ]]; then
+        NPM_BIN="$SYSTEM_NPM_BIN"
+    else
+        NPM_BIN="$BUNDLED_NPM_BIN"
+    fi
+    [[ -x "$NPM_BIN" ]] || die '找不到可执行的 npm；请在 PaaS 面板选择 Node.js 22.13+ 运行时。'
     [[ "$("$NODE_BIN" -p 'process.versions.node')" == "$NODE_VERSION" ]] || die 'Node.js 版本校验失败。'
 fi
 

@@ -30,7 +30,7 @@ sudo env PORT=8181 INSTALL_DIR=/srv/webdisk NODE_DATA_DIR=/srv/webdisk-data \
 
 ### 无 root 的 PaaS / 容器部署（不需要 systemd）
 
-适用于没有 sudo/root 权限、也没有 systemd 的 Linux PaaS。**不要使用上面的 `install-node.sh` 或 `sudo`**；改用无 root 安装器。建议平台提供 Node.js 22.13+ 和 npm；若没有合适版本，脚本会尝试把 Node.js 22 安装到当前用户目录。安装器需要 `tar` 和 `realpath`；远程下载安装源码需要 `curl`，如果还要下载 Node.js，则另外需要 `xz`、`sha256sum` 和 `awk`。远程脚本从 GitHub 获取源码，Node.js 回退安装从 Node.js 官方站点下载，npm 安装依赖时需要访问 npm registry。仅支持 glibc Linux（Alpine/musl 不适用）。
+适用于没有 sudo/root 权限、也没有 systemd 的 Linux PaaS。**不要使用上面的 `install-node.sh` 或 `sudo`**；改用无 root 安装器。建议平台提供 Node.js 22.13+ 和 npm 7+；若没有合适版本，脚本会尝试把 Node.js 22 安装到当前用户目录，且只解压运行时及必要的 npm 文件，不会展开大型开发头文件。Node 可执行文件仍会占用一定空间；如果 PaaS 配额较紧，请优先在平台面板选择 Node.js 22.13+ 运行时。安装器需要 `tar` 和 `realpath`；远程下载安装源码需要 `curl`，如果还要下载 Node.js，则另外需要 `xz`、`sha256sum` 和 `awk`。远程脚本从 GitHub 获取源码，Node.js 回退安装从 Node.js 官方站点下载，npm 安装依赖时需要访问 npm registry。仅支持 glibc Linux（Alpine/musl 不适用）。
 
 已克隆仓库时运行：
 
