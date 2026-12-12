@@ -28,33 +28,65 @@ paths_overlap() { is_same_or_child "$1" "$2" || is_same_or_child "$2" "$1"; }
 
 CUSTOM_DB_PATH="${NODE_DB_PATH:-}"
 CUSTOM_STORAGE_ROOT="${NODE_STORAGE_ROOT:-}"
-INSTALL_DIR="$(normalize_path "${INSTALL_DIR:-$HOME/webdisk}" "$HOME")"
-DATA_DIR="$(normalize_path "${NODE_DATA_DIR:-${DATA_DIR:-$HOME/.local/share/webdisk}}" "$HOME")"
+INSTALL_DIR_ALLOW_NONEMPTY="${INSTALL_DIR_ALLOW_NONEMPTY:-false}"
+[[ "$INSTALL_DIR_ALLOW_NONEMPTY" == true || "$INSTALL_DIR_ALLOW_NONEMPTY" == false ]] \
+    || die 'INSTALL_DIR_ALLOW_NONEMPTY 只能设为 true 或 false。'
+CURRENT_DIR="$(pwd -P)" || die '无法读取当前工作目录。'
+INSTALL_DIR="$(normalize_path "${INSTALL_DIR:-$CURRENT_DIR}" "$HOME")"
+DATA_DIR="$(normalize_path "${NODE_DATA_DIR:-${DATA_DIR:-$INSTALL_DIR}}" "$HOME")"
 STORAGE_ROOT="$(normalize_path "${NODE_STORAGE_ROOT:-$DATA_DIR/storage}" "$DATA_DIR")"
 DB_PATH="$(normalize_path "${NODE_DB_PATH:-$DATA_DIR/webdisk.sqlite}" "$DATA_DIR")"
 DB_PARENT="$(dirname -- "$DB_PATH")"
 ASSETS_DIR="$(normalize_path "${NODE_ASSETS_DIR:-$INSTALL_DIR/public}" "$INSTALL_DIR")"
-NODE_INSTALL_ROOT="$(normalize_path "${NODE_INSTALL_ROOT:-$HOME/.local/opt/webdisk-node}" "$HOME")"
-for path in "$DATA_DIR" "$STORAGE_ROOT" "$DB_PARENT" "$NODE_INSTALL_ROOT"; do
-    paths_overlap "$INSTALL_DIR" "$path" && die "程序目录不能与数据或 Node.js 运行时目录重叠：$INSTALL_DIR / $path"
-done
+DEFAULT_NODE_INSTALL_ROOT="$(normalize_path "$HOME/.local/opt/webdisk-node" "$HOME")"
+NODE_INSTALL_ROOT="$(normalize_path "${NODE_INSTALL_ROOT:-$DEFAULT_NODE_INSTALL_ROOT}" "$HOME")"
+ALLOW_COLOCATED_DATA=false
+if [[ "$DATA_DIR" == "$INSTALL_DIR" ]]; then
+    ALLOW_COLOCATED_DATA=true
+fi
 for path in "$DATA_DIR" "$STORAGE_ROOT" "$DB_PARENT"; do
-    paths_overlap "$NODE_INSTALL_ROOT" "$path" && die "Node.js 运行时目录不能与数据目录重叠：$NODE_INSTALL_ROOT / $path"
+    if paths_overlap "$INSTALL_DIR" "$path"; then
+        [[ "$ALLOW_COLOCATED_DATA" == true ]] && is_same_or_child "$path" "$INSTALL_DIR" \
+            || die "程序目录与数据目录存在不安全重叠；请让 NODE_DATA_DIR 与 INSTALL_DIR 完全相同，或将数据目录移到安装目录之外：$INSTALL_DIR / $path"
+    fi
+done
+if paths_overlap "$INSTALL_DIR" "$NODE_INSTALL_ROOT"; then
+    [[ "$NODE_INSTALL_ROOT" == "$DEFAULT_NODE_INSTALL_ROOT" \
+        && "$NODE_INSTALL_ROOT" != "$INSTALL_DIR" ]] \
+        && is_same_or_child "$NODE_INSTALL_ROOT" "$INSTALL_DIR" \
+        || die "Node.js 运行时目录不能是程序目录本身或其父目录；仅允许默认运行时目录作为程序目录的子目录：$INSTALL_DIR / $NODE_INSTALL_ROOT"
+fi
+if paths_overlap "$NODE_INSTALL_ROOT" "$DATA_DIR"; then
+    [[ "$DATA_DIR" == "$INSTALL_DIR" \
+        && "$NODE_INSTALL_ROOT" == "$DEFAULT_NODE_INSTALL_ROOT" \
+        && "$NODE_INSTALL_ROOT" != "$INSTALL_DIR" ]] \
+        && is_same_or_child "$NODE_INSTALL_ROOT" "$INSTALL_DIR" \
+        || die "Node.js 运行时目录不能与数据目录重叠：$NODE_INSTALL_ROOT / $DATA_DIR"
+fi
+for path in "$STORAGE_ROOT" "$DB_PATH"; do
+    paths_overlap "$NODE_INSTALL_ROOT" "$path" \
+        && die "Node.js 运行时目录不能与存储或数据库路径重叠：$NODE_INSTALL_ROOT / $path"
 done
 [[ ! -L "$DB_PATH" && ( ! -e "$DB_PATH" || -f "$DB_PATH" ) ]] \
     || die "NODE_DB_PATH 必须是普通文件，不能是目录或符号链接：$DB_PATH"
 
 INSTALL_DIR_HAS_APP=false
+INSTALL_DIR_OVERLAY=false
 if [[ -e "$INSTALL_DIR" ]]; then
     [[ -d "$INSTALL_DIR" ]] || die "安装路径已存在且不是目录：$INSTALL_DIR"
     shopt -s nullglob dotglob
     existing_entries=("$INSTALL_DIR"/*)
     if ((${#existing_entries[@]} > 0)); then
-        if [[ ! -f "$INSTALL_DIR/package.json" || ! -f "$INSTALL_DIR/src/node/server.js" || ! -d "$INSTALL_DIR/public" ]]; then
-            die "$INSTALL_DIR 非空且不是 Webdisk 源码；请使用其他 INSTALL_DIR。"
+        if [[ -f "$INSTALL_DIR/package.json" && -f "$INSTALL_DIR/src/node/server.js" && -d "$INSTALL_DIR/public" ]]; then
+            INSTALL_DIR_HAS_APP=true
+            INSTALL_DIR_OVERLAY=false
+            log "复用已有 Webdisk 源码：$INSTALL_DIR"
+        elif [[ "$INSTALL_DIR_ALLOW_NONEMPTY" == true ]]; then
+            INSTALL_DIR_OVERLAY=true
+            log "将在非空目录中安全合并 Webdisk 文件（不会覆盖现有文件）：$INSTALL_DIR"
+        else
+            die "$INSTALL_DIR 非空且不是 Webdisk 源码；若确认要保留现有内容并合并安装，请显式设置 INSTALL_DIR_ALLOW_NONEMPTY=true。"
         fi
-        INSTALL_DIR_HAS_APP=true
-        log "复用已有 Webdisk 源码：$INSTALL_DIR"
     fi
 fi
 
@@ -87,6 +119,16 @@ else
         if [[ -f "$CANDIDATE_SOURCE/package.json" && -f "$CANDIDATE_SOURCE/src/node/server.js" ]]; then
             SOURCE_DIR="$CANDIDATE_SOURCE"
         fi
+    fi
+    if [[ -z "$SOURCE_DIR" && "$INSTALL_DIR_OVERLAY" == true ]]; then
+        for CANDIDATE_SOURCE in "$HOME/webdisk" "$INSTALL_DIR/webdisk"; do
+            [[ -d "$CANDIDATE_SOURCE" && "$CANDIDATE_SOURCE" != "$INSTALL_DIR" ]] || continue
+            if [[ -f "$CANDIDATE_SOURCE/package.json" && -f "$CANDIDATE_SOURCE/src/node/server.js" && -d "$CANDIDATE_SOURCE/public" ]]; then
+                SOURCE_DIR="$CANDIDATE_SOURCE"
+                log "复用现有源码目录：$SOURCE_DIR"
+                break
+            fi
+        done
     fi
     if [[ -z "$SOURCE_DIR" ]]; then
         command -v curl >/dev/null 2>&1 || die '缺少 curl。'
@@ -203,12 +245,53 @@ else
     [[ "$("$NODE_BIN" -p 'process.versions.node')" == "$NODE_VERSION" ]] || die 'Node.js 版本校验失败。'
 fi
 
+check_overlay_conflicts() {
+    command -v find >/dev/null 2>&1 || die '合并安装到非空目录需要 find；请改用空目录或联系平台安装 find。'
+    local reserved_path
+    for reserved_path in node_modules package-lock.json npm-shrinkwrap.json start-webdisk.sh; do
+        [[ ! -e "$INSTALL_DIR/$reserved_path" && ! -L "$INSTALL_DIR/$reserved_path" ]] \
+            || die "目标目录已有安装器需要管理的路径；为保护现有内容，已停止且不会覆盖：$INSTALL_DIR/$reserved_path"
+    done
+    local source_file relative destination parent
+    while IFS= read -r -d '' source_file; do
+        relative="${source_file#"$SOURCE_DIR"/}"
+        destination="$INSTALL_DIR/$relative"
+        [[ ! -e "$destination" && ! -L "$destination" ]] \
+            || die "目标目录已有同名文件；为保护现有内容，已停止且不会覆盖：$destination"
+        parent="$(dirname -- "$destination")"
+        while [[ "$parent" != "$INSTALL_DIR" ]]; do
+            [[ "$parent" == "$INSTALL_DIR/"* ]] || break
+            [[ ! -e "$parent" || -d "$parent" ]] \
+                || die "目标路径的父级不是目录；为保护现有内容，已停止：$parent"
+            parent="$(dirname -- "$parent")"
+        done
+    done < <(
+        find "$SOURCE_DIR" \
+            \( -name .git -o -name node_modules -o -name data -o -name .wrangler \
+                -o -name coverage -o -name dist -o -name out -o -name tests \
+                -o -name start-webdisk.sh \) -prune -o \
+            \( -type f -o -type l \) -print0
+    )
+}
+
+if [[ "$INSTALL_DIR_HAS_APP" == false && "$INSTALL_DIR_OVERLAY" == true ]]; then
+    check_overlay_conflicts
+fi
 mkdir -p "$INSTALL_DIR" "$DATA_DIR" "$STORAGE_ROOT" "$DB_PARENT"
 if [[ "$INSTALL_DIR_HAS_APP" == false ]]; then
-    tar -C "$SOURCE_DIR" \
-        --exclude='.git' --exclude='node_modules' --exclude='data' --exclude='.wrangler' \
-        --exclude='coverage' --exclude='dist' --exclude='out' \
-        -cf - . | tar -C "$INSTALL_DIR" -xf -
+    if [[ "$INSTALL_DIR_OVERLAY" == true ]]; then
+        tar -C "$SOURCE_DIR" \
+            --exclude='.git' --exclude='node_modules' --exclude='data' --exclude='.wrangler' \
+            --exclude='coverage' --exclude='dist' --exclude='out' --exclude='tests' \
+            --exclude='start-webdisk.sh' -cf - . \
+            | tar --keep-old-files -C "$INSTALL_DIR" -xf -
+    else
+        tar -C "$SOURCE_DIR" \
+            --exclude='.git' --exclude='node_modules' --exclude='data' --exclude='.wrangler' \
+            --exclude='coverage' --exclude='dist' --exclude='out' --exclude='tests' \
+            --exclude='start-webdisk.sh' -cf - . \
+            | tar -C "$INSTALL_DIR" -xf -
+    fi
 fi
 [[ -d "$ASSETS_DIR" ]] || die "静态资源目录不存在：$ASSETS_DIR"
 
@@ -264,6 +347,6 @@ chmod 0755 "$RUNNER"
 log '安装完成。'
 printf '\nPaaS 启动命令： %s\n' "$RUNNER"
 printf '请在平台设置此启动命令，并将 Web 服务端口绑定到平台提供的 PORT 环境变量。\n'
-printf '默认数据目录： %s\n' "$DATA_DIR"
-printf '如平台提供持久化磁盘，请将 NODE_DATA_DIR 设置为挂载路径，并确保当前用户可写。\n'
+printf '程序目录： %s\n数据目录： %s\n' "$INSTALL_DIR" "$DATA_DIR"
+printf '请确认数据目录位于持久化磁盘且当前用户可写；未持久化的数据可能在平台重建时丢失。\n'
 printf '首次启动后访问平台分配的 URL/setup 初始化管理员。\n'
