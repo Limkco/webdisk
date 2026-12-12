@@ -90,7 +90,16 @@ if [[ -e "$INSTALL_DIR" ]]; then
     fi
 fi
 
-TMP_DIR="$(mktemp -d)"
+TEMP_ROOT='/tmp'
+if [[ ! -d "$TEMP_ROOT" || ! -w "$TEMP_ROOT" ]]; then
+    TEMP_ROOT="${TMPDIR:-$HOME}"
+fi
+TEMP_ROOT="${TEMP_ROOT%/}"
+[[ -n "$TEMP_ROOT" ]] || TEMP_ROOT='/'
+export TMPDIR="$TEMP_ROOT"
+TMP_TEMPLATE="$TEMP_ROOT/webdisk-paas.XXXXXX"
+[[ "$TEMP_ROOT" != / ]] || TMP_TEMPLATE='/webdisk-paas.XXXXXX'
+TMP_DIR="$(mktemp -d "$TMP_TEMPLATE")" || die "无法在临时目录中创建安装工作区：$TEMP_ROOT"
 NODE_STAGING_DIR=''
 remove_tree() {
     local path="$1" attempt
@@ -315,7 +324,7 @@ for attempt in 1 2; do
     fi
 done
 [[ "$NPM_INSTALL_SUCCEEDED" == true ]] \
-    || die 'npm 生产依赖安装失败；请确认磁盘配额可用，并确保没有其他安装进程同时修改此安装目录。'
+    || die 'npm 生产依赖安装失败；若日志含 errno -122，通常是账户/目录配额限制（df 显示的是文件系统总空间），请检查 PaaS 配额。'
 remove_tree "$NPM_CACHE_DIR" || log "警告：npm 临时缓存未能完全清理：$NPM_CACHE_DIR"
 
 RUNNER="$INSTALL_DIR/start-webdisk.sh"
