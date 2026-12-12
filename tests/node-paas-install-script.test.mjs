@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,6 +17,11 @@ async function makeExecutable(path, content) {
 test('rootless PaaS installer creates a start command that honors the platform port and persistent data directory', async t => {
     const syntax = spawnSync('bash', ['-n', installerPath], { encoding: 'utf8' });
     assert.equal(syntax.status, 0, syntax.stderr || syntax.stdout);
+    const installerSource = await readFile(installerPath, 'utf8');
+    assert.match(installerSource, /\$NODE_PREFIX\/bin\/node/);
+    assert.match(installerSource, /\$NODE_PREFIX\/lib\/node_modules\/npm/);
+    assert.doesNotMatch(installerSource, /\$NODE_PREFIX\/include/,
+        'the fallback must not unpack large SDK headers and other unneeded Node files');
 
     const temporaryDirectory = await mkdtemp(join(tmpdir(), 'webdisk-paas-installer-'));
     t.after(() => rm(temporaryDirectory, { recursive: true, force: true }));
@@ -45,7 +51,11 @@ test('rootless PaaS installer creates a start command that honors the platform p
         'if [[ "${1:-}" == -p ]]; then printf "22.13.0\\n"; exit 0; fi',
         "printf 'HOST=%s\\nPORT=%s\\nNODE_DATA_DIR=%s\\nNODE_DB_PATH=%s\\nNODE_STORAGE_ROOT=%s\\nNODE_ASSETS_DIR=%s\\n' \"${HOST-}\" \"${PORT-}\" \"${NODE_DATA_DIR-}\" \"${NODE_DB_PATH-}\" \"${NODE_STORAGE_ROOT-}\" \"${NODE_ASSETS_DIR-}\" > \"$HOME/runner-env\""
     ].join('\n') + '\n');
-    await makeExecutable(join(fakeBin, 'npm'), '#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "$HOME/npm-args"\n');
+    await makeExecutable(join(fakeBin, 'npm'), [
+        '#!/usr/bin/env bash',
+        'if [[ "${1:-}" == "--version" ]]; then printf "10.9.0\\n"; exit 0; fi',
+        'printf "%s\\n" "$@" > "$HOME/npm-args"'
+    ].join('\n') + '\n');
 
     const baseEnv = { ...process.env };
     for (const name of ['HOST', 'PORT', 'NODE_DB_PATH', 'NODE_STORAGE_ROOT', 'NODE_ASSETS_DIR']) delete baseEnv[name];
@@ -81,6 +91,165 @@ test('rootless PaaS installer creates a start command that honors the platform p
     assert.ok(capturedLines.includes('NODE_DB_PATH=/mnt/persistent/webdisk/webdisk.sqlite'), capturedEnvironment);
     assert.ok(capturedLines.includes('NODE_STORAGE_ROOT=/mnt/persistent/webdisk/storage'), capturedEnvironment);
     assert.ok(capturedLines.includes(`NODE_ASSETS_DIR=${join(installDirectory, 'public')}`), capturedEnvironment);
+});
+
+test('rootless PaaS Node fallback only extracts runtime and npm and reports quota failures', async t => {
+    const temporaryDirectory = await mkdtemp(join(tmpdir(), 'webdisk-paas-node-fallback-'));
+    t.after(() => rm(temporaryDirectory, { recursive: true, force: true }));
+
+    const sourceDirectory = join(temporaryDirectory, 'source');
+    const homeDirectory = join(temporaryDirectory, 'home');
+    const fakeBin = join(temporaryDirectory, 'fake-bin');
+    const fixtureInstaller = join(sourceDirectory, 'scripts', 'install-paas.sh');
+    const archiveName = 'node-v22.24.0-linux-x64.tar.xz';
+    const archivePath = join(temporaryDirectory, archiveName);
+    const archiveHash = createHash('sha256').update('small fake Node archive').digest('hex');
+    await mkdir(join(sourceDirectory, 'src', 'node'), { recursive: true });
+    await mkdir(join(sourceDirectory, 'public'), { recursive: true });
+    await mkdir(join(sourceDirectory, 'scripts'), { recursive: true });
+    await mkdir(homeDirectory, { recursive: true });
+    await mkdir(fakeBin, { recursive: true });
+    await writeFile(join(sourceDirectory, 'package.json'), '{"name":"webdisk-test-fixture"}\n');
+    await writeFile(join(sourceDirectory, 'src', 'node', 'server.js'), '// fixture\n');
+    await writeFile(join(sourceDirectory, 'public', 'index.html'), '<h1>fixture</h1>\n');
+    await writeFile(fixtureInstaller, await readFile(installerPath, 'utf8'));
+    await writeFile(archivePath, 'small fake Node archive');
+
+    const realTar = spawnSync('bash', ['-c', 'command -v tar'], { encoding: 'utf8' });
+    assert.equal(realTar.status, 0, 'host is missing tar');
+
+    await makeExecutable(join(fakeBin, 'id'), '#!/bin/sh\nprintf "1000\\n"\n');
+    await makeExecutable(join(fakeBin, 'uname'), [
+        '#!/bin/sh',
+        'case "$1" in -s) printf "Linux\\n" ;; -m) printf "x86_64\\n" ;; esac'
+    ].join('\n') + '\n');
+    await makeExecutable(join(fakeBin, 'node'), [
+        '#!/usr/bin/env bash',
+        'if [[ "${1:-}" == "-e" ]]; then exit 1; fi',
+        'if [[ "${1:-}" == "-p" ]]; then printf "22.12.0\\n"; exit 0; fi',
+        'exit 0'
+    ].join('\n') + '\n');
+    await makeExecutable(join(fakeBin, 'npm'), [
+        '#!/usr/bin/env bash',
+        'if [[ "${1:-}" == "--version" ]]; then printf "%s\\n" "${FAKE_SYSTEM_NPM_VERSION:-6.14.0}"; exit 0; fi',
+        'printf "%s\\n" "$@" > "$HOME/system-npm-args"'
+    ].join('\n') + '\n');
+    await makeExecutable(join(fakeBin, 'xz'), '#!/bin/sh\nexit 0\n');
+    await makeExecutable(join(fakeBin, 'curl'), [
+        '#!/usr/bin/env bash',
+        'set -Eeuo pipefail',
+        "url=''",
+        "output=''",
+        'while (($#)); do',
+        '    case "$1" in',
+        '        --output) output="$2"; shift 2 ;;',
+        '        http://*|https://*) url="$1"; shift ;;',
+        '        *) shift ;;',
+        '    esac',
+        'done',
+        '[[ -n "$output" ]] || exit 90',
+        'if [[ "$url" == */SHASUMS256.txt ]]; then',
+        '    printf "%s  %s\\n" "$FAKE_NODE_ARCHIVE_HASH" "$FAKE_NODE_ARCHIVE_NAME" > "$output"',
+        'elif [[ "$url" == */"$FAKE_NODE_ARCHIVE_NAME" ]]; then',
+        '    cp -- "$FAKE_NODE_ARCHIVE_PATH" "$output"',
+        'else',
+        '    printf "unexpected URL: %s\\n" "$url" >&2',
+        '    exit 91',
+        'fi'
+    ].join('\n') + '\n');
+    await makeExecutable(join(fakeBin, 'tar'), [
+        '#!/usr/bin/env bash',
+        'set -Eeuo pipefail',
+        'if [[ "${1:-}" != "-xJf" ]]; then exec "$REAL_TAR" "$@"; fi',
+        'printf "%s\\n" "$@" > "$HOME/node-tar-args"',
+        '[[ "${FAKE_TAR_FAIL:-false}" != true ]] || exit 42',
+        "target=''",
+        'requested=()',
+        'while (($#)); do',
+        '    case "$1" in',
+        '        -xJf) shift 2 ;;',
+        '        -C) target="$2"; shift 2 ;;',
+        '        --strip-components=1) shift ;;',
+        '        *) requested+=("$1"); shift ;;',
+        '    esac',
+        'done',
+        'node_requested=false',
+        'npm_requested=false',
+        'npm_package_requested=false',
+        'for member in "${requested[@]}"; do',
+        '    case "$member" in',
+        '        node-v22.24.0-linux-x64/bin/node) node_requested=true ;;',
+        '        node-v22.24.0-linux-x64/bin/npm) npm_requested=true ;;',
+        '        node-v22.24.0-linux-x64/lib/node_modules/npm) npm_package_requested=true ;;',
+        '        *) printf "unexpected Node archive member: %s\\n" "$member" >&2; exit 43 ;;',
+        '    esac',
+        'done',
+        '[[ "$node_requested" == true && "$npm_requested" == "$npm_package_requested" ]] || exit 44',
+        'mkdir -p "$target/bin"',
+        'cat > "$target/bin/node" <<\'NODE\'',
+        '#!/usr/bin/env bash',
+        'if [[ "${1:-}" == "-p" ]]; then printf "22.24.0\\n"; exit 0; fi',
+        'exit 0',
+        'NODE',
+        'chmod 0755 "$target/bin/node"',
+        'if [[ "$npm_requested" == true ]]; then',
+        '    mkdir -p "$target/lib/node_modules/npm/bin"',
+        '    cat > "$target/lib/node_modules/npm/bin/npm-cli.js" <<\'NPM\'',
+        '#!/usr/bin/env bash',
+        'if [[ "${1:-}" == "--version" ]]; then printf "10.9.2\\n"; exit 0; fi',
+        'mapfile -t archive_args < "$HOME/node-tar-args"',
+        '[[ ! -e "${archive_args[1]}" ]] || { printf "archive retained during npm install\\n" >&2; exit 96; }',
+        'printf "%s\\n" "$@" > "$HOME/bundled-npm-args"',
+        'NPM',
+        '    chmod 0755 "$target/lib/node_modules/npm/bin/npm-cli.js"',
+        '    ln -s ../lib/node_modules/npm/bin/npm-cli.js "$target/bin/npm"',
+        'fi'
+    ].join('\n') + '\n');
+
+    const baseEnv = { ...process.env };
+    for (const name of ['HOST', 'PORT', 'INSTALL_DIR', 'NODE_DATA_DIR', 'NODE_DB_PATH', 'NODE_STORAGE_ROOT', 'NODE_ASSETS_DIR', 'NODE_INSTALL_ROOT']) {
+        delete baseEnv[name];
+    }
+    const commonEnv = {
+        ...baseEnv,
+        HOME: homeDirectory,
+        PATH: `${fakeBin}:${process.env.PATH}`,
+        INSTALL_DIR: join(homeDirectory, 'webdisk'),
+        NODE_DATA_DIR: join(homeDirectory, 'persistent-data'),
+        REAL_TAR: realTar.stdout.trim(),
+        FAKE_NODE_ARCHIVE_NAME: archiveName,
+        FAKE_NODE_ARCHIVE_PATH: archivePath,
+        FAKE_NODE_ARCHIVE_HASH: archiveHash
+    };
+
+    const installation = spawnSync('bash', [fixtureInstaller], { encoding: 'utf8', env: commonEnv });
+    assert.equal(installation.status, 0, installation.stderr || installation.stdout);
+    const extractedMembers = await readFile(join(homeDirectory, 'node-tar-args'), 'utf8');
+    assert.match(extractedMembers, /node-v22\.24\.0-linux-x64\/bin\/node/);
+    assert.match(extractedMembers, /node-v22\.24\.0-linux-x64\/bin\/npm/);
+    assert.match(extractedMembers, /node-v22\.24\.0-linux-x64\/lib\/node_modules\/npm/);
+    assert.doesNotMatch(extractedMembers, /node-v22\.24\.0-linux-x64\/include/);
+    assert.match(await readFile(join(homeDirectory, 'bundled-npm-args'), 'utf8'), /--omit=dev/);
+
+    const nodeInstallRoot = join(homeDirectory, '.local', 'opt', 'webdisk-node');
+    await rm(join(homeDirectory, 'webdisk'), { recursive: true, force: true });
+    await rm(nodeInstallRoot, { recursive: true, force: true });
+    const failedInstallation = spawnSync('bash', [fixtureInstaller], {
+        encoding: 'utf8',
+        env: { ...commonEnv, FAKE_TAR_FAIL: 'true' }
+    });
+    assert.notEqual(failedInstallation.status, 0, failedInstallation.stdout);
+    assert.match(failedInstallation.stderr, /精简运行时解压失败；请检查 PaaS 磁盘配额/);
+
+    const modernNpmInstallation = spawnSync('bash', [fixtureInstaller], {
+        encoding: 'utf8',
+        env: { ...commonEnv, FAKE_SYSTEM_NPM_VERSION: '10.9.0' }
+    });
+    assert.equal(modernNpmInstallation.status, 0, modernNpmInstallation.stderr || modernNpmInstallation.stdout);
+    const nodeOnlyMembers = await readFile(join(homeDirectory, 'node-tar-args'), 'utf8');
+    assert.match(nodeOnlyMembers, /node-v22\.24\.0-linux-x64\/bin\/node/);
+    assert.doesNotMatch(nodeOnlyMembers, /node-v22\.24\.0-linux-x64\/(?:bin\/npm|lib\/node_modules\/npm|include)/);
+    assert.match(await readFile(join(homeDirectory, 'system-npm-args'), 'utf8'), /--omit=dev/);
 });
 
 test('rootless PaaS installer explains how to proceed when Node is too old and xz is missing', async t => {
