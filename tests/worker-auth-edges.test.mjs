@@ -45,11 +45,19 @@ test('expired and disabled auth tokens are deleted and get route-appropriate res
         'INSERT INTO auth_tokens (user_id, token, expires_at, created_at, user_agent, ip) VALUES (?, ?, ?, ?, ?, ?)',
         [userId, 'logout-session', Date.now() + 60_000, Date.now(), 'test', '127.0.0.1']
     );
-    const logout = await app.request('/logout', { headers: { Cookie: 'remember_me=logout-session' }, redirect: 'manual' });
+    const getLogout = await app.request('/logout', { headers: { Cookie: 'remember_me=logout-session' }, redirect: 'manual' });
+    assert.equal(getLogout.status, 302);
+    assert.equal(getLogout.headers.get('location'), '/login');
+    assert.equal(app.d1.query('SELECT COUNT(*) AS n FROM auth_tokens WHERE token = ?', ['logout-session'])[0].n, 1,
+        'a cross-site GET must not revoke an authenticated session');
+
+    const logout = await app.request('/logout', {
+        method: 'POST', headers: { Cookie: 'remember_me=logout-session' }, redirect: 'manual'
+    });
     assert.equal(logout.status, 302);
     assert.equal(logout.headers.get('location'), '/login');
     assert.equal(app.d1.query('SELECT COUNT(*) AS n FROM auth_tokens WHERE token = ?', ['logout-session'])[0].n, 0);
-    const emptyLogout = await app.anonymous('/logout', { redirect: 'manual' });
+    const emptyLogout = await app.anonymous('/logout', { method: 'POST', redirect: 'manual' });
     assert.equal(emptyLogout.status, 302);
     assert.equal(emptyLogout.headers.get('location'), '/login');
     assert.match(emptyLogout.headers.get('set-cookie') || '', /remember_me=.*Max-Age=0/i);

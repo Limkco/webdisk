@@ -78,7 +78,7 @@ test('Node Pages assets binding serves clean HTML URLs, ranges, and rejects trav
 test('Node HTTP server starts the Worker app with persistent SQLite and serves setup', { skip: !supportsNodeSqlite }, async t => {
     const directory = await makeTempDirectory(t);
     const application = await createNodeServer({
-        env: { SESSION_SECRET: 'test-only-node-session-secret', NODE_DATA_DIR: directory },
+        env: { SESSION_SECRET: 'test-only-node-session-secret', NODE_DATA_DIR: directory, NODE_TRUST_PROXY: 'true' },
         host: '127.0.0.1',
         port: 0,
         assetsDirectory: join(process.cwd(), 'public'),
@@ -86,13 +86,14 @@ test('Node HTTP server starts the Worker app with persistent SQLite and serves s
     });
     t.after(() => application.close());
     const address = await application.listen();
-    const response = await fetch(`http://127.0.0.1:${address.port}/setup`);
+    const origin = `http://127.0.0.1:${address.port}`;
+    const response = await fetch(`${origin}/setup`);
     assert.equal(response.status, 200, await response.clone().text());
     assert.match(await response.text(), /创建管理员|管理员/);
 
-    const initialized = await fetch(`http://127.0.0.1:${address.port}/setup`, {
+    const initialized = await fetch(`${origin}/setup`, {
         method: 'POST',
-        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        headers: { Origin: origin, 'content-type': 'application/x-www-form-urlencoded' },
         body: new URLSearchParams({ password: 'NodeServer-Test-Password-123' })
     });
     assert.equal(initialized.status, 200, await initialized.clone().text());
@@ -100,15 +101,27 @@ test('Node HTTP server starts the Worker app with persistent SQLite and serves s
     assert.equal(application.env.DB.sqlite.prepare('SELECT name FROM sqlite_master WHERE type = ? AND name = ?')
         .get('table', 'users')?.name, 'users');
 
-    const login = await fetch(`http://127.0.0.1:${address.port}/login`, {
+    const login = await fetch(`${origin}/login`, {
         method: 'POST',
         redirect: 'manual',
-        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        headers: { Origin: origin, 'content-type': 'application/x-www-form-urlencoded' },
         body: new URLSearchParams({ username: 'admin', password: 'NodeServer-Test-Password-123' })
     });
     assert.equal(login.status, 302, await login.clone().text());
     const cookie = (login.headers.get('set-cookie') || '').split(';', 1)[0];
     assert.match(cookie, /^remember_me=/);
+
+    const forwardedOrigin = await fetch(`${origin}/api/file/save`, {
+        method: 'POST',
+        headers: {
+            Origin: 'https://pan.example.test',
+            'X-Forwarded-Host': 'pan.example.test',
+            'X-Forwarded-Proto': 'https',
+            'content-type': 'application/json'
+        },
+        body: '{}'
+    });
+    assert.equal(forwardedOrigin.status, 401, await forwardedOrigin.clone().text());
 
     const storageMode = await fetch(`http://127.0.0.1:${address.port}/api/admin/storage-mode`, {
         headers: { Cookie: cookie }
@@ -116,9 +129,9 @@ test('Node HTTP server starts the Worker app with persistent SQLite and serves s
     assert.equal(storageMode.status, 200, await storageMode.clone().text());
     assert.ok((await storageMode.json()).available.includes('local'), 'Node runtime advertises its local filesystem backend');
 
-    const added = await fetch(`http://127.0.0.1:${address.port}/api/admin/storages`, {
+    const added = await fetch(`${origin}/api/admin/storages`, {
         method: 'POST',
-        headers: { Cookie: cookie, 'content-type': 'application/json' },
+        headers: { Cookie: cookie, Origin: origin, 'content-type': 'application/json' },
         body: JSON.stringify({ type: 'local', name: 'Node local', config: { directory: 'node-tests' } })
     });
     assert.equal(added.status, 200, await added.clone().text());
@@ -134,9 +147,9 @@ test('Node HTTP server starts the Worker app with persistent SQLite and serves s
     assert.ok(listing.types.includes('local'));
     assert.ok(listing.storages.some(source => source.id === addedSource.id && source.type === 'local'));
 
-    const storageTest = await fetch(`http://127.0.0.1:${address.port}/api/admin/storage-test`, {
+    const storageTest = await fetch(`${origin}/api/admin/storage-test`, {
         method: 'POST',
-        headers: { Cookie: cookie, 'content-type': 'application/json' },
+        headers: { Cookie: cookie, Origin: origin, 'content-type': 'application/json' },
         body: JSON.stringify({ id: addedSource.id })
     });
     assert.equal(storageTest.status, 200, await storageTest.clone().text());
@@ -145,9 +158,9 @@ test('Node HTTP server starts the Worker app with persistent SQLite and serves s
         'connection test should initialize the chosen source subdirectory under NODE_STORAGE_ROOT');
 
     const passphrase = 'node-local-backup-test';
-    const backupSettings = await fetch(`http://127.0.0.1:${address.port}/api/admin/backups/settings`, {
+    const backupSettings = await fetch(`${origin}/api/admin/backups/settings`, {
         method: 'POST',
-        headers: { Cookie: cookie, 'content-type': 'application/json' },
+        headers: { Cookie: cookie, Origin: origin, 'content-type': 'application/json' },
         body: JSON.stringify({
             passphrase,
             enabled: false,
@@ -161,9 +174,9 @@ test('Node HTTP server starts the Worker app with persistent SQLite and serves s
     });
     assert.equal(backupSettings.status, 200, await backupSettings.clone().text());
 
-    const backupResponse = await fetch(`http://127.0.0.1:${address.port}/api/admin/backups/run`, {
+    const backupResponse = await fetch(`${origin}/api/admin/backups/run`, {
         method: 'POST',
-        headers: { Cookie: cookie, 'content-type': 'application/json' },
+        headers: { Cookie: cookie, Origin: origin, 'content-type': 'application/json' },
         body: '{}'
     });
     const backupResult = await backupResponse.json();

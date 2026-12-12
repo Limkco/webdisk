@@ -109,6 +109,8 @@ document.addEventListener('DOMContentLoaded', () => {
     const taskIcon = document.getElementById('taskIcon');
     const taskText = document.getElementById('taskText');
     const taskProgress = document.getElementById('taskProgress');
+    const taskCancelBtn = document.getElementById('taskCancelBtn');
+    let activePackDownload = null;
 
     const uploadModal = document.getElementById('uploadModal');
     const uploadForm = document.getElementById('uploadForm');
@@ -210,6 +212,10 @@ document.addEventListener('DOMContentLoaded', () => {
     // 1. 任务管理器
     const TaskManager = {
         timer: null,
+        setCancelable: (enabled) => {
+            if(taskStatusBar) taskStatusBar.classList.toggle('cancelable', !!enabled);
+            if(taskCancelBtn) taskCancelBtn.disabled = !enabled;
+        },
         show: (text, iconClass = 'fas fa-spinner') => {
             if (TaskManager.timer) clearTimeout(TaskManager.timer);
             if(taskStatusBar) taskStatusBar.classList.add('active');
@@ -241,6 +247,25 @@ document.addEventListener('DOMContentLoaded', () => {
             }, delay);
         }
     };
+
+    if (taskCancelBtn) {
+        taskCancelBtn.addEventListener('click', () => {
+            const operation = activePackDownload;
+            if (!operation || operation.cancelled) return;
+
+            operation.cancelled = true;
+            operation.controller.abort();
+            const worker = operation.zipStream && operation.zipStream._worker;
+            if (worker && typeof worker.error === 'function' && !worker.isFinished) {
+                worker.error(operation.cancelError);
+                // JSZip 的 Worker 可能正处于暂停状态；恢复它以便立即传播取消错误。
+                if (typeof worker.resume === 'function') worker.resume();
+            }
+
+            TaskManager.setCancelable(false);
+            TaskManager.update(0, '正在取消打包下载...');
+        });
+    }
 
     // 2. 冲突解决弹窗函数 (支持合并选项)
     let conflictMergeBtn = document.getElementById('conflictMergeBtn');
@@ -1173,6 +1198,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if(renameBtn) renameBtn.addEventListener('click', startRename);
 
     if(downloadBtn) downloadBtn.addEventListener('click', async () => {
+        if (activePackDownload) return;
         if (!hasUiPermission('storageRead')) return alert('当前账号没有存储源读取权限');
         if (selectedItems.size === 0) return;
 
@@ -1200,6 +1226,20 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
         }
 
+        const operation = {
+            controller: new AbortController(),
+            cancelled: false,
+            cancelError: new Error('打包下载已取消'),
+            zipStream: null
+        };
+        activePackDownload = operation;
+        TaskManager.setCancelable(true);
+
+        const isCancelled = () => operation.cancelled || operation.controller.signal.aborted;
+        const throwIfCancelled = () => {
+            if (isCancelled()) throw operation.cancelError;
+        };
+
         try {
             TaskManager.show('正在扫描文件结构与体积...', 'fas fa-search');
             const filesToZip = []; 
@@ -1207,6 +1247,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
             // 递归遍历文件与文件夹，同时累加预估体积
             async function traverse(targetId, targetType, currentPath, targetName) {
+                throwIfCancelled();
                 if (targetType === 'file') {
                     // 单个文件寻找对象信息
                     const matchedItem = items.find(i => String(i.message_id) === String(targetId));
@@ -1221,7 +1262,10 @@ document.addEventListener('DOMContentLoaded', () => {
                 } else {
                     const folderPath = currentPath + targetName + '/';
                     try {
-                        const res = await axios.get(`/api/folder/${targetId}?t=${Date.now()}`);
+                        const res = await axios.get(`/api/folder/${targetId}?t=${Date.now()}`, {
+                            signal: operation.controller.signal
+                        });
+                        throwIfCancelled();
                         const contents = res.data.contents;
                         
                         if (contents && contents.files) {
@@ -1241,18 +1285,21 @@ document.addEventListener('DOMContentLoaded', () => {
                             }
                         }
                     } catch (e) {
+                        if (isCancelled()) throw operation.cancelError;
                         console.error(`读取文件夹 [${targetName}] 失败:`, e);
                     }
                 }
             }
 
             for (const itemObj of selectedList) {
+                throwIfCancelled();
                 let targetId = itemObj.id;
                 if (itemObj.type === 'folder' && itemObj.item.encrypted_id) {
                     targetId = itemObj.item.encrypted_id;
                 }
                 await traverse(targetId, itemObj.type, '', itemObj.item.name || itemObj.item.fileName);
             }
+            throwIfCancelled();
 
             if (filesToZip.length === 0) {
                 TaskManager.error('无可下载文件(目标文件夹为空)');
@@ -1281,21 +1328,25 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
             }
 
+            throwIfCancelled();
+
             // 开始逐个下载文件流
             const zip = new JSZip();
-            let downloadedCount = 0;
             const total = filesToZip.length;
 
             for (let i = 0; i < total; i++) {
+                throwIfCancelled();
                 const fileInfo = filesToZip[i];
                 const fileNameOnly = fileInfo.path.split('/').pop();
                 TaskManager.show(`[${i + 1}/${total}] 准备下载: ${fileNameOnly}`, 'fas fa-download');
 
                 try {
-                    const response = await axios.get(`/download/proxy/${fileInfo.id}`, { 
+                    const response = await axios.get(`/download/proxy/${fileInfo.id}`, {
+                        signal: operation.controller.signal,
                         responseType: 'blob',
                         timeout: 300000, // 【防线二：设置 5 分钟超时兜底，防止远端连接永远挂死】
                         onDownloadProgress: (progressEvent) => {
+                            if (isCancelled()) return;
                             if (progressEvent.total) {
                                 const percentCompleted = Math.round((progressEvent.loaded * 100) / progressEvent.total);
                                 const loadedStr = formatSize(progressEvent.loaded);
@@ -1307,28 +1358,40 @@ document.addEventListener('DOMContentLoaded', () => {
                             }
                         }
                     });
+                    throwIfCancelled();
                     
                     zip.file(fileInfo.path, response.data);
-                    downloadedCount++;
 
                     // 【防线三：主动让渡主线程 50 毫秒，允许浏览器渲染 UI、排空 GC，防止标签页假死】
                     await new Promise(resolve => setTimeout(resolve, 50));
+                    throwIfCancelled();
 
                 } catch (e) {
+                    if (isCancelled()) throw operation.cancelError;
                     console.error(`下载文件 ${fileInfo.path} 失败:`, e);
                     zip.file(fileInfo.path + ".error.txt", "下载失败: " + (e.message || '网络错误'));
                 }
             }
 
             // 生成 ZIP 文件 (STORE 模式仅打包不压缩，极快且几乎不占 CPU)
+            throwIfCancelled();
             TaskManager.show('正在组装压缩包(请勿关闭网页)...', 'fas fa-cog fa-spin');
-            
-            const zipContent = await zip.generateAsync({ 
-                type: "blob",
-                compression: "STORE"
-            }, (metadata) => {
+
+            // 用 JSZip 的流式接口，使用户在组装阶段取消时也能终止后续生成并丢弃未完成内容。
+            if (typeof zip.generateInternalStream !== 'function') {
+                throw new Error('打包组件不支持可取消生成，请刷新页面后重试');
+            }
+            const zipStream = zip.generateInternalStream({
+                type: 'blob',
+                compression: 'STORE'
+            });
+            operation.zipStream = zipStream;
+            const zipContent = await zipStream.accumulate((metadata) => {
+                if (isCancelled()) return;
                 TaskManager.update(metadata.percent.toFixed(0), `组装中 ${metadata.percent.toFixed(0)}%`);
             });
+            operation.zipStream = null;
+            throwIfCancelled();
 
             // 触发保存
             const zipFilename = selectedList.length === 1 
@@ -1365,9 +1428,18 @@ document.addEventListener('DOMContentLoaded', () => {
             TaskManager.success('打包下载完成');
 
         } catch (error) {
+            if (isCancelled()) {
+                TaskManager.update(0, '打包下载已取消');
+                TaskManager.error('打包下载已取消');
+                return;
+            }
             console.error('打包过程发生异常:', error);
             TaskManager.error('打包失败: ' + error.message);
             alert(`打包下载失败: ${error.message}`);
+        } finally {
+            operation.zipStream = null;
+            TaskManager.setCancelable(false);
+            if (activePackDownload === operation) activePackDownload = null;
         }
     });
 
@@ -1485,7 +1557,14 @@ document.addEventListener('DOMContentLoaded', () => {
         } catch(e) { alert('搜索失败: ' + errorMessage(e)); }
     });
 
-    if(document.getElementById('logoutBtn')) document.getElementById('logoutBtn').addEventListener('click', () => window.location.href = '/logout');
+    if(document.getElementById('logoutBtn')) document.getElementById('logoutBtn').addEventListener('click', () => {
+        const form = document.createElement('form');
+        form.method = 'POST';
+        form.action = '/logout';
+        form.hidden = true;
+        document.body.appendChild(form);
+        form.submit();
+    });
     
     if(document.getElementById('multiSelectToggleBtn')) document.getElementById('multiSelectToggleBtn').addEventListener('click', () => {
         isMultiSelectMode = !isMultiSelectMode;
@@ -1588,7 +1667,7 @@ document.addEventListener('DOMContentLoaded', () => {
             let folders = res.data || [];
             renderFolderTree(folders);
         } catch (e) {
-            if(folderTree) folderTree.innerHTML = `<div style="color:red;padding:10px;">加载失败: ${e.message}</div>`;
+            if(folderTree) folderTree.innerHTML = `<div style="color:red;padding:10px;">加载失败: ${escapeHtml(e.message || '未知错误')}</div>`;
         }
     }
     function renderFolderTree(folders) {

@@ -1,4 +1,5 @@
 import { Hono } from 'hono';
+import { bodyLimit } from 'hono/body-limit';
 import { TrieRouter } from 'hono/router/trie-router';
 import bcrypt from './bcrypt-random.js';
 import {
@@ -37,6 +38,10 @@ import { USER_PERMISSION_DEFINITIONS, normalizeUserPermissions, hasUserPermissio
 import { DEPLOY_VERSION } from './version.js';
 
 const app = new Hono();
+const smallRequestBodyLimit = () => bodyLimit({
+    maxSize: 32 * 1024,
+    onError: (c) => c.text('请求内容过大', 413)
+});
 
 // =================================================================================
 // [配置] 部署版本控制
@@ -251,8 +256,26 @@ function resolveStorageForCleanup(row, config = {}, env = {}, fallback = null, s
     return resolveStorageForFile(resolvedRow, config, env || {}, fallback);
 }
 
+function safeSharedPreviewContentType(value) {
+    const contentType = typeof value === 'string' && value.trim() ? value.trim() : 'application/octet-stream';
+    const mediaType = contentType.split(';', 1)[0].trim().toLowerCase();
+    if (mediaType.startsWith('text/') || mediaType === 'application/xml' || mediaType.endsWith('+xml')
+        || mediaType.includes('javascript') || mediaType.includes('ecmascript')) {
+        return 'text/plain; charset=utf-8';
+    }
+    return contentType;
+}
+
 async function sendFile(c, file, options = {}) {
-    const { inline = false, storage = null, contentType = null, cacheControl = null, downloadName = null, userId = null } = options;
+    const {
+        inline = false,
+        storage = null,
+        contentType = null,
+        cacheControl = null,
+        downloadName = null,
+        userId = null,
+        safeSharePreview = false
+    } = options;
 
     const etag = fileEtag(file);
     const disposition = inline
@@ -260,9 +283,10 @@ async function sendFile(c, file, options = {}) {
         : `attachment; filename*=UTF-8''${encodeURIComponent(downloadName || file.fileName || 'download')}`;
     const type = contentType || file.mimetype || null;
     const fallbackType = 'application/octet-stream';
+    const previewSafeType = (value) => safeSharePreview ? safeSharedPreviewContentType(value) : (value || fallbackType);
 
     const baseHeaders = new Headers({
-        'Content-Type': type || fallbackType,
+        'Content-Type': previewSafeType(type),
         'Content-Disposition': disposition,
         'ETag': etag,
         'Accept-Ranges': 'bytes'
@@ -289,7 +313,7 @@ async function sendFile(c, file, options = {}) {
     });
 
     const h = new Headers(headers || {});
-    h.set('Content-Type', type || upstreamType || fallbackType);
+    h.set('Content-Type', previewSafeType(type || upstreamType || fallbackType));
     h.set('Content-Disposition', disposition);
     h.set('ETag', etag);
     if (!h.has('Accept-Ranges')) h.set('Accept-Ranges', 'bytes');
@@ -695,43 +719,38 @@ app.onError((err, c) => {
 // =================================================================================
 // 安全响应头 + 跨站请求防护
 // =================================================================================
-// 从 Origin / Host / X-Forwarded-Host 中提取主机名（忽略协议与端口）。
-// 只比较 .host 会在 Pages、自定义域名、反向代理等场景下误判同源请求。
-function normalizeHostname(value) {
-    if (!value || typeof value !== 'string') return '';
-    const first = value.split(',')[0].trim();
-    if (!first) return '';
+function parseHttpOrigin(value) {
+    if (typeof value !== 'string' || !value.trim()) return null;
     try {
-        const url = new URL(first.includes('://') ? first : `http://${first}`);
-        return url.hostname.toLowerCase();
+        const url = new URL(value);
+        if (!['http:', 'https:'].includes(url.protocol)
+            || url.origin === 'null'
+            || url.username || url.password
+            || url.pathname !== '/' || url.search || url.hash) return null;
+        return url.origin;
     } catch (e) {
-        return '';
+        return null;
     }
 }
 
 function isSameOriginRequest(c) {
-    const originHost = normalizeHostname(c.req.header('origin'));
-    const secFetchSite = (c.req.header('sec-fetch-site') || '').toLowerCase();
+    const requestUrl = new URL(c.req.url);
+    const hasOrigin = c.req.raw.headers.has('origin');
+    const origin = c.req.header('origin');
+    const secFetchSite = (c.req.header('sec-fetch-site') || '').trim().toLowerCase();
 
-    const requestHosts = new Set();
-    const urlHost = normalizeHostname(c.req.url);
-    if (urlHost) requestHosts.add(urlHost);
-
-    for (const raw of [c.req.header('host'), c.req.header('x-forwarded-host')]) {
-        const host = normalizeHostname(raw);
-        if (host) requestHosts.add(host);
+    if (hasOrigin) {
+        // Origin is an origin, not merely a hostname: scheme and non-default port are security
+        // boundaries. A malformed or explicit "null" origin must not fall back to metadata.
+        if (parseHttpOrigin(origin) !== requestUrl.origin) return false;
+        return !secFetchSite || secFetchSite === 'same-origin' || secFetchSite === 'none';
     }
 
-    // 主机名一致即视为同源（忽略端口；兼容自定义域名 / 反代改写）
-    if (originHost && requestHosts.has(originHost)) return true;
-
-    // 浏览器自动携带、页面脚本无法伪造的 Fetch Metadata
-    if (secFetchSite) {
-        return secFetchSite === 'same-origin' || secFetchSite === 'none';
-    }
-
-    // 没有 Origin 的写请求通常来自非浏览器客户端（curl/移动端），Cookie 仍受 SameSite 保护
-    return !originHost;
+    // Browsers generate Fetch Metadata; same-site is deliberately insufficient because sibling
+    // subdomains and different ports are still cross-origin. Missing both headers is rejected for
+    // cookie-authenticated APIs. The Basic-auth DAV protocol is kept usable by non-browser clients.
+    if (secFetchSite) return secFetchSite === 'same-origin' || secFetchSite === 'none';
+    return requestUrl.pathname === '/dav' || requestUrl.pathname.startsWith('/dav/');
 }
 
 // 预签名直传 / 直链：浏览器需要直接连接 S3 兼容后端。
@@ -771,14 +790,16 @@ app.use('*', async (c, next) => {
 
     // 在线预览（PDF 等）需要在同源 iframe 中展示：仅对预览路由放开同源嵌入，
     // 其余页面仍然禁止被任何站点嵌入。
-    const previewEmbed = /^\/(api\/file\/preview|share\/preview)\//.test(new URL(c.req.url).pathname);
+    const requestPath = new URL(c.req.url).pathname;
+    const sharePreview = /^\/share\/preview\//.test(requestPath);
+    const previewEmbed = /^\/(api\/file\/preview|share\/preview)\//.test(requestPath);
     headers.set('X-Frame-Options', previewEmbed ? 'SAMEORIGIN' : 'DENY');
     // initMiddleware 在本中间件之后执行，这里才能读到已加载的配置
     const connectSrc = `'self'${presignConnectSources(c.get('config'))}`;
     headers.set(
         'Content-Security-Policy',
         "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; " +
-        `script-src 'self'; connect-src ${connectSrc}; font-src 'self'; object-src 'none'; ` +
+        `script-src ${sharePreview ? "'none'" : "'self'"}; connect-src ${connectSrc}; font-src 'self'; object-src 'none'; ` +
         `base-uri 'none'; frame-ancestors ${previewEmbed ? "'self'" : "'none'"}; form-action 'self'`
     );
 });
@@ -1376,7 +1397,12 @@ app.post('/api/admin/backups/export', adminMiddleware, async (c) => {
     }
 });
 
-app.post('/api/admin/backups/restore-file', adminMiddleware, async (c) => {
+app.post('/api/admin/backups/restore-file', adminMiddleware, bodyLimit({
+    // The multipart boundary, headers, and the required `replace` field need a little room
+    // beyond the encrypted archive's own limit. Do not buffer an unbounded upload in parseBody().
+    maxSize: BACKUP_LIMITS.maxEnvelopeBytes + 64 * 1024,
+    onError: (c) => c.json({ success: false, message: '备份文件超过安全大小上限' }, 413)
+}), async (c) => {
     try {
         const body = await c.req.parseBody();
         const file = body.backupFile || body.file;
@@ -1620,7 +1646,7 @@ app.get('/api/public/share/:token', async (c) => {
     });
 });
 
-app.post('/api/public/share/:token/auth', async (c) => {
+app.post('/api/public/share/:token/auth', smallRequestBodyLimit(), async (c) => {
     const token = c.req.param('token');
     const db = c.get('db');
 
@@ -1705,7 +1731,12 @@ async function handleShareFile(c, { countDownload }) {
         }
         return await sendFile(c, file, { userId: item.user_id });
     }
-    return await sendFile(c, file, { inline: true, userId: item.user_id, cacheControl: 'private, max-age=300' });
+    return await sendFile(c, file, {
+        inline: true,
+        userId: item.user_id,
+        cacheControl: 'private, max-age=300',
+        safeSharePreview: true
+    });
 }
 
 // 在线预览（不扣减下载次数）
@@ -2100,7 +2131,7 @@ function twoFactorPage(challenge, error = '') {
 </html>`;
 }
 
-app.post('/login', async (c) => {
+app.post('/login', smallRequestBodyLimit(), async (c) => {
     const db = c.get('db');
 
     if (!rateLimit(`login:${clientIp(c)}`, 10, 15 * 60 * 1000)) {
@@ -2141,7 +2172,7 @@ app.post('/login', async (c) => {
     return c.redirect('/');
 });
 
-app.post('/login/2fa', async (c) => {
+app.post('/login/2fa', smallRequestBodyLimit(), async (c) => {
     const db = c.get('db');
 
     if (!rateLimit(`login2fa:${clientIp(c)}`, 10, 15 * 60 * 1000)) {
@@ -2195,7 +2226,7 @@ app.post('/login/2fa', async (c) => {
     return c.redirect('/');
 });
 
-app.post('/register', async (c) => {
+app.post('/register', smallRequestBodyLimit(), async (c) => {
     // 默认关闭匿名注册（与 /register 页面的提示一致）。
     // 优先级：管理面板开关（KV config.allowRegistration）> 环境变量 ALLOW_REGISTRATION。
     // 面板开关可以在线切换、立即生效；默认值是 false，即关闭。
@@ -2260,7 +2291,9 @@ app.post('/register', async (c) => {
     }
 });
 
-app.get('/logout', async (c) => {
+app.get('/logout', c => c.redirect('/login'));
+
+app.post('/logout', async (c) => {
     const token = getCookie(c, 'remember_me');
     if (token) await data.deleteAuthToken(c.get('db'), token);
     deleteCookie(c, 'remember_me');
@@ -2631,9 +2664,15 @@ app.post('/api/file/save', async (c) => {
     }
 });
 
-app.post('/upload', async (c) => {
+const MAX_UPLOAD_REQUEST_BYTES = 96 * 1024 * 1024; // 95 MiB file payload plus multipart overhead
+app.post('/upload', async (c, next) => {
     const denied = requireUserPermission(c, 'write');
     if (denied) return denied;
+    await next();
+}, bodyLimit({
+    maxSize: MAX_UPLOAD_REQUEST_BYTES,
+    onError: (c) => c.json({ success: false, message: '单次上传请求不能超过 95 MB，请分批上传' }, 413)
+}), async (c) => {
     const db = c.get('db');
     let storage = c.get('storage');
     const user = c.get('user'); const config = c.get('config');

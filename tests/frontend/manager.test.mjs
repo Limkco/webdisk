@@ -197,6 +197,8 @@ test('manager.js：第二梯队功能的页面交互', async (t) => {
         click(document.getElementById('downloadBtn'));
         await tick(20);
         assert.ok(calls.some(c => c[0] === 'GET' && c[1] === '/api/file/presign/f2'));
+        assert.equal(document.getElementById('taskStatusBar').classList.contains('cancelable'), false,
+            '单文件直链下载不显示仅用于打包任务的取消按钮');
     });
 
     await t.test('分享弹窗：下载次数上限与二维码', async () => {
@@ -275,6 +277,29 @@ test('manager.js：第二梯队功能的页面交互', async (t) => {
     });
 
     assert.deepEqual(errors, [], '不应有任何脚本错误');
+});
+
+test('manager.js：登出按钮通过 POST 表单提交', async () => {
+    const { window, document, errors } = boot('manager.html', { url: 'http://localhost/view/root' });
+    stubAxios(window, {
+        'GET /api/folder/root': { data: { contents: { folders: [], files: [] }, path: [{ id: 1, name: '/', encrypted_id: 'root' }] } },
+        'GET /api/user/quota': { data: { used: 0, max: 1024 } },
+        'GET /api/user/me': { data: { id: 1, username: 'tester', isAdmin: true } }
+    }, []);
+    const submissions = [];
+    window.HTMLFormElement.prototype.submit = function () {
+        submissions.push({ method: this.method, action: this.getAttribute('action'), hidden: this.hidden });
+    };
+
+    await tick(100);
+    window.eval(readPublic('manager.js'));
+    document.dispatchEvent(new window.Event('DOMContentLoaded'));
+    await tick(30);
+    document.getElementById('logoutBtn').click();
+
+    assert.deepEqual(submissions, [{ method: 'post', action: '/logout', hidden: true }]);
+    assert.deepEqual(errors, []);
+    window.close();
 });
 
 test('manager.js：全局挂载入口和挂载内容都可使用目录密码控制', async () => {
@@ -621,9 +646,205 @@ test('manager.js：右键菜单按实际尺寸限制在视口内', async () => {
 
 test('manager.js：打包下载使用 STORE（只打一层包），不再 DEFLATE', async () => {
     const managerSource = readPublic('manager.js');
-    assert.match(managerSource, /compression:\s*"STORE"/, 'manager.js 的 JSZip 应使用 STORE');
-    assert.ok(!/compression:\s*"DEFLATE"/.test(managerSource), 'manager.js 不应再出现 DEFLATE');
+    assert.match(managerSource, /compression:\s*['"]STORE['"]/, 'manager.js 的 JSZip 应使用 STORE');
+    assert.ok(!/compression:\s*['"]DEFLATE['"]/.test(managerSource), 'manager.js 不应再出现 DEFLATE');
 
     assert.throws(() => readPublic('file-operations.js'),
         /ENOENT/, '未接线的分叉模块 file-operations.js 应已删除');
+});
+
+async function waitForCondition(predicate, message, timeoutMs = 1500) {
+    const startedAt = Date.now();
+    while (!predicate()) {
+        if (Date.now() - startedAt >= timeoutMs) throw new Error(message);
+        await tick(10);
+    }
+}
+
+async function bootZipDownloadFixture({ ZipClass, proxyRoutes }) {
+    const { window, document, errors } = boot('manager.html', { url: 'http://localhost/view/root' });
+    const calls = [];
+    const alerts = [];
+    const saved = [];
+    const files = [
+        { message_id: 'f1', name: 'first.txt', fileName: 'first.txt', type: 'file', size: 4, mimetype: 'text/plain' },
+        { message_id: 'f2', name: 'second.txt', fileName: 'second.txt', type: 'file', size: 5, mimetype: 'text/plain' }
+    ];
+    const routes = {
+        'GET /api/folder/root': { data: {
+            contents: { folders: [], files },
+            path: [{ id: 1, name: '/', encrypted_id: 'root' }]
+        } },
+        'GET /api/user/quota': { data: { used: 0, max: 1024 } },
+        'GET /api/user/me': { data: { id: 1, username: 'tester', isAdmin: true } },
+        ...proxyRoutes
+    };
+    stubAxios(window, routes, calls);
+    window.JSZip = ZipClass;
+    window.confirm = () => true;
+    window.alert = (message) => alerts.push(message);
+    window.saveAs = (...args) => saved.push(args);
+
+    await tick(100);
+    window.eval(readPublic('manager.js'));
+    document.dispatchEvent(new window.Event('DOMContentLoaded'));
+    await tick(30);
+
+    const items = [...document.querySelectorAll('#itemGrid .grid-item')];
+    assert.equal(items.length, 2);
+    items[0].dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    items[1].dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true }));
+
+    return { window, document, errors, calls, alerts, saved };
+}
+
+test('manager.js：打包下载取消会中止当前请求且不再请求或保存 ZIP', async () => {
+    let requestConfig = null;
+    let zipGenerationStarted = false;
+    let zipFiles = 0;
+    class FakeZip {
+        file() { zipFiles++; }
+        generateInternalStream() { zipGenerationStarted = true; throw new Error('should not generate'); }
+    }
+    const { window, document, errors, calls, alerts, saved } = await bootZipDownloadFixture({
+        ZipClass: FakeZip,
+        proxyRoutes: {
+            'GET /download/proxy/f1': (_url, config) => new Promise((resolve, reject) => {
+                requestConfig = config;
+                config.signal.addEventListener('abort', () => {
+                    reject(Object.assign(new Error('canceled'), { name: 'CanceledError', code: 'ERR_CANCELED' }));
+                }, { once: true });
+            }),
+            'GET /download/proxy/f2': { data: new Blob(['second']) }
+        }
+    });
+
+    const taskBar = document.getElementById('taskStatusBar');
+    const cancelButton = document.getElementById('taskCancelBtn');
+    assert.equal(taskBar.classList.contains('cancelable'), false, '未打包下载时取消按钮不应显示');
+    document.getElementById('downloadBtn').click();
+    await waitForCondition(() => requestConfig, '第一个文件下载请求没有启动');
+    assert.equal(taskBar.classList.contains('cancelable'), true, '打包期间应显示取消按钮');
+    cancelButton.click();
+    await tick(30);
+
+    assert.equal(requestConfig.signal.aborted, true, '取消操作应中止当前 Axios 请求');
+    assert.deepEqual(calls.filter(call => call[0] === 'GET' && call[1].startsWith('/download/proxy/'))
+        .map(call => call[1]), ['/download/proxy/f1'], '取消后不得再发起后续文件请求');
+    assert.equal(zipFiles, 0, '取消的响应不得写入压缩包');
+    assert.equal(zipGenerationStarted, false, '取消后不得进入 ZIP 生成阶段');
+    assert.equal(saved.length, 0, '取消后不得保存 ZIP');
+    assert.equal(alerts.length, 0, '主动取消不应弹出失败告警');
+    assert.equal(taskBar.classList.contains('cancelable'), false, '取消后按钮应隐藏');
+    assert.deepEqual(errors, []);
+});
+
+test('manager.js：ZIP 组装期间取消会停止生成且不保存未完成压缩包', async () => {
+    let generationStarted = false;
+    let generationCancelled = false;
+    let rejectGeneration;
+    let generationTimer;
+    const zipFiles = [];
+    class FakeZip {
+        file(path) { zipFiles.push(path); }
+        generateInternalStream() {
+            const worker = {
+                isFinished: false,
+                error(error) {
+                    if (worker.isFinished) return;
+                    worker.isFinished = true;
+                    generationCancelled = true;
+                    if (generationTimer) window.clearTimeout(generationTimer);
+                    rejectGeneration(error);
+                }
+            };
+            return {
+                _worker: worker,
+                accumulate(onUpdate) {
+                    generationStarted = true;
+                    return new Promise((resolve, reject) => {
+                        rejectGeneration = reject;
+                        generationTimer = window.setTimeout(() => {
+                            if (worker.isFinished) return;
+                            onUpdate({ percent: 100 });
+                            worker.isFinished = true;
+                            resolve(new window.Blob(['complete zip']));
+                        }, 250);
+                    });
+                }
+            };
+        }
+    }
+
+    const { window, document, errors, calls, alerts, saved } = await bootZipDownloadFixture({
+        ZipClass: FakeZip,
+        proxyRoutes: {
+            'GET /download/proxy/f1': { data: new Blob(['first']) },
+            'GET /download/proxy/f2': { data: new Blob(['second']) }
+        }
+    });
+    document.getElementById('downloadBtn').click();
+    await waitForCondition(() => generationStarted, 'ZIP 生成阶段没有启动');
+    const taskBar = document.getElementById('taskStatusBar');
+    assert.equal(taskBar.classList.contains('cancelable'), true, 'ZIP 生成阶段仍应允许取消');
+    document.getElementById('taskCancelBtn').click();
+    await tick(30);
+
+    assert.equal(generationCancelled, true, '取消按钮应中止 JSZip 流');
+    assert.deepEqual(calls.filter(call => call[0] === 'GET' && call[1].startsWith('/download/proxy/'))
+        .map(call => call[1]), ['/download/proxy/f1', '/download/proxy/f2']);
+    assert.deepEqual(zipFiles, ['first.txt', 'second.txt']);
+    assert.equal(saved.length, 0, '部分生成的 ZIP 不得保存');
+    assert.equal(alerts.length, 0, '主动取消不应弹出失败告警');
+    assert.equal(taskBar.classList.contains('cancelable'), false);
+    assert.deepEqual(errors, []);
+});
+
+test('vendored JSZip：取消内部生成流会拒绝并清理未完成的 ZIP', async () => {
+    const { window } = boot('manager.html');
+    // jsdom 没有浏览器原生 setImmediate；JSZip 的 worker 用它调度生成步骤。
+    window.setImmediate = globalThis.setImmediate;
+    window.clearImmediate = globalThis.clearImmediate;
+    window.eval(readPublic('vendor/jszip.min.js'));
+
+    const zip = new window.JSZip();
+    zip.file('large.txt', 'x'.repeat(4 * 1024 * 1024));
+    const stream = zip.generateInternalStream({ type: 'blob', compression: 'STORE' });
+    const generation = stream.accumulate(() => {});
+    const worker = stream._worker;
+    worker.error(new Error('test cancellation'));
+    if (typeof worker.resume === 'function') worker.resume();
+
+    await assert.rejects(generation, /test cancellation/);
+    window.close();
+});
+
+test('manager.js：移动目录加载错误按文本转义', async () => {
+    const { window, document, errors } = boot('manager.html', { url: 'http://localhost/view/root' });
+    const payload = '<img src=x onerror=window.__folderTreeXss=1>';
+    stubAxios(window, {
+        'GET /api/folder/root': { data: {
+            contents: { folders: [], files: [{ message_id: 'f1', name: 'source.txt', fileName: 'source.txt', type: 'file', size: 1 }] },
+            path: [{ id: 1, name: '/', encrypted_id: 'root' }]
+        } },
+        'GET /api/user/quota': { data: { used: 0, max: 1024 } },
+        'GET /api/user/me': { data: { isAdmin: false, permissions: { storageRead: true, move: true } } },
+        'GET /api/folders': () => { throw new Error(payload); }
+    }, []);
+
+    await tick(100);
+    window.eval(readPublic('manager.js'));
+    document.dispatchEvent(new window.Event('DOMContentLoaded'));
+    await tick(30);
+
+    const source = document.querySelector('#itemGrid .grid-item[data-id="file:f1"]');
+    source.dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    document.getElementById('moveBtn').click();
+    await tick(30);
+
+    const tree = document.getElementById('folderTree');
+    assert.equal(tree.querySelector('img'), null, '错误消息不能创建活动 HTML 元素');
+    assert.match(tree.textContent, /<img src=x onerror=window\.__folderTreeXss=1>/);
+    assert.equal(window.__folderTreeXss, undefined);
+    assert.deepEqual(errors, []);
 });

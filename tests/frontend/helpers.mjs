@@ -50,16 +50,16 @@ export function boot(htmlFile, { url = 'http://localhost/' } = {}) {
     return { window, document: window.document, inline: [...inline, ...localScripts], errors };
 }
 
-// 假 axios：routes 的键为 "GET /path"（不含查询串），值可以是响应对象或 (url) => 响应对象
+// 假 axios：routes 的键为 "GET /path"（不含查询串），值可为响应对象或 (url, config) => 响应对象；GET 会传入 Axios config。
 export function stubAxios(window, routes, calls) {
-    const lookup = (method, url) => {
+    const lookup = (method, url, config) => {
         const key = `${method} ${url.split('?')[0]}`;
         if (!(key in routes)) throw new Error(`unexpected ${method} ${url}`);
         const value = routes[key];
-        return typeof value === 'function' ? value(url) : value;
+        return typeof value === 'function' ? value(url, config) : value;
     };
     window.axios = {
-        get: async (url) => { calls.push(['GET', url]); return lookup('GET', url); },
+        get: async (url, config) => { calls.push(['GET', url]); return lookup('GET', url, config); },
         post: async (url, body) => { calls.push(['POST', url, body]); return lookup('POST', url); },
         delete: async (url) => { calls.push(['DELETE', url]); return lookup('DELETE', url); }
     };

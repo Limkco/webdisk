@@ -331,7 +331,11 @@ export async function createTestApp({ config = {}, env = {}, users = null } = {}
     const request = (path, init = {}) => {
         invalidateConfigCache(); // 配置有 15 秒进程内缓存，测试里每次强制重新加载
         const headers = new Headers(init.headers || {});
+        const method = String(init.method || 'GET').toUpperCase();
         if (!headers.has('cookie')) headers.set('cookie', 'remember_me=test-token');
+        if (!['GET', 'HEAD', 'OPTIONS'].includes(method) && !headers.has('origin')) {
+            headers.set('origin', new URL(`http://localhost${path}`).origin);
+        }
         return worker.fetch(new Request(`http://localhost${path}`, { ...init, headers }), fullEnv, ctx);
     };
 
@@ -339,7 +343,11 @@ export async function createTestApp({ config = {}, env = {}, users = null } = {}
     const anonymous = (path, init = {}) => {
         invalidateConfigCache();
         const headers = new Headers(init.headers || {});
+        const method = String(init.method || 'GET').toUpperCase();
         if (!headers.has('cookie')) headers.set('cookie', '');
+        if (!['GET', 'HEAD', 'OPTIONS'].includes(method) && !headers.has('origin')) {
+            headers.set('origin', new URL(`http://localhost${path}`).origin);
+        }
         return worker.fetch(new Request(`http://localhost${path}`, { ...init, headers }), fullEnv, ctx);
     };
 

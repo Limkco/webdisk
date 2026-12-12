@@ -44,7 +44,8 @@ function toFetchRequest(incoming, fallbackHost, trustProxy) {
     }
 
     // Never trust client-supplied Cloudflare headers in a self-hosted process. When
-    // a trusted reverse proxy is configured, it must overwrite X-Forwarded-For.
+    // a trusted reverse proxy is configured, it must overwrite X-Forwarded-For,
+    // X-Forwarded-Host, and X-Forwarded-Proto.
     headers.delete('cf-connecting-ip');
     if (!trustProxy) headers.delete('x-forwarded-for');
     if (!trustProxy || !headers.has('x-forwarded-for')) {
@@ -54,7 +55,10 @@ function toFetchRequest(incoming, fallbackHost, trustProxy) {
     const requestedProto = trustProxy ? String(incoming.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() : '';
     const forwardedProto = requestedProto === 'http' || requestedProto === 'https' ? requestedProto : '';
     const protocol = forwardedProto || (incoming.socket.encrypted ? 'https' : 'http');
-    const authority = incoming.headers.host || fallbackHost;
+    const forwardedHost = trustProxy
+        ? String(incoming.headers['x-forwarded-host'] || '').split(',')[0].trim()
+        : '';
+    const authority = forwardedHost || incoming.headers.host || fallbackHost;
     const url = new URL(incoming.url || '/', `${protocol}://${authority}`);
     const method = String(incoming.method || 'GET').toUpperCase();
     const hasBody = method !== 'GET' && method !== 'HEAD';

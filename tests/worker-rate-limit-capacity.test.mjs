@@ -14,7 +14,7 @@ test('rate-limit bucket cleanup evicts expired keys after the map exceeds its ca
 
     const request = (ip) => worker.fetch(new Request('https://webdisk.example/api/public/share/missing/auth', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': ip },
+        headers: { Origin: 'https://webdisk.example', 'Content-Type': 'application/json', 'X-Forwarded-For': ip },
         body: '{'
     }), app.env, ctx);
 

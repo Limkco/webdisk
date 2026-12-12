@@ -298,3 +298,50 @@ test('纯文本文件分享链接直接返回原文（便于订阅客户端等�
     assert.equal(missing.status, 200);
     assert.match(missing.headers.get('content-type') || '', /text\/html/);
 });
+
+test('公开分享预览将活动内容作为纯文本返回并禁用脚本', async (t) => {
+    const { app, fileId } = await setup(t);
+    const script = "document.documentElement.dataset.pwned = 'yes';";
+    await app.upload([{ name: 'payload.js', content: script, type: 'text/javascript' }]);
+    const jsShare = await createShare(app, { itemType: 'file', itemId: fileId('payload.js') });
+
+    const contents = [
+        {
+            name: 'landing.html',
+            type: 'text/html',
+            content: `<script src="/share/preview/${jsShare.token}"></script>`
+        },
+        {
+            name: 'vector.svg',
+            type: 'image/svg+xml',
+            content: '<svg xmlns="http://www.w3.org/2000/svg"><script>document.documentElement.dataset.pwned="yes"</script></svg>'
+        },
+        {
+            name: 'document.xhtml',
+            type: 'application/xhtml+xml',
+            content: '<html xmlns="http://www.w3.org/1999/xhtml"><script>document.documentElement.dataset.pwned="yes"</script></html>'
+        },
+        {
+            name: 'document.xml',
+            type: 'application/xml',
+            content: '<?xml version="1.0"?><root>plain XML</root>'
+        }
+    ];
+    await app.upload(contents);
+
+    for (const { name, content } of contents) {
+        const share = await createShare(app, { itemType: 'file', itemId: fileId(name) });
+        const preview = await app.anonymous(`/share/preview/${share.token}`);
+        assert.equal(preview.status, 200, `${name} remains previewable as content`);
+        assert.match(preview.headers.get('content-type') || '', /^text\/plain(?:;|$)/i, `${name} must not be served with an active MIME type`);
+        assert.equal(preview.headers.get('content-disposition'), 'inline');
+        assert.equal(preview.headers.get('x-content-type-options'), 'nosniff');
+        assert.match(preview.headers.get('content-security-policy') || '', /script-src 'none';/);
+        assert.equal(await preview.text(), content);
+    }
+
+    const jsDownload = await app.anonymous(`/share/download/${jsShare.token}`);
+    assert.equal(jsDownload.status, 200);
+    assert.match(jsDownload.headers.get('content-type') || '', /^text\/javascript/i);
+    assert.match(jsDownload.headers.get('content-disposition') || '', /^attachment;/i);
+});

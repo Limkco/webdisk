@@ -273,18 +273,35 @@ body.auth-page {
 /* --- 悬浮任务栏 --- */
 .task-status-bar {
     position: fixed; bottom: 60px; right: 20px;
-    background: #333; color: #fff; padding: 12px 25px;
+    box-sizing: border-box; max-width: calc(100vw - 40px);
+    background: #333; color: #fff; padding: 12px 20px;
     border-radius: 50px; box-shadow: 0 4px 15px rgba(0,0,0,0.3);
-    display: flex; align-items: center; gap: 15px;
+    display: flex; align-items: center; gap: 12px;
     transform: translateY(150px); transition: transform 0.3s cubic-bezier(0.175, 0.885, 0.32, 1.275);
     z-index: 2000;
 }
 .task-status-bar.active { transform: translateY(0); }
-.task-info { display: flex; align-items: center; gap: 10px; font-size: 0.9rem; white-space: nowrap; }
+.task-info { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1 1 auto; font-size: 0.9rem; white-space: nowrap; }
+#taskText { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .spinning { animation: spin 1s linear infinite; }
 @keyframes spin { 100% { transform: rotate(360deg); } }
-.mini-progress-track { width: 80px; height: 4px; background: #555; border-radius: 2px; overflow: hidden; }
+.mini-progress-track { width: 80px; height: 4px; flex: 0 0 80px; background: #555; border-radius: 3px; overflow: hidden; }
 .mini-progress-fill { height: 100%; background: var(--primary-color); transition: width 0.2s; }
+.task-cancel-btn {
+    display: none; width: 24px; height: 24px; flex: 0 0 24px;
+    align-items: center; justify-content: center; padding: 0;
+    border: 0; border-radius: 50%; background: #dc3545; color: #fff;
+    cursor: pointer; line-height: 1; font-size: 12px;
+}
+.task-status-bar.cancelable .task-cancel-btn { display: inline-flex; }
+.task-cancel-btn:hover { background: #bd2130; }
+.task-cancel-btn:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+.task-cancel-btn:disabled { opacity: 0.7; cursor: wait; }
+@media (max-width: 520px) {
+    .task-status-bar { right: 10px; max-width: calc(100vw - 20px); padding: 10px 14px; gap: 8px; }
+    .task-info { gap: 7px; }
+    .mini-progress-track { width: 56px; flex-basis: 56px; }
+}
 
 /* --- 右键菜单 --- */
 .context-menu {
