@@ -3263,8 +3263,8 @@ export async function reconcileStorage(db, storage, userId, storageType, {
                 const info = await storage.head(file.file_id);
                 return info ? null : file;
             } catch (e) {
-                // 网络/权限错误不能当作“对象丢失”，否则会误报
-                return { ...file, error: e.message };
+                // 网络/权限错误不能当作“对象丢失”，否则会误报；即使异常没有 message 也保留错误状态。
+                return { ...file, error: typeof e?.message === 'string' && e.message ? e.message : '对象状态检查失败' };
             }
         }));
         for (const row of results) if (row) missing.push(row);
@@ -3326,6 +3326,75 @@ export async function reconcileStorage(db, storage, userId, storageType, {
         orphans,
         orphanScan
     };
+}
+
+export async function removeMissingFileRecords(db, storage, missing, userId, storageType, { storageId = null, config = {} } = {}) {
+    const scope = storageReferenceScope(storageType, storageId, config);
+    const referenceFilter = storageReferencePredicate(storageType, scope);
+    const uniqueCandidates = new Map();
+    for (const item of Array.isArray(missing) ? missing : []) {
+        if (!item || item.error != null || typeof item.messageId !== 'string' || !item.messageId
+            || typeof item.fileId !== 'string' || !item.fileId) continue;
+        uniqueCandidates.set(JSON.stringify([item.messageId, item.fileId]), {
+            messageId: item.messageId,
+            fileId: item.fileId
+        });
+    }
+    const candidates = [...uniqueCandidates.values()].slice(0, 20000);
+    let removed = 0;
+    let skipped = 0;
+
+    for (let offset = 0; offset < candidates.length; offset += 10) {
+        const batch = candidates.slice(offset, offset + 10);
+        const checked = await Promise.all(batch.map(async candidate => {
+            const row = await db.get(
+                `SELECT CAST(message_id AS TEXT) AS message_id, file_id FROM files
+                 WHERE CAST(message_id AS TEXT) = ? AND user_id = ? AND file_id = ?
+                   AND ${referenceFilter.sql}
+                 LIMIT 1`,
+                [candidate.messageId, userId, candidate.fileId, ...referenceFilter.params]
+            );
+            if (!row) return { status: 'changed' };
+            try {
+                const info = await storage.head(row.file_id);
+                return info ? { status: 'present' } : { status: 'missing', candidate };
+            } catch (error) {
+                return { status: 'error' };
+            }
+        }));
+
+        const confirmed = checked.filter(item => item.status === 'missing').map(item => item.candidate);
+        skipped += checked.length - confirmed.length;
+        if (confirmed.length === 0) continue;
+
+        const pairPredicate = confirmed.map(() => '(CAST(message_id AS TEXT) = ? AND file_id = ?)').join(' OR ');
+        const pairParams = confirmed.flatMap(item => [item.messageId, item.fileId]);
+        const matchingFiles = `SELECT CAST(message_id AS TEXT) FROM files
+            WHERE user_id = ? AND (${pairPredicate}) AND ${referenceFilter.sql}`;
+        const statements = [
+            {
+                sql: `DELETE FROM shares WHERE item_type = 'file' AND user_id = ?
+                      AND item_id IN (${matchingFiles})`,
+                params: [userId, userId, ...pairParams, ...referenceFilter.params]
+            },
+            {
+                sql: `DELETE FROM file_versions WHERE user_id = ?
+                      AND CAST(message_id AS TEXT) IN (${matchingFiles})
+                      AND ${referenceFilter.sql}`,
+                params: [userId, userId, ...pairParams, ...referenceFilter.params, ...referenceFilter.params]
+            },
+            {
+                sql: `DELETE FROM files WHERE user_id = ? AND (${pairPredicate}) AND ${referenceFilter.sql}`,
+                params: [userId, ...pairParams, ...referenceFilter.params]
+            }
+        ];
+        const results = await db.runBatch(statements);
+        const removedInBatch = Number(results?.[2]?.meta?.changes) || 0;
+        removed += removedInBatch;
+        skipped += confirmed.length - removedInBatch;
+    }
+
+    return { removed, skipped };
 }
 
 export async function removeOrphanObjects(storage, orphans, userId) {

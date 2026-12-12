@@ -204,6 +204,9 @@ test('download, HEAD, connectivity test, and COPY preserve status and useful hea
     withFetch(t, async () => makeResponse(404));
     assert.equal(await missingHead.head('missing'), null);
     await assert.rejects(defaults.download('missing'), /Download Failed: 404/);
+    const deniedHead = createDav();
+    withFetch(t, async () => makeResponse(403));
+    await assert.rejects(deniedHead.head('protected'), /WebDAV HEAD failed: 403/);
     await assert.rejects(defaults.copy('file', '../target'), /复制路径无效/);
     const copyFailure = createDav();
     withFetch(t, async (_url, options) => options.method === 'PROPFIND' ? makeResponse(207) : makeResponse(500));

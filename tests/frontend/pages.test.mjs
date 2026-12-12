@@ -220,7 +220,8 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
         } },
         'GET /api/admin/audit': { data: { logs: [{ id: 1, username: 'admin', action: 'login', target: null, detail: null, ip: '1.1.1.1', created_at: 1700000000000 }] } },
         'POST /api/admin/storage-test': { data: { success: true, message: 'WebDAV 连接成功', latencyMs: 12 } },
-        'POST /api/admin/reconcile': { data: { success: true, report: { storageType: 'webdav', checked: 3, truncated: false, missing: [{ fileName: 'lost.txt', error: null }], orphans: [{ fileId: '2/1/x.bin', size: 10 }], orphanScan: 'ok' }, removedOrphans: 0 } },
+        'POST /api/admin/reconcile': { data: { success: true, report: { storageId: 'src-a', storageType: 'webdav', checked: 3, truncated: false, missing: [{ messageId: 'lost-id', fileName: 'lost.txt', fileId: '2/1/lost.txt', error: null }], orphans: [{ fileId: '2/1/x.bin', size: 10 }], orphanScan: 'ok' }, removedOrphans: 0 } },
+        'POST /api/admin/reconcile/action': { data: { success: true, action: 'deleteOrphans', removedOrphans: 1, removedMissing: 0, skippedMissing: 0 } },
         'POST /api/admin/invites': { data: { success: true, invite: { code: 'NEW1-NEW2-NEW3', maxUses: 2, expiresAt: 1 } } },
         'POST /api/admin/revoke-sessions': { data: { success: true } },
         'POST /api/admin/set-quota': { data: { success: true } }
@@ -424,8 +425,25 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
     await tick(20);
     assert.match(document.getElementById('reconcileResult').textContent, /检查了 3 个文件/);
     assert.match(document.getElementById('reconcileResult').textContent, /lost\.txt/);
+    assert.match(document.getElementById('reconcileResult').textContent, /清理缺失记录（1）/);
+    assert.match(document.getElementById('reconcileResult').textContent, /删除孤儿对象（1）/);
+    assert.equal(document.getElementById('reconcileDeleteOrphans'), null, 'orphan deletion is no longer selected before scanning');
     const reconcileCall = calls.find(c => c[0] === 'POST' && c[1] === '/api/admin/reconcile');
     assert.equal(reconcileCall[2].storageId, 'src-a');
+    assert.equal('deleteOrphans' in reconcileCall[2], false, 'scanning must be read-only');
+
+    await window.reconcileAction('deleteOrphans');
+    const deleteOrphansCall = calls.find(c => c[0] === 'POST' && c[1] === '/api/admin/reconcile/action');
+    assert.deepEqual(JSON.parse(JSON.stringify(deleteOrphansCall[2])), {
+        userId: '2', storageId: 'src-a', action: 'deleteOrphans', orphans: ['2/1/x.bin']
+    });
+    await window.reconcileAction('cleanupMissing');
+    const cleanupMissingCall = calls.find(c => c[0] === 'POST' && c[1] === '/api/admin/reconcile/action'
+        && c[2].action === 'cleanupMissing');
+    assert.deepEqual(JSON.parse(JSON.stringify(cleanupMissingCall[2])), {
+        userId: '2', storageId: 'src-a', action: 'cleanupMissing',
+        missing: [{ messageId: 'lost-id', fileId: '2/1/lost.txt' }]
+    });
 
     window.createInvite();
     await tick(20);

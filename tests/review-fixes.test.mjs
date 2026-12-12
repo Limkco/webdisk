@@ -122,7 +122,7 @@ test('存储对账不会把缩略图当成孤儿对象', async (t) => {
     assert.deepEqual(report.orphans.map(o => o.fileId), [`${userId}/999/orphan.bin`]);
 
     // 走接口：缩略图仍然可用
-    const res = await app.json('/api/admin/reconcile', { deleteOrphans: true });
+    const res = await app.json('/api/admin/reconcile', {});
     assert.equal(res.status, 200, await res.clone().text());
     assert.equal((await res.json()).removedOrphans, 0);
     const thumb = await app.request(`/api/thumbnail/${app.d1.query(`SELECT CAST(message_id AS TEXT) AS message_id FROM files`)[0].message_id}`);

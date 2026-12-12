@@ -6583,19 +6583,109 @@ app.post('/api/admin/reconcile', adminMiddleware, async (c) => {
             config
         });
         report.storageName = source.name || source.id;
-        let removedOrphans = 0;
-        if (body.deleteOrphans === true && report.orphans.length > 0) {
-            removedOrphans = await data.removeOrphanObjects(storage, report.orphans, targetUserId);
-            audit(c, 'storage_reconcile', {
-                userId: c.get('user').id,
-                target: String(targetUserId),
-                detail: `storage=${source.id} orphans=${removedOrphans} missing=${report.missing.length}`
-            });
-        }
-        return c.json({ success: true, report, removedOrphans });
+        return c.json({ success: true, report, removedOrphans: 0 });
     } catch (e) {
         console.error('Reconcile failed:', e);
         return c.json({ success: false, message: e.message || '对账失败' }, 500);
+    }
+});
+
+app.post('/api/admin/reconcile/action', adminMiddleware, async (c) => {
+    const parsedBody = await c.req.json().catch(() => ({}));
+    const body = parsedBody && typeof parsedBody === 'object' && !Array.isArray(parsedBody) ? parsedBody : {};
+    const action = body.action;
+    if (!['cleanupMissing', 'deleteOrphans'].includes(action)) {
+        return c.json({ success: false, message: '对账清理操作无效' }, 400);
+    }
+    const candidateField = action === 'cleanupMissing' ? 'missing' : 'orphans';
+    const rawCandidates = body[candidateField];
+    if (!Array.isArray(rawCandidates) || rawCandidates.length === 0 || rawCandidates.length > 20000) {
+        return c.json({ success: false, message: '请重新扫描并提交有效的对账项目' }, 400);
+    }
+    const requestedMissing = new Map();
+    const requestedOrphans = new Set();
+    if (action === 'cleanupMissing') {
+        for (const item of rawCandidates) {
+            if (!item || typeof item !== 'object' || Array.isArray(item)
+                || typeof item.messageId !== 'string' || !item.messageId
+                || typeof item.fileId !== 'string' || !item.fileId) continue;
+            requestedMissing.set(JSON.stringify([item.messageId, item.fileId]), {
+                messageId: item.messageId,
+                fileId: item.fileId
+            });
+        }
+        if (requestedMissing.size === 0) {
+            return c.json({ success: false, message: '缺失记录清理项目无效' }, 400);
+        }
+    } else {
+        for (const fileId of rawCandidates) {
+            if (typeof fileId === 'string' && fileId) requestedOrphans.add(fileId);
+        }
+        if (requestedOrphans.size === 0) {
+            return c.json({ success: false, message: '孤儿对象清理项目无效' }, 400);
+        }
+    }
+
+    const rawUserId = body.userId;
+    const targetUserId = rawUserId === undefined || rawUserId === null || rawUserId === ''
+        ? c.get('user').id
+        : parsePositiveInteger(rawUserId);
+    if (!Number.isSafeInteger(targetUserId) || targetUserId <= 0) {
+        return c.json({ success: false, message: '用户 ID 无效' }, 400);
+    }
+    if (!(await data.findUserById(c.get('db'), targetUserId))) {
+        return c.json({ success: false, message: '用户不存在' }, 404);
+    }
+
+    const config = c.get('config') || {};
+    const selected = resolveMaintenanceStorageSource(config, body);
+    if (selected.error) return c.json({ success: false, message: selected.error.message }, selected.error.status);
+    const source = selected.source;
+
+    try {
+        const storage = getStorageById(source.id, config, c.env);
+        const report = await data.reconcileStorage(c.get('db'), storage, targetUserId, source.type, {
+            limit: body.limit,
+            storageId: source.id,
+            config
+        });
+        if (action === 'cleanupMissing') {
+            const confirmedMissing = report.missing.filter(item => item && item.error == null
+                && typeof item.messageId === 'string' && typeof item.fileId === 'string'
+                && requestedMissing.has(JSON.stringify([item.messageId, item.fileId])));
+            const cleanup = await data.removeMissingFileRecords(
+                c.get('db'), storage, confirmedMissing, targetUserId, source.type,
+                { storageId: source.id, config }
+            );
+            const removedMissing = Number(cleanup.removed) || 0;
+            const skippedMissing = Math.max(0, requestedMissing.size - removedMissing);
+            if (removedMissing > 0) {
+                audit(c, 'storage_reconcile_cleanup_missing', {
+                    userId: c.get('user').id,
+                    target: String(targetUserId),
+                    detail: `storage=${source.id} cleaned=${removedMissing} skipped=${skippedMissing}`
+                });
+            }
+            return c.json({ success: true, action, removedMissing, skippedMissing, truncated: report.truncated });
+        }
+
+        if (report.orphanScan !== 'ok') {
+            return c.json({ success: false, message: `孤儿对象重新扫描未完成，未删除任何对象：${report.orphanScan}` }, 409);
+        }
+        const selectedOrphans = report.orphans.filter(item => requestedOrphans.has(item.fileId));
+        const removedOrphans = await data.removeOrphanObjects(storage, selectedOrphans, targetUserId);
+        const skippedOrphans = Math.max(0, requestedOrphans.size - removedOrphans);
+        if (removedOrphans > 0) {
+            audit(c, 'storage_reconcile_delete_orphans', {
+                userId: c.get('user').id,
+                target: String(targetUserId),
+                detail: `storage=${source.id} deleted=${removedOrphans} skipped=${skippedOrphans}`
+            });
+        }
+        return c.json({ success: true, action, removedOrphans, skippedOrphans, truncated: report.truncated });
+    } catch (error) {
+        console.error('Reconcile cleanup failed:', error);
+        return c.json({ success: false, message: error.message || '对账清理失败' }, 500);
     }
 });
 

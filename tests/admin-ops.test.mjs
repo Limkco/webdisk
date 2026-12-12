@@ -172,7 +172,14 @@ test('R2 后端：上传 / Range 下载 / 缩略图 / 对账', async (t) => {
     r2.objects.delete(row.file_id);
     const after = await (await app.json('/api/admin/reconcile', { deleteOrphans: true })).json();
     assert.deepEqual(after.report.missing.map(m => m.fileName), ['movie.mp4']);
-    assert.equal(after.removedOrphans, 1);
+    assert.equal(after.removedOrphans, 0, 'scanning must not delete objects even if a legacy deleteOrphans flag is sent');
+    assert.equal(r2.objects.has(`${app.accounts.tester.id}/1/orphan.bin`), true);
+
+    const cleanup = await app.json('/api/admin/reconcile/action', {
+        storageId: 'r2', action: 'deleteOrphans', orphans: before.report.orphans.map(orphan => orphan.fileId)
+    });
+    assert.equal(cleanup.status, 200, await cleanup.clone().text());
+    assert.equal((await cleanup.json()).removedOrphans, 1);
     assert.equal(r2.objects.has(`${app.accounts.tester.id}/1/orphan.bin`), false);
 });
 
