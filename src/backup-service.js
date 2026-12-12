@@ -163,9 +163,8 @@ export async function createOnlineBackup(options) {
 async function createOnlineBackupUnlocked({ db, env, reason = 'manual' }) {
     const kv = env?.CONFIG_KV;
     if (!kv) throw new Error('配置 KV 不可用');
-    const encryptionKey = await getBackupEncryptionKey(kv, env);
-
     const configRevision = Number(await kv.get(BACKUP_CONFIG_REVISION_KEY)) || 0;
+    const encryptionKey = await getBackupEncryptionKey(kv, env);
     const liveConfig = await new ConfigManager(kv).load({ force: true });
     const storageConfig = getBackupStorageConfig(liveConfig);
     const settings = validateBackupSettingsInput(await loadBackupSettings(kv), storageConfig);
@@ -187,6 +186,9 @@ async function createOnlineBackupUnlocked({ db, env, reason = 'manual' }) {
         throw new Error('系统配置在生成备份时发生了变化，请稍后重试');
     }
     const archive = await encryptBackup(payload, encryptionKey);
+    if ((Number(await kv.get(BACKUP_CONFIG_REVISION_KEY)) || 0) !== configRevision) {
+        throw new Error('系统配置在生成备份时发生了变化，请稍后重试');
+    }
     const archiveBytes = new TextEncoder().encode(archive);
     if (source.type === 'telegram' && archiveBytes.byteLength > MAX_TELEGRAM_ARCHIVE_BYTES) {
         throw new Error('此备份超过 Telegram 可恢复下载的 19 MB 上限，请改用 S3 或 WebDAV');
@@ -210,13 +212,16 @@ async function createOnlineBackupUnlocked({ db, env, reason = 'manual' }) {
     };
 
     const catalog = [entry, ...previousCatalog];
-    const prunePlan = planCatalogPrune({ catalog, limit: settings.retentionCount, config: liveConfig });
+    const prunePlan = planCatalogPrune({ catalog, limit: settings.retentionCount, config: storageConfig });
     await kv.put(CATALOG_KEY, JSON.stringify(prunePlan.catalog));
     const failedDeletes = [];
     for (const oldEntry of prunePlan.remove) {
         try {
-            const oldSource = findStorage(liveConfig, oldEntry.storageId);
-            await deleteBackupObject(getStorageById(oldSource.id, liveConfig, env), oldSource.type, oldEntry);
+            const oldSource = findStorage(storageConfig, oldEntry.storageId);
+            if (!oldSource || oldSource.type !== oldEntry.storageType) {
+                throw new Error('旧备份存储源不存在或类型已改变');
+            }
+            await deleteBackupObject(getStorageById(oldSource.id, storageConfig, env), oldSource.type, oldEntry);
         } catch (error) {
             console.warn('[Backup] 清理旧备份失败:', error.message);
             failedDeletes.push(oldEntry);

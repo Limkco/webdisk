@@ -190,6 +190,62 @@ test('a shared password saved in backup settings unlocks both online and offline
     }
 });
 
+test('shared backup passphrase cannot change during an in-flight offline export', async (t) => {
+    const app = await createTestApp();
+    const originalDeriveKey = crypto.subtle.deriveKey.bind(crypto.subtle);
+    let signalDerivationStarted;
+    let releaseDerivation;
+    let paused = false;
+    const derivationStarted = new Promise(resolve => { signalDerivationStarted = resolve; });
+    const derivationGate = new Promise(resolve => { releaseDerivation = resolve; });
+    t.mock.method(crypto.subtle, 'deriveKey', async (algorithm, ...args) => {
+        if (algorithm?.name === 'PBKDF2' && !paused) {
+            paused = true;
+            signalDerivationStarted();
+            await derivationGate;
+        }
+        return originalDeriveKey(algorithm, ...args);
+    });
+
+    const settings = (passphrase) => ({
+        passphrase,
+        enabled: false,
+        storageId: '',
+        path: 'system-backups',
+        frequencyHours: 24,
+        retentionCount: 1,
+        backupOnChange: true,
+        changeDebounceMinutes: 15
+    });
+    let exportPromise;
+    try {
+        const initial = await app.json('/api/admin/backups/settings', settings(PASSPHRASE));
+        assert.equal(initial.status, 200, await initial.clone().text());
+
+        exportPromise = app.json('/api/admin/backups/export', {});
+        await derivationStarted;
+        const rotation = await app.json('/api/admin/backups/settings', settings('new-passphrase'));
+        assert.equal(rotation.status, 400, 'passphrase changes must not race an export using the old key');
+        assert.match((await rotation.json()).message, /已有备份或恢复任务正在执行/);
+
+        releaseDerivation();
+        const exportResponse = await exportPromise;
+        assert.equal(exportResponse.status, 200, await exportResponse.clone().text());
+        const archive = await exportResponse.text();
+        assert.equal((await decryptBackup(archive, PASSPHRASE)).format, 'webdisk-system-backup');
+
+        const saved = await app.json('/api/admin/backups/settings', settings('new-passphrase'));
+        assert.equal(saved.status, 200, await saved.clone().text());
+        const nextExport = await app.json('/api/admin/backups/export', {});
+        assert.equal(nextExport.status, 200, await nextExport.clone().text());
+        assert.equal((await decryptBackup(await nextExport.text(), 'new-passphrase')).format, 'webdisk-system-backup');
+    } finally {
+        releaseDerivation();
+        if (exportPromise) await exportPromise.catch(() => {});
+        await closeApp(app);
+    }
+});
+
 test('online WebDAV backup is encrypted, retains the newest configured copies, and restores from remote', async () => {
     const dav = await startFakeWebDAV();
     const config = {
@@ -286,7 +342,7 @@ test('admin can add a backup-only WebDAV destination without mounting or changin
             storageId: '',
             path: 'system-backups',
             frequencyHours: 24,
-            retentionCount: 7,
+            retentionCount: 1,
             backupOnChange: true,
             changeDebounceMinutes: 15
         });
@@ -328,6 +384,17 @@ test('admin can add a backup-only WebDAV destination without mounting or changin
         const archive = Buffer.from([...dav.objects.values()][0]).toString('utf8');
         const payload = await decryptBackup(archive, PASSPHRASE);
         assert.equal(payload.config.backupWebDAV.config.password, 'backup-only-secret');
+
+        const secondRunResponse = await app.json('/api/admin/backups/run', {});
+        assert.equal(secondRunResponse.status, 200, await secondRunResponse.clone().text());
+        assert.equal(dav.objects.size, 1, 'retentionCount=1 should prune the older backup-only WebDAV object');
+        const catalog = JSON.parse(await app.kv.get('system_backup_catalog_v1'));
+        assert.equal(catalog.length, 1, 'pruned backup-only objects must also leave the catalog');
+
+        await app.db.run('UPDATE users SET max_storage_bytes = ? WHERE username = ?', [999, 'tester']);
+        const restoreResponse = await app.json('/api/admin/backups/restore-online', { backupId: catalog[0].id, replace: true });
+        assert.equal(restoreResponse.status, 200, await restoreResponse.clone().text());
+        assert.equal((await app.db.get('SELECT max_storage_bytes FROM users WHERE username = ?', ['tester'])).max_storage_bytes, 1073741824);
     } finally {
         await closeApp(app);
         await new Promise(resolve => dav.server.close(resolve));
