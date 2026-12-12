@@ -300,6 +300,123 @@ async function sendFile(c, file, options = {}) {
     return new Response(c.req.method === 'HEAD' ? null : stream, { status: status || 200, headers: h });
 }
 
+async function resolveMountedWebDAVFileFallback(c, file, userId) {
+    if (!file?.file_id) return null; // 无远端 key 的元数据行不能凭文件名猜测对象
+    const db = c.get('db');
+    const config = c.get('config') || {};
+    const context = await getWebDAVMountContext(c, db, file.folder_id, userId, config);
+    if (!context) return null;
+
+    const storedSourceId = file.storage_id ? String(file.storage_id) : null;
+    const mountedSourceId = String(context.sourceId);
+    // 显式 source ID 始终具有权威性：即使该源已删除，也不能仅凭同名文件
+    // 把记录重映射到当前挂载源。只有当前源或没有 source ID 的旧 WebDAV 行可修复。
+    if (storedSourceId && storedSourceId !== mountedSourceId) return null;
+    const storageType = String(file.storage_type || '').toLowerCase();
+    if (storageType && storageType !== 'webdav') return null;
+    if (!storedSourceId && storageType !== 'webdav') return null;
+
+    const storage = getStorageById(mountedSourceId, config, c.env || {});
+    if (typeof storage.listDirectory !== 'function') return null;
+    const listing = await storage.listDirectory(context.path);
+    const name = data.sanitizeName(file.fileName);
+    if (!name) return null;
+    const matches = (listing.files || []).filter(remote => data.sanitizeName(remote.name) === name);
+    if (matches.length !== 1) return null;
+
+    const remote = matches[0];
+    const key = toSafeStorageKey(remote.fileId || '');
+    const mountKey = toSafeStorageKey(context.path || '/');
+    if (!key || isReservedWebDAVPath(key)
+        || (mountKey && key !== mountKey && !key.startsWith(`${mountKey}/`))) return null;
+    if (storedSourceId === mountedSourceId && toSafeStorageKey(file.file_id) === key) return null;
+
+    const size = Number.isFinite(Number(remote.size)) ? Math.max(0, Math.floor(Number(remote.size))) : null;
+    const date = Number.isFinite(Number(remote.updatedAt)) && Number(remote.updatedAt) > 0
+        ? Number(remote.updatedAt) : null;
+    return {
+        remote,
+        mount: { sourceId: mountedSourceId, path: context.path, mountRootId: context.mountRootId },
+        file: {
+            ...file,
+            file_id: key,
+            storage_type: 'webdav',
+            storage_id: mountedSourceId,
+            mimetype: remote.contentType || file.mimetype,
+            size: size ?? file.size,
+            date: date ?? file.date
+        }
+    };
+}
+
+async function persistMountedWebDAVFileFallback(c, original, repaired, userId) {
+    const db = c.get('db');
+    const config = c.get('config') || {};
+    const remote = repaired.remote || {};
+    const size = Number.isFinite(Number(remote.size)) ? Math.max(0, Math.floor(Number(remote.size))) : null;
+    const date = Number.isFinite(Number(remote.updatedAt)) && Number(remote.updatedAt) > 0
+        ? Number(remote.updatedAt) : null;
+    try {
+        const currentMount = await getWebDAVMountContext(c, db, original.folder_id, userId, config);
+        if (!currentMount
+            || String(currentMount.sourceId) !== String(repaired.mount.sourceId)
+            || currentMount.path !== repaired.mount.path
+            || String(currentMount.mountRootId) !== String(repaired.mount.mountRootId)) return;
+        await db.run(
+            `UPDATE files SET file_id = ?, storage_type = 'webdav', storage_id = ?,
+                              mimetype = COALESCE(?, mimetype), size = COALESCE(?, size),
+                              date = COALESCE(?, date)
+             WHERE message_id = ? AND user_id = ? AND folder_id = ?
+               AND fileName = ? AND file_id IS ? AND storage_id IS ?
+               AND is_deleted = 0 AND deleted_at IS NULL`,
+            [repaired.file.file_id, repaired.file.storage_id, remote.contentType || null, size, date,
+                original.message_id, userId, original.folder_id, original.fileName,
+                original.file_id ?? null, original.storage_id ?? null]
+        );
+    } catch (error) {
+        // A successful read should not fail because its optional legacy-row repair could not be saved.
+        console.warn('保存挂载 WebDAV 旧文件路径修复失败:', error.message);
+    }
+}
+
+async function sendFileWithMountedWebDAVFallback(c, file, options = {}) {
+    let initialResponse = null;
+    let initialError = null;
+    try {
+        initialResponse = await sendFile(c, file, options);
+        if (initialResponse.status < 400 || initialResponse.status === 416) return initialResponse;
+        if (initialResponse.status < 500 && ![404, 410].includes(initialResponse.status)) return initialResponse;
+    } catch (error) {
+        initialError = error;
+    }
+
+    const userId = options.userId ?? file.user_id ?? c.get('user')?.id;
+    let repaired;
+    try {
+        repaired = await resolveMountedWebDAVFileFallback(c, file, userId);
+    } catch (error) {
+        console.warn('挂载 WebDAV 兼容路径检查失败:', error.message);
+    }
+    if (!repaired) {
+        if (initialError) throw initialError;
+        return initialResponse;
+    }
+
+    try {
+        const response = await sendFile(c, repaired.file, options);
+        if (response.status >= 400 && response.status !== 416) {
+            if (initialError) throw initialError;
+            return initialResponse;
+        }
+        await persistMountedWebDAVFileFallback(c, file, repaired, userId);
+        return response;
+    } catch (error) {
+        console.warn('挂载 WebDAV 兼容路径读取失败:', error.message);
+        if (initialError) throw initialError;
+        return initialResponse;
+    }
+}
+
 // 尽力回收存储对象（按对象实际所在的后端分组）
 async function removeObjectsNow(c, rows, userId) {
     const config = c.get('config') || {};
@@ -2843,7 +2960,7 @@ app.get('/download/proxy/:messageId', async (c) => {
         if (!range || /^bytes=0-\s*$/.test(range)) {
             recordUsage(c, user.id, 'download', Number(fileToDownload.size) || 0);
         }
-        const response = await sendFile(c, fileToDownload, { userId: user.id });
+        const response = await sendFileWithMountedWebDAVFallback(c, fileToDownload, { userId: user.id });
         // 下载同样算“打开过”：双击文件、在线编辑器加载走的就是这个路由。
         // 用户每次点击都应把它排到“最近”最前面，所以这里不做时间去重
         // （同一请求内重复调用由 markOpened 自己保证只写一次）。
@@ -2870,7 +2987,9 @@ app.get('/api/file/preview/:messageId', async (c) => {
     }
 
     try {
-        const response = await sendFile(c, file, { inline: true, userId: user.id, cacheControl: 'private, max-age=300' });
+        const response = await sendFileWithMountedWebDAVFallback(c, file, {
+            inline: true, userId: user.id, cacheControl: 'private, max-age=300'
+        });
         markOpened(c, file);
         return response;
     } catch (e) {

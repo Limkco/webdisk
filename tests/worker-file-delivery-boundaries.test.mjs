@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { addFile, createFolder } from '../src/data.js';
 import { DEFAULT_USER_PERMISSIONS } from '../src/permissions.js';
 import { R2Storage } from '../src/storage/r2.js';
-import { createTestApp } from './helpers/test-app.mjs';
+import { createTestApp, startFakeWebDAV } from './helpers/test-app.mjs';
 
 async function addStoredFile(app, { messageId, name, storageId = null, fileId = 'object-key', mimetype = null, size = 0, date = 0 }) {
     const userId = app.accounts.tester.id;
@@ -72,6 +72,149 @@ test('file delivery uses upstream MIME when metadata is absent and handles HEAD,
     } finally {
         R2Storage.prototype.download = originalDownload;
     }
+});
+
+test('mounted WebDAV downloads repair an old mirror key while background sync is pending', async t => {
+    const dav = await startFakeWebDAV();
+    dav.directories.add('/library');
+    dav.objects.set('/library/original.txt', Buffer.from('current remote content'));
+    const app = await createTestApp({ config: {
+        defaultStorageId: 'dav-current',
+        storages: [{ id: 'dav-current', type: 'webdav', name: 'Current', enabled: true,
+            config: { endpoint: dav.endpoint } }]
+    } });
+    let hold = null;
+    t.after(async () => {
+        hold?.release();
+        await app.d1.close();
+        await new Promise(resolve => dav.server.close(resolve));
+    });
+
+    const userId = app.accounts.tester.id;
+    const createdResponse = await app.json('/api/folder/create', {
+        name: 'Mounted library', parentId: app.encryptId(app.accounts.tester.rootId)
+    });
+    const created = await createdResponse.json();
+    assert.equal(createdResponse.status, 200);
+    assert.equal(created.success, true, JSON.stringify(created));
+    const mountResponse = await app.json('/api/admin/mount', {
+        folderId: created.folder.id, sourceId: 'dav-current', path: '/library'
+    });
+    assert.equal(mountResponse.status, 200, await mountResponse.clone().text());
+
+    await addFile(app.db, {
+        message_id: 'legacy-mounted-file', fileName: 'original.txt', mimetype: 'text/plain',
+        file_id: 'old/legacy-key.txt', thumb_file_id: null, tg_message_id: null,
+        date: Date.now() - 1000, size: 12
+    }, created.folder.id, userId, 'webdav', 'dav-current');
+
+    hold = dav.holdNext('PROPFIND', '/library');
+    const endpoint = `/api/folder/${encodeURIComponent(app.encryptId(created.folder.id))}`;
+    const browse = await app.request(endpoint);
+    assert.equal(browse.status, 200, await browse.clone().text());
+    const firstListing = await browse.json();
+    assert.equal(firstListing.sync?.pending, true);
+    assert.deepEqual(firstListing.contents.files.map(file => file.name), ['original.txt']);
+    const syncStarted = await Promise.race([
+        hold.started.then(() => true),
+        new Promise(resolve => setTimeout(() => resolve(false), 1000))
+    ]);
+    assert.equal(syncStarted, true, 'the stale-while-revalidate PROPFIND should be in flight');
+
+    const downloaded = await app.request('/download/proxy/legacy-mounted-file');
+    assert.equal(downloaded.status, 200, await downloaded.clone().text());
+    assert.equal(await downloaded.text(), 'current remote content');
+    assert.ok(dav.requests.some(request => request.method === 'GET' && request.url === '/old/legacy-key.txt'),
+        'the original stale key is attempted first');
+    assert.ok(dav.requests.some(request => request.method === 'GET' && request.url === '/library/original.txt'),
+        'the unique item in the mounted directory is retried');
+    const repaired = await app.db.get(
+        'SELECT file_id, storage_type, storage_id FROM files WHERE message_id = ?', ['legacy-mounted-file']
+    );
+    assert.deepEqual(repaired, {
+        file_id: 'library/original.txt', storage_type: 'webdav', storage_id: 'dav-current'
+    });
+
+    const preview = await app.request('/api/file/preview/legacy-mounted-file');
+    assert.equal(preview.status, 200, await preview.clone().text());
+    assert.equal(preview.headers.get('content-disposition'), 'inline');
+    assert.equal(await preview.text(), 'current remote content');
+
+    hold.release();
+    await app.settle();
+    const propfindsBeforeRetry = dav.requests.filter(request => request.method === 'PROPFIND'
+        && request.url.replace(/\/+$/, '') === '/library').length;
+    const secondDownload = await app.request('/download/proxy/legacy-mounted-file');
+    assert.equal(secondDownload.status, 200, await secondDownload.clone().text());
+    assert.equal(await secondDownload.text(), 'current remote content');
+    assert.equal(dav.requests.filter(request => request.method === 'PROPFIND'
+        && request.url.replace(/\/+$/, '') === '/library').length, propfindsBeforeRetry,
+        'once repaired, future downloads use the updated key without directory enumeration');
+});
+
+test('mounted WebDAV recovery never reassigns a file from another or deleted source by name', async t => {
+    const dav = await startFakeWebDAV();
+    dav.directories.add('/library');
+    dav.objects.set('/library/foreign-configured.txt', Buffer.from('must not be served'));
+    dav.objects.set('/library/foreign-removed.txt', Buffer.from('must not be served'));
+    const app = await createTestApp({ config: {
+        defaultStorageId: 'dav-current',
+        storages: [
+            { id: 'dav-current', type: 'webdav', name: 'Current', enabled: true,
+                config: { endpoint: dav.endpoint } },
+            { id: 'dav-other', type: 'webdav', name: 'Other', enabled: true,
+                config: { endpoint: dav.endpoint } }
+        ]
+    } });
+    t.after(async () => {
+        await app.d1.close();
+        await new Promise(resolve => dav.server.close(resolve));
+    });
+
+    const userId = app.accounts.tester.id;
+    const createdResponse = await app.json('/api/folder/create', {
+        name: 'Mounted library', parentId: app.encryptId(app.accounts.tester.rootId)
+    });
+    const created = await createdResponse.json();
+    assert.equal(created.success, true, JSON.stringify(created));
+    const mountResponse = await app.json('/api/admin/mount', {
+        folderId: created.folder.id, sourceId: 'dav-current', path: '/library'
+    });
+    assert.equal(mountResponse.status, 200, await mountResponse.clone().text());
+
+    for (const file of [
+        { messageId: 'foreign-configured', name: 'foreign-configured.txt', storageId: 'dav-other' },
+        { messageId: 'foreign-removed', name: 'foreign-removed.txt', storageId: 'removed-dav' }
+    ]) {
+        await addFile(app.db, {
+            message_id: file.messageId, fileName: file.name, mimetype: 'text/plain',
+            file_id: `old/${file.name}`, thumb_file_id: null, tg_message_id: null, date: Date.now(), size: 8
+        }, created.folder.id, userId, 'webdav', file.storageId);
+    }
+
+    const requestsBeforeDelivery = dav.requests.length;
+    const originalConsoleError = console.error;
+    console.error = () => {};
+    try {
+        const fromOther = await app.request('/download/proxy/foreign-configured');
+        assert.equal(fromOther.status, 500, 'the configured foreign source remains authoritative');
+        const fromRemoved = await app.request('/download/proxy/foreign-removed');
+        assert.equal(fromRemoved.status, 500, 'a deleted source ID is not rebound to the mounted source');
+        assert.equal(await fromRemoved.text(), 'Storage Not Configured');
+    } finally {
+        console.error = originalConsoleError;
+    }
+
+    const deliveryRequests = dav.requests.slice(requestsBeforeDelivery);
+    assert.ok(deliveryRequests.some(request => request.method === 'GET'
+        && request.url === '/old/foreign-configured.txt'), 'the configured source is tried using its own old key');
+    assert.equal(deliveryRequests.some(request => request.method === 'GET'
+        && request.url === '/old/foreign-removed.txt'), false);
+    assert.equal(deliveryRequests.some(request => request.method === 'GET'
+        && request.url.startsWith('/library/')), false, 'neither same-name mounted object is served cross-source');
+    assert.equal(deliveryRequests.some(request => request.method === 'PROPFIND'
+        && request.url.replace(/\/+$/, '') === '/library'), false,
+    'a mismatched explicit source ID must not trigger a mounted-directory lookup');
 });
 
 test('disabled file sources do not fall through to the active default storage', async t => {
