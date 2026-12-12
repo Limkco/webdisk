@@ -1230,7 +1230,7 @@ async function applyBackupRestore(c, payload, { alreadyLocked = false } = {}) {
     const kv = c.env.CONFIG_KV;
     const manager = c.get('configManager');
     const restoredSettings = payload.settings
-        ? validateBackupSettingsInput(payload.settings, payload.config)
+        ? validateBackupSettingsInput(payload.settings, payload.config, c.env)
         : normalizeBackupSettings({});
 
     const restore = async () => {
@@ -1285,7 +1285,7 @@ app.post('/api/admin/backups/settings', adminMiddleware, async (c) => {
     try {
         return await withBackupLock(c.get('db'), async () => {
             const config = await c.get('configManager').load({ force: true });
-            const settings = validateBackupSettingsInput(body, config);
+            const settings = validateBackupSettingsInput(body, config, c.env);
             const passphrase = typeof body?.passphrase === 'string' ? body.passphrase : '';
             if (settings.enabled && !passphrase) await getBackupEncryptionKey(c.env.CONFIG_KV, c.env);
             if (passphrase.length > 0) await saveBackupEncryptionKey(c.env.CONFIG_KV, passphrase);
@@ -5939,6 +5939,10 @@ app.post('/api/admin/promote-user', adminMiddleware, async (c) => {
 
 const SECRET_STORAGE_FIELDS = ['password', 'secretAccessKey', 'botToken'];
 
+function availableStorageModes(env = {}) {
+    return STORAGE_MODES.filter(type => type !== 'local' || env.NODE_SELF_HOSTED === true);
+}
+
 // 源容量上限：接受数字（字节）或带单位的字符串（"10GB"）。空/0/负数 = 不限。
 function normalizeQuotaBytes(value) {
     if (value === null || value === undefined || value === '') return 0;
@@ -6038,8 +6042,9 @@ app.get('/api/admin/storages', storageSourceManageMiddleware, async (c) => {
         // 有文件但不属于任何已知源（源被删过）——单独显示，避免数字对不上
         orphanUsage: usedOrphans(usage, list),
         defaultStorageId: fallbackId,
-        types: STORAGE_MODES,
-        typeNames: DEFAULT_STORAGE_NAMES,
+        types: availableStorageModes(c.env),
+        typeNames: Object.fromEntries(availableStorageModes(c.env).map(type => [type, DEFAULT_STORAGE_NAMES[type]])),
+        localStorageAvailable: c.env.NODE_SELF_HOSTED === true,
         r2Bound: !!c.env.R2
     });
 });
@@ -6937,7 +6942,7 @@ app.get('/api/admin/storage-mode', storageSourceManageMiddleware, async (c) => {
         activeStorageId: activeId,
         activeStorageName: active ? active.name : null,
         storages: listStorages(config).length,
-        available: STORAGE_MODES,
+        available: availableStorageModes(c.env),
         r2Bound: !!c.env.R2,
         // 只有 S3 类型支持直链预签名（多源时按目标目录所属的源判断）
         presignSupported: (active ? active.type : config.storageMode) === 's3'
@@ -7057,6 +7062,13 @@ app.post('/api/admin/storage-mode', storageSourceManageMiddleware, async (c) => 
     }
     if (body.mode === 'r2' && !c.env.R2) {
         return c.json({ success: false, message: '未绑定 R2 存储桶。请在 wrangler.toml 中添加 [[r2_buckets]] 绑定（变量名 R2）后重新部署。' }, 400);
+    }
+    if (body.mode === 'local' && !availableStorageModes(c.env).includes('local')) {
+        return c.json({ success: false, message: '本地文件系统存储仅支持普通 Node.js 自托管部署，Cloudflare Workers/Pages 无法访问主机磁盘。' }, 400);
+    }
+    if (body.mode === 'local') {
+        try { getStorage('local', c.get('config') || {}, c.env); }
+        catch (error) { return c.json({ success: false, message: error.message }, 400); }
     }
     await c.get('configManager').save({ storageMode: body.mode });
     audit(c, 'storage_mode_change', { userId: c.get('user').id, target: body.mode || 'none' });

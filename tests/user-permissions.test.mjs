@@ -538,13 +538,18 @@ test('存储源管理授权可配置所有后端类型，未授权用户不能�
         const response = await jsonAs('operator', '/api/admin/storages', source);
         assert.equal(response.status, 200, `${source.type} 配置应可由授权用户管理：${await response.clone().text()}`);
     }
+    const localOnWorker = await jsonAs('operator', '/api/admin/storages', {
+        type: 'local', name: 'Local', config: { directory: 'files' }
+    });
+    assert.equal(localOnWorker.status, 400, 'Cloudflare Worker storage modules must reject host-local paths');
+    assert.match((await localOnWorker.json()).message, /Cloudflare Workers\/Pages 无法访问主机磁盘/);
 
     const listResponse = await requestAs('operator', '/api/admin/storages');
     assert.equal(listResponse.status, 200, await listResponse.clone().text());
     const listedSources = (await listResponse.json()).storages;
     const listedTypes = listedSources.map(source => source.type).sort();
     assert.deepEqual(listedTypes, ['r2', 's3', 'telegram', 'webdav'],
-        '同一存储源管理权限覆盖 S3、WebDAV、Telegram Bot 与 R2');
+        'Cloudflare 存储源管理包含 S3、WebDAV、Telegram Bot 与 R2；本地源仅在 Node 自托管中开放');
 
     const s3 = listedSources.find(source => source.type === 's3');
     const updated = await jsonAs('operator', '/api/admin/storages', {

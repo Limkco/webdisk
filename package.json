@@ -1,19 +1,21 @@
 {
   "name": "network-file-manager",
   "version": "1.0.0",
-  "description": "A secure network file manager running on Cloudflare Workers/Pages",
+  "description": "A secure network file manager for Cloudflare Workers/Pages and self-hosted Node.js",
   "main": "src/worker.js",
   "type": "module",
   "private": true,
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=22.13.0"
   },
   "scripts": {
     "setup": "node setup.js",
     "build": "node scripts/build.mjs",
     "deploy": "npm run build && wrangler pages deploy public",
     "dev": "npm run build && wrangler pages dev public",
-    "start": "npm run dev",
+    "start": "node src/node/server.js",
+    "start:node": "node src/node/server.js",
+    "start:pages": "npm run dev",
     "test": "node --test tests/*.test.mjs tests/frontend/*.test.mjs",
     "test:frontend": "node --test tests/frontend/*.test.mjs",
     "deploy:pages": "node scripts/deploy-pages.mjs",

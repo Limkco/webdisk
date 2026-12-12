@@ -3,7 +3,18 @@ import { WebDAVStorage } from './webdav.js';
 import { TelegramStorage } from './telegram.js';
 import { R2Storage } from './r2.js';
 
-export const STORAGE_MODES = ['s3', 'webdav', 'telegram', 'r2'];
+export const STORAGE_MODES = ['s3', 'webdav', 'telegram', 'r2', 'local'];
+
+// Node.js 自托管入口会注册本地文件系统适配器。这个工厂保持可选，
+// 避免 Worker/Pages 模块图加载任何 node: 内建模块。
+const nodeStorageFactories = new Map();
+
+export function registerNodeStorageFactory(type, factory) {
+    if (type !== 'local' || typeof factory !== 'function') {
+        throw new TypeError(`不支持注册此存储适配器：${type}`);
+    }
+    nodeStorageFactories.set(type, factory);
+}
 
 // 同一份配置只创建一个实例：WebDAV 适配器内部缓存了“已确认存在的目录”，
 // 复用实例可以避免批量上传时反复 PROPFIND。
@@ -22,7 +33,8 @@ function r2BindingId(env) {
 }
 
 function cacheKey(mode, section, env) {
-    return `${mode}:${JSON.stringify(section || {})}:r2=${r2BindingId(env)}`;
+    const localRoot = mode === 'local' ? String(env?.NODE_STORAGE_ROOT || '') : '';
+    return `${mode}:${JSON.stringify(section || {})}:r2=${r2BindingId(env)}:local=${localRoot}`;
 }
 
 // ============================================================================
@@ -30,7 +42,7 @@ function cacheKey(mode, section, env) {
 // ----------------------------------------------------------------------------
 // config.storages: [{ id, type, name, config: {...}, enabled }]
 //   - id   : 稳定标识，写进 files.storage_id / folders.storage_id
-//   - type : 's3' | 'webdav' | 'telegram' | 'r2'
+//   - type : 's3' | 'webdav' | 'telegram' | 'r2' | 'local'
 //   - name : 面板上显示的名字
 // 旧部署没有 storages 时，会把 storageMode + s3/webdav/telegram 自动当成唯一一个源，
 // 因此老数据（storage_type 记为模式名）依然可以按模式解析。
@@ -60,7 +72,8 @@ export const DEFAULT_STORAGE_NAMES = {
     s3: 'S3 兼容存储',
     webdav: 'WebDAV',
     telegram: 'Telegram Bot',
-    r2: 'Cloudflare R2'
+    r2: 'Cloudflare R2',
+    local: '本地文件系统'
 };
 
 /** 默认源：优先使用仍启用的 config.defaultStorageId，否则取第一个启用的源。 */
@@ -106,7 +119,7 @@ export function getStorageById(id, config = {}, env = {}) {
 
 /**
  * 按模式创建存储实例（带进程内缓存）
- * @param {string} mode - 's3' | 'webdav' | 'telegram' | 'r2'
+ * @param {string} mode - 's3' | 'webdav' | 'telegram' | 'r2' | 'local'
  * @param {Object} config - 全局配置对象 (包含 s3, webdav, telegram, storageMode)
  * @param {Object} env - Cloudflare Worker 环境变量（R2 绑定、Telegram 兜底凭据）
  */
@@ -131,6 +144,14 @@ function buildInstance(mode, section, env, cacheId) {
 
     let instance;
     switch (mode) {
+        case 'local': {
+            const factory = nodeStorageFactories.get('local');
+            if (!factory) {
+                throw new Error('本地文件系统存储仅支持普通 Node.js 自托管部署；Cloudflare Workers/Pages 无法访问主机磁盘。');
+            }
+            instance = factory(section, env, cacheId);
+            break;
+        }
         case 's3':
             if (!section.endpoint || !section.bucketName) {
                 throw new Error('S3 存储模式已启用，但配置不完整（endpoint / bucketName 必填）。');

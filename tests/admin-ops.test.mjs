@@ -114,6 +114,9 @@ test('切换存储模式：校验支持列表与 R2 绑定；旧文件仍按原�
 
     const bogus = await app.json('/api/admin/storage-mode', { mode: 'ftp' });
     assert.equal(bogus.status, 400);
+    const localOnWorker = await app.json('/api/admin/storage-mode', { mode: 'local' });
+    assert.equal(localOnWorker.status, 400);
+    assert.match((await localOnWorker.json()).message, /普通 Node.js 自托管/);
 
     const switched = await app.json('/api/admin/storage-mode', { mode: 'r2' });
     assert.equal(switched.status, 200);

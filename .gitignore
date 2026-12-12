@@ -1,4 +1,6 @@
 node_modules/
+# Local self-hosted Node data (SQLite database and WAL files)
+data/
 public/_worker.js
 dist-public.zip
 # 构建产物（CI 会生成 webdisk-pages.zip / build-output/，不要入库）
