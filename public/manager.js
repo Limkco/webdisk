@@ -109,8 +109,26 @@ document.addEventListener('DOMContentLoaded', () => {
     const taskIcon = document.getElementById('taskIcon');
     const taskText = document.getElementById('taskText');
     const taskProgress = document.getElementById('taskProgress');
-    const taskCancelBtn = document.getElementById('taskCancelBtn');
-    let activePackDownload = null;
+    let taskCancelBtn = document.getElementById('taskCancelBtn');
+    let activeCancelableOperation = null;
+    // Keep the cancel control available even if an older cached manager.html is served.
+    if (!taskCancelBtn && taskStatusBar) {
+        taskCancelBtn = document.createElement('button');
+        taskCancelBtn.id = 'taskCancelBtn';
+        taskCancelBtn.className = 'task-cancel-btn';
+        taskCancelBtn.type = 'button';
+        taskCancelBtn.title = '取消当前任务';
+        taskCancelBtn.setAttribute('aria-label', '取消当前任务');
+        taskCancelBtn.hidden = true;
+        const cancelIcon = document.createElement('i');
+        cancelIcon.className = 'fas fa-times';
+        cancelIcon.setAttribute('aria-hidden', 'true');
+        const cancelLabel = document.createElement('span');
+        cancelLabel.dataset.taskCancelLabel = '';
+        cancelLabel.textContent = '取消';
+        taskCancelBtn.append(cancelIcon, cancelLabel);
+        taskStatusBar.appendChild(taskCancelBtn);
+    }
 
     const uploadModal = document.getElementById('uploadModal');
     const uploadForm = document.getElementById('uploadForm');
@@ -212,9 +230,19 @@ document.addEventListener('DOMContentLoaded', () => {
     // 1. 任务管理器
     const TaskManager = {
         timer: null,
-        setCancelable: (enabled) => {
-            if(taskStatusBar) taskStatusBar.classList.toggle('cancelable', !!enabled);
-            if(taskCancelBtn) taskCancelBtn.disabled = !enabled;
+        setCancelable: (enabled, title = '取消当前任务') => {
+            const visible = !!enabled;
+            if(taskStatusBar) taskStatusBar.classList.toggle('cancelable', visible);
+            if(taskCancelBtn) {
+                taskCancelBtn.hidden = !visible;
+                taskCancelBtn.disabled = !visible;
+                // Inline display also wins when an old cached stylesheet still hides the button.
+                taskCancelBtn.style.display = visible ? 'inline-flex' : 'none';
+                taskCancelBtn.title = title;
+                taskCancelBtn.setAttribute('aria-label', title);
+                const label = taskCancelBtn.querySelector('[data-task-cancel-label]');
+                if(label) label.textContent = '取消';
+            }
         },
         show: (text, iconClass = 'fas fa-spinner') => {
             if (TaskManager.timer) clearTimeout(TaskManager.timer);
@@ -238,7 +266,16 @@ document.addEventListener('DOMContentLoaded', () => {
             if(taskIcon) { taskIcon.className = 'task-icon fas fa-times-circle'; taskIcon.style.color = '#dc3545'; }
             TaskManager.hide(3000);
         },
+        cancelled: (text = '任务已取消') => {
+            if (TaskManager.timer) clearTimeout(TaskManager.timer);
+            if(taskText) taskText.textContent = text;
+            if(taskIcon) { taskIcon.className = 'task-icon fas fa-ban'; taskIcon.style.color = '#ffc107'; }
+            if(taskProgress) taskProgress.style.width = '0%';
+            TaskManager.hide(2500);
+        },
         hide: (delay = 0) => {
+            // Keep the shared task bar visible until the active cancellable task settles.
+            if (activeCancelableOperation) return;
             TaskManager.timer = setTimeout(() => {
                 if(taskStatusBar) taskStatusBar.classList.remove('active');
                 setTimeout(() => {
@@ -250,11 +287,13 @@ document.addEventListener('DOMContentLoaded', () => {
 
     if (taskCancelBtn) {
         taskCancelBtn.addEventListener('click', () => {
-            const operation = activePackDownload;
+            const operation = activeCancelableOperation;
             if (!operation || operation.cancelled) return;
 
             operation.cancelled = true;
-            operation.controller.abort();
+            if (operation.controller && !operation.controller.signal.aborted) {
+                operation.controller.abort(operation.cancelError);
+            }
             const worker = operation.zipStream && operation.zipStream._worker;
             if (worker && typeof worker.error === 'function' && !worker.isFinished) {
                 worker.error(operation.cancelError);
@@ -263,7 +302,7 @@ document.addEventListener('DOMContentLoaded', () => {
             }
 
             TaskManager.setCancelable(false);
-            TaskManager.update(0, '正在取消打包下载...');
+            TaskManager.update(0, operation.cancelStatus || '正在取消当前任务...');
         });
     }
 
@@ -295,7 +334,8 @@ document.addEventListener('DOMContentLoaded', () => {
     // 仅在该操作需要且用户具备删除权限时，显示覆盖或文件夹合并选项。
     function showConflictModal(message, isFolder = false, {
         requireDeleteForOverwrite = false,
-        requireDeleteForMerge = false
+        requireDeleteForMerge = false,
+        signal = null
     } = {}) {
         ensureMergeButton();
         return new Promise((resolve) => {
@@ -326,6 +366,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 conflictMergeBtn.style.display = canMerge ? 'block' : 'none';
             }
 
+            let onSignalAbort = null;
             const cleanup = () => {
                 if(modal) modal.style.display = 'none';
                 if(btnRename) btnRename.onclick = null;
@@ -333,6 +374,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 if(btnSkip) btnSkip.onclick = null;
                 if(btnCancel) btnCancel.onclick = null;
                 if(conflictMergeBtn) conflictMergeBtn.onclick = null;
+                if (signal && onSignalAbort) signal.removeEventListener('abort', onSignalAbort);
             };
 
             const handleChoice = (choice) => {
@@ -340,6 +382,18 @@ document.addEventListener('DOMContentLoaded', () => {
                 cleanup();
                 resolve({ choice, applyToAll });
             };
+
+            onSignalAbort = () => {
+                cleanup();
+                resolve({ choice: 'cancel', applyToAll: false, cancelled: true });
+            };
+            if (signal) {
+                if (signal.aborted) {
+                    onSignalAbort();
+                    return;
+                }
+                signal.addEventListener('abort', onSignalAbort, { once: true });
+            }
 
             if(btnRename) btnRename.onclick = () => handleChoice('rename');
             if(btnOverwrite) btnOverwrite.onclick = () => handleChoice('overwrite');
@@ -1198,7 +1252,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if(renameBtn) renameBtn.addEventListener('click', startRename);
 
     if(downloadBtn) downloadBtn.addEventListener('click', async () => {
-        if (activePackDownload) return;
+        if (activeCancelableOperation) return;
         if (!hasUiPermission('storageRead')) return alert('当前账号没有存储源读取权限');
         if (selectedItems.size === 0) return;
 
@@ -1232,8 +1286,10 @@ document.addEventListener('DOMContentLoaded', () => {
             cancelError: new Error('打包下载已取消'),
             zipStream: null
         };
-        activePackDownload = operation;
-        TaskManager.setCancelable(true);
+        operation.kind = 'download';
+        operation.cancelStatus = '正在取消打包下载...';
+        activeCancelableOperation = operation;
+        TaskManager.setCancelable(true, '取消下载');
 
         const isCancelled = () => operation.cancelled || operation.controller.signal.aborted;
         const throwIfCancelled = () => {
@@ -1426,20 +1482,25 @@ document.addEventListener('DOMContentLoaded', () => {
             }
             
             TaskManager.success('打包下载完成');
+            operation.hideDelay = 2000;
 
         } catch (error) {
             if (isCancelled()) {
-                TaskManager.update(0, '打包下载已取消');
-                TaskManager.error('打包下载已取消');
+                TaskManager.cancelled('打包下载已取消');
+                operation.hideDelay = 2500;
                 return;
             }
             console.error('打包过程发生异常:', error);
             TaskManager.error('打包失败: ' + error.message);
+            operation.hideDelay = 3000;
             alert(`打包下载失败: ${error.message}`);
         } finally {
             operation.zipStream = null;
             TaskManager.setCancelable(false);
-            if (activePackDownload === operation) activePackDownload = null;
+            if (activeCancelableOperation === operation) {
+                activeCancelableOperation = null;
+                TaskManager.hide(operation.hideDelay ?? 2000);
+            }
         }
     });
 
@@ -1925,19 +1986,23 @@ document.addEventListener('DOMContentLoaded', () => {
 
 
     // 上传功能
-    async function getFolderContentsForUpload(encryptedId) {
+    async function getFolderContentsForUpload(encryptedId, signal) {
         try {
-            const res = await axios.get(`/api/folder/${encryptedId}?t=${Date.now()}`);
+            const res = await axios.get(`/api/folder/${encryptedId}?t=${Date.now()}`, { signal });
             return res.data.contents;
-        } catch (e) { return { folders: [], files: [] }; }
+        } catch (e) {
+            if (signal?.aborted) throw e;
+            return { folders: [], files: [] };
+        }
     }
 
-    async function ensureRemotePath(pathStr, rootId) {
+    async function ensureRemotePath(pathStr, rootId, signal) {
         if (!pathStr || pathStr === '' || pathStr === '.') return rootId;
         const parts = pathStr.split('/').filter(p => p.trim() !== '');
         let currentId = rootId;
         for (const part of parts) {
-            const contents = await getFolderContentsForUpload(currentId);
+            if (signal?.aborted) throw signal.reason || createUploadAbortError();
+            const contents = await getFolderContentsForUpload(currentId, signal);
             const existingFolder = contents.folders.find(f => f.name === part);
             if (existingFolder) {
                 currentId = existingFolder.encrypted_id;
@@ -1946,10 +2011,10 @@ document.addEventListener('DOMContentLoaded', () => {
                 TaskManager.show(`创建目录: ${part}`, 'fas fa-folder-plus');
                 try {
                     // 注意：这里的 parentId 需要是加密 ID
-                    await axios.post('/api/folder/create', { name: part, parentId: currentId });
+                    await axios.post('/api/folder/create', { name: part, parentId: currentId }, { signal });
                     
                     // 需要重新查询以获取新创建文件夹的加密 ID
-                    const updatedContents = await getFolderContentsForUpload(currentId);
+                    const updatedContents = await getFolderContentsForUpload(currentId, signal);
                     const newFolder = updatedContents.folders.find(f => f.name === part);
                     
                     if (newFolder) currentId = newFolder.encrypted_id;
@@ -2042,7 +2107,36 @@ document.addEventListener('DOMContentLoaded', () => {
     const DIRECT_UPLOAD_MIN_BYTES = 4 * 1024 * 1024; // ≥ 4 MB 优先走 S3 直传（不经过 Worker）
     const PROXY_UPLOAD_MAX_BYTES = 95 * 1024 * 1024; // Worker 单次请求体上限
 
-    const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+    const createUploadAbortError = () => Object.assign(new Error('上传已取消'), { name: 'AbortError' });
+
+    function isOperationCancelled(operation) {
+        return !!operation?.cancelled || !!operation?.controller?.signal?.aborted;
+    }
+
+    function throwIfOperationCancelled(operation) {
+        if (isOperationCancelled(operation)) throw operation.cancelError;
+    }
+
+    function sleep(ms, signal) {
+        return new Promise((resolve, reject) => {
+            if (signal?.aborted) {
+                reject(signal.reason instanceof Error ? signal.reason : createUploadAbortError());
+                return;
+            }
+            let timer;
+            const cleanup = () => signal?.removeEventListener('abort', onAbort);
+            const onAbort = () => {
+                clearTimeout(timer);
+                cleanup();
+                reject(signal.reason instanceof Error ? signal.reason : createUploadAbortError());
+            };
+            timer = setTimeout(() => {
+                cleanup();
+                resolve();
+            }, ms);
+            signal?.addEventListener('abort', onAbort, { once: true });
+        });
+    }
 
     function isRetryableError(error) {
         const status = error && error.response && error.response.status;
@@ -2050,17 +2144,21 @@ document.addEventListener('DOMContentLoaded', () => {
         return true; // 没有响应：网络错误 / 超时
     }
 
-    async function withRetry(fn, label) {
+    async function withRetry(fn, label, operation) {
         let lastError;
         for (let attempt = 0; attempt <= UPLOAD_MAX_RETRIES; attempt++) {
+            throwIfOperationCancelled(operation);
             try {
-                return await fn(attempt);
+                const result = await fn(attempt);
+                throwIfOperationCancelled(operation);
+                return result;
             } catch (error) {
+                if (isOperationCancelled(operation)) throw operation.cancelError;
                 lastError = error;
                 if (error.message === 'UNSUPPORTED' || !isRetryableError(error) || attempt === UPLOAD_MAX_RETRIES) break;
                 const delay = 800 * Math.pow(2, attempt);
                 TaskManager.show(`${label} 失败，${delay / 1000} 秒后重试 (${attempt + 1}/${UPLOAD_MAX_RETRIES})`, 'fas fa-redo');
-                await sleep(delay);
+                await sleep(delay, operation.controller.signal);
             }
         }
         throw lastError;
@@ -2092,21 +2190,46 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     // 预签名直传：浏览器用 PUT 直接把文件写到 S3
-    function putToSignedUrl(url, file, onProgress) {
+    function putToSignedUrl(url, file, onProgress, signal) {
         return new Promise((resolve, reject) => {
             const xhr = new XMLHttpRequest();
+            let settled = false;
+            const cleanup = () => signal?.removeEventListener('abort', abortRequest);
+            const finish = (handler, value) => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                handler(value);
+            };
+            const abortRequest = () => {
+                try { xhr.abort(); } catch (e) { /* the request may already be complete */ }
+                finish(reject, signal?.reason instanceof Error ? signal.reason : createUploadAbortError());
+            };
+
+            if (signal?.aborted) {
+                finish(reject, signal.reason instanceof Error ? signal.reason : createUploadAbortError());
+                return;
+            }
+
             xhr.open('PUT', url, true);
             xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
             xhr.upload.onprogress = onProgress;
             xhr.onload = () => (xhr.status >= 200 && xhr.status < 300)
-                ? resolve()
-                : reject(new Error(`直传失败 (HTTP ${xhr.status})`));
-            xhr.onerror = () => reject(new Error('直传网络错误（请确认存储桶已配置 CORS）'));
+                ? finish(resolve)
+                : finish(reject, new Error(`直传失败 (HTTP ${xhr.status})`));
+            xhr.onerror = () => finish(reject, new Error('直传网络错误（请确认存储桶已配置 CORS）'));
+            xhr.onabort = () => finish(reject, signal?.reason instanceof Error ? signal.reason : createUploadAbortError());
+            signal?.addEventListener('abort', abortRequest, { once: true });
+            if (signal?.aborted) {
+                abortRequest();
+                return;
+            }
             xhr.send(file);
         });
     }
 
-    async function uploadViaPresign(file, folderId, conflictMode, onProgress) {
+    async function uploadViaPresign(file, folderId, conflictMode, onProgress, operation) {
+        throwIfOperationCancelled(operation);
         let presign;
         try {
             presign = await axios.post('/api/upload/presign', {
@@ -2115,15 +2238,17 @@ document.addEventListener('DOMContentLoaded', () => {
                 size: file.size,
                 contentType: file.type || 'application/octet-stream',
                 conflictMode
-            });
+            }, { signal: operation.controller.signal });
         } catch (e) {
             // 后端不支持直传时会返回 400 且 supported:false，这里统一成 UNSUPPORTED 交给调用方回退
             if (e.response && e.response.data && e.response.data.supported === false) throw new Error('UNSUPPORTED');
             throw e;
         }
+        throwIfOperationCancelled(operation);
         if (!presign.data || !presign.data.supported) throw new Error('UNSUPPORTED');
 
-        await putToSignedUrl(presign.data.url, file, onProgress);
+        await putToSignedUrl(presign.data.url, file, onProgress, operation.controller.signal);
+        throwIfOperationCancelled(operation);
 
         const done = await axios.post('/api/upload/complete', {
             folderId,
@@ -2133,20 +2258,23 @@ document.addEventListener('DOMContentLoaded', () => {
             size: presign.data.size,
             contentType: file.type || 'application/octet-stream',
             conflictMode
-        });
+        }, { signal: operation.controller.signal });
         if (!done.data || !done.data.success) throw new Error((done.data && done.data.message) || '保存文件记录失败');
     }
 
     // 代理上传：文件经过 Worker（适合小文件，以及不支持直传的后端）
-    async function uploadViaProxy(file, folderId, conflictMode, onProgress) {
+    async function uploadViaProxy(file, folderId, conflictMode, onProgress, operation) {
+        throwIfOperationCancelled(operation);
         const formData = new FormData();
         formData.append('files', file, file.name);
         const thumb = await createImageThumbnail(file);
+        throwIfOperationCancelled(operation);
         if (thumb) formData.append('thumb_0', thumb, 'thumb.jpg');
 
         const res = await axios.post(`/upload?folderId=${encodeURIComponent(folderId)}&conflictMode=${conflictMode}`, formData, {
             headers: { 'Content-Type': 'multipart/form-data' },
-            onUploadProgress: onProgress
+            onUploadProgress: onProgress,
+            signal: operation.controller.signal
         });
 
         // 后端会返回每个文件的实际结果，不能只看 HTTP 200
@@ -2172,157 +2300,207 @@ document.addEventListener('DOMContentLoaded', () => {
 
         // 目标目录被加密且未解锁时，先提示而不是逐个文件失败
         if (!rootId) { alert('请先选择目标目录'); return; }
-
-        if(uploadModal) {
-            // 关闭上传窗口，使用右下角任务栏显示进度
-            uploadModal.style.display = 'none';
+        if (activeCancelableOperation) {
+            alert('已有任务正在进行，请先等待或取消当前任务');
+            return;
         }
 
-        if(document.getElementById('uploadForm')) document.getElementById('uploadForm').style.display = 'block';
-        if(progressArea) progressArea.style.display = 'none';
-
-        TaskManager.show('准备上传...', 'fas fa-cloud-upload-alt');
-
-        // 重置冲突解决状态
-        conflictResolutionState.applyToAll = false;
-        conflictResolutionState.choice = null;
-
-        const totalBytes = queue.reduce((acc, item) => acc + item.file.size, 0);
-        const progressByIndex = new Array(queue.length).fill(0);
-        let successCount = 0;
-        let failCount = 0;
-        let started = 0;
-        const failedFiles = [];
-        const recordFailure = (name, reason) => {
-            failCount++;
-            failedFiles.push(`${name}${reason ? '（' + reason + '）' : ''}`);
+        const operation = {
+            kind: 'upload',
+            controller: new AbortController(),
+            cancelled: false,
+            cancelError: createUploadAbortError(),
+            cancelStatus: '正在取消上传...'
         };
-        const pathCache = {}; pathCache[''] = rootId;
+        activeCancelableOperation = operation;
+        TaskManager.setCancelable(true, '取消上传');
 
-        const reportProgress = (index, loaded, label) => {
-            progressByIndex[index] = loaded;
-            const loadedGlobal = progressByIndex.reduce((a, b) => a + b, 0);
-            const percent = totalBytes > 0 ? Math.min(100, Math.round((loadedGlobal * 100) / totalBytes)) : 0;
-            TaskManager.update(percent, label);
-        };
-
-        // ---------- 阶段一（串行）：解析目录、验重、让用户决定冲突 ----------
-        const plan = [];
-        for (let i = 0; i < queue.length; i++) {
-            const item = queue[i];
-            const file = item.file;
-            const relPath = item.path || '';
-            let targetFolderId = rootId;
-            const statusMsg = `[${i + 1}/${queue.length}] 准备: ${file.name}`;
-            if(uploadStatusText) uploadStatusText.textContent = statusMsg;
-            TaskManager.show(statusMsg, 'fas fa-file-upload');
-
-            try {
-                if (pathCache[relPath]) targetFolderId = pathCache[relPath];
-                else { targetFolderId = await ensureRemotePath(relPath, rootId); pathCache[relPath] = targetFolderId; }
-
-                let conflictMode = 'rename';
-                let shouldUpload = true;
-
-                try {
-                    const checkRes = await axios.post('/api/file/check', {
-                        folderId: targetFolderId, 
-                        fileName: file.name
-                    });
-
-                    if (checkRes.data.exists) {
-                        if (conflictResolutionState.applyToAll && conflictResolutionState.choice) {
-                            conflictMode = conflictResolutionState.choice;
-                        } else {
-                            const result = await showConflictModal(`目标位置已存在文件: "${file.name}"`);
-                            conflictMode = result.choice;
-                            if (result.applyToAll) {
-                                conflictResolutionState.applyToAll = true;
-                                conflictResolutionState.choice = conflictMode;
-                            }
-                        }
-
-                        if (conflictMode === 'cancel') {
-                            for (let k = i; k < queue.length; k++) recordFailure(queue[k].file.name, '已取消');
-                            break;
-                        }
-                        if (conflictMode === 'skip') shouldUpload = false;
-                    }
-                } catch (checkErr) {
-                    console.warn('验重请求失败，将尝试直接重命名上传:', checkErr);
-                }
-
-                if (shouldUpload) plan.push({ index: i, file, targetFolderId, conflictMode });
-            } catch (error) {
-                recordFailure(file.name, error.response?.data?.message || error.message || '网络错误');
+        try {
+            if(uploadModal) {
+                // 关闭上传窗口，使用右下角任务栏显示进度
+                uploadModal.style.display = 'none';
             }
-        }
 
-        // ---------- 阶段二（并发）：真正上传，失败自动重试 ----------
-        let cursor = 0;
-        const runWorker = async () => {
-            while (cursor < plan.length) {
-                const task = plan[cursor++];
-                const { index, file, targetFolderId, conflictMode } = task;
-                const label = `[${++started}/${plan.length}] 上传: ${file.name}`;
-                if(uploadStatusText) uploadStatusText.textContent = label;
-                TaskManager.show(label, 'fas fa-cloud-upload-alt');
+            if(document.getElementById('uploadForm')) document.getElementById('uploadForm').style.display = 'block';
+            if(progressArea) progressArea.style.display = 'none';
 
-                const onProgress = (evt) => reportProgress(index, evt.loaded || 0, label);
+            TaskManager.show('准备上传...', 'fas fa-cloud-upload-alt');
+
+            // 重置冲突解决状态
+            conflictResolutionState.applyToAll = false;
+            conflictResolutionState.choice = null;
+
+            const totalBytes = queue.reduce((acc, item) => acc + item.file.size, 0);
+            const progressByIndex = new Array(queue.length).fill(0);
+            let successCount = 0;
+            let failCount = 0;
+            let started = 0;
+            const failedFiles = [];
+            const recordFailure = (name, reason) => {
+                failCount++;
+                failedFiles.push(`${name}${reason ? '（' + reason + '）' : ''}`);
+            };
+            const pathCache = {}; pathCache[''] = rootId;
+
+            const reportProgress = (index, loaded, label) => {
+                progressByIndex[index] = loaded;
+                const loadedGlobal = progressByIndex.reduce((a, b) => a + b, 0);
+                const percent = totalBytes > 0 ? Math.min(100, Math.round((loadedGlobal * 100) / totalBytes)) : 0;
+                TaskManager.update(percent, label);
+            };
+
+            // ---------- 阶段一（串行）：解析目录、验重、让用户决定冲突 ----------
+            const plan = [];
+            for (let i = 0; i < queue.length; i++) {
+                if (isOperationCancelled(operation)) break;
+                const item = queue[i];
+                const file = item.file;
+                const relPath = item.path || '';
+                let targetFolderId = rootId;
+                const statusMsg = `[${i + 1}/${queue.length}] 准备: ${file.name}`;
+                if(uploadStatusText) uploadStatusText.textContent = statusMsg;
+                TaskManager.show(statusMsg, 'fas fa-file-upload');
+
                 try {
-                    let done = false;
-                    if (file.size >= DIRECT_UPLOAD_MIN_BYTES) {
-                        try {
-                            await withRetry(() => uploadViaPresign(file, targetFolderId, conflictMode, onProgress), file.name);
-                            done = true;
-                        } catch (directError) {
-                            const unsupported = directError.message === 'UNSUPPORTED';
-                            if (unsupported && file.size > PROXY_UPLOAD_MAX_BYTES) {
-                                throw new Error('当前存储后端不支持直传，文件超过 95 MB，无法上传');
-                            }
-                            // 后端不支持直传，或直传失败但文件不大：回退到代理上传
-                            if (unsupported || file.size <= PROXY_UPLOAD_MAX_BYTES) {
-                                console.warn('直传不可用，改用代理上传:', directError.message);
+                    if (pathCache[relPath]) targetFolderId = pathCache[relPath];
+                    else {
+                        targetFolderId = await ensureRemotePath(relPath, rootId, operation.controller.signal);
+                        pathCache[relPath] = targetFolderId;
+                    }
+                    if (isOperationCancelled(operation)) break;
+
+                    let conflictMode = 'rename';
+                    let shouldUpload = true;
+
+                    try {
+                        const checkRes = await axios.post('/api/file/check', {
+                            folderId: targetFolderId,
+                            fileName: file.name
+                        }, { signal: operation.controller.signal });
+                        if (isOperationCancelled(operation)) break;
+
+                        if (checkRes.data.exists) {
+                            if (conflictResolutionState.applyToAll && conflictResolutionState.choice) {
+                                conflictMode = conflictResolutionState.choice;
                             } else {
-                                throw directError;
+                                const result = await showConflictModal(`目标位置已存在文件: "${file.name}"`, false, {
+                                    signal: operation.controller.signal
+                                });
+                                if (isOperationCancelled(operation)) break;
+                                conflictMode = result.choice;
+                                if (result.applyToAll) {
+                                    conflictResolutionState.applyToAll = true;
+                                    conflictResolutionState.choice = conflictMode;
+                                }
                             }
+
+                            if (conflictMode === 'cancel') {
+                                for (let k = i; k < queue.length; k++) recordFailure(queue[k].file.name, '已取消');
+                                break;
+                            }
+                            if (conflictMode === 'skip') shouldUpload = false;
                         }
+                    } catch (checkErr) {
+                        if (isOperationCancelled(operation)) break;
+                        console.warn('验重请求失败，将尝试直接重命名上传:', checkErr);
                     }
-                    if (!done) {
-                        await withRetry(() => uploadViaProxy(file, targetFolderId, conflictMode, onProgress), file.name);
-                    }
-                    progressByIndex[index] = file.size;
-                    successCount++;
+
+                    if (isOperationCancelled(operation)) break;
+                    if (shouldUpload) plan.push({ index: i, file, targetFolderId, conflictMode });
                 } catch (error) {
+                    if (isOperationCancelled(operation)) break;
                     recordFailure(file.name, error.response?.data?.message || error.message || '网络错误');
                 }
             }
-        };
 
-        if (plan.length > 0) {
-            const workers = [];
-            for (let w = 0; w < Math.min(UPLOAD_CONCURRENCY, plan.length); w++) workers.push(runWorker());
-            await Promise.all(workers);
-        }
+            // ---------- 阶段二（并发）：真正上传，失败自动重试 ----------
+            let cursor = 0;
+            const runWorker = async () => {
+                while (cursor < plan.length && !isOperationCancelled(operation)) {
+                    const task = plan[cursor++];
+                    const { index, file, targetFolderId, conflictMode } = task;
+                    const label = `[${++started}/${plan.length}] 上传: ${file.name}`;
+                    if(uploadStatusText) uploadStatusText.textContent = label;
+                    TaskManager.show(label, 'fas fa-cloud-upload-alt');
 
-        let resultMsg = `上传结束。\n成功: ${successCount}\n失败: ${failCount}`;
-        if (failedFiles.length > 0) {
-            resultMsg += `\n\n失败明细：\n` + failedFiles.slice(0, 10).join('\n');
-            if (failedFiles.length > 10) resultMsg += `\n... 其余 ${failedFiles.length - 10} 项`;
-        }
-        if (failCount > 0) {
-            alert(resultMsg);
-            TaskManager.error ? TaskManager.error('部分文件上传失败') : TaskManager.show('部分文件上传失败');
-        } else {
-            TaskManager.success('所有文件上传完成');
-        }
+                    const onProgress = (evt) => reportProgress(index, evt.loaded || 0, label);
+                    try {
+                        let done = false;
+                        if (file.size >= DIRECT_UPLOAD_MIN_BYTES) {
+                            try {
+                                await withRetry(
+                                    () => uploadViaPresign(file, targetFolderId, conflictMode, onProgress, operation),
+                                    file.name,
+                                    operation
+                                );
+                                done = true;
+                            } catch (directError) {
+                                if (isOperationCancelled(operation)) return;
+                                const unsupported = directError.message === 'UNSUPPORTED';
+                                if (unsupported && file.size > PROXY_UPLOAD_MAX_BYTES) {
+                                    throw new Error('当前存储后端不支持直传，文件超过 95 MB，无法上传');
+                                }
+                                // 后端不支持直传，或直传失败但文件不大：回退到代理上传
+                                if (unsupported || file.size <= PROXY_UPLOAD_MAX_BYTES) {
+                                    console.warn('直传不可用，改用代理上传:', directError.message);
+                                } else {
+                                    throw directError;
+                                }
+                            }
+                        }
+                        if (!done && !isOperationCancelled(operation)) {
+                            await withRetry(
+                                () => uploadViaProxy(file, targetFolderId, conflictMode, onProgress, operation),
+                                file.name,
+                                operation
+                            );
+                        }
+                        if (isOperationCancelled(operation)) return;
+                        progressByIndex[index] = file.size;
+                        successCount++;
+                    } catch (error) {
+                        if (isOperationCancelled(operation)) return;
+                        recordFailure(file.name, error.response?.data?.message || error.message || '网络错误');
+                    }
+                }
+            };
 
-        setTimeout(() => {
-            if(uploadForm) uploadForm.reset();
-            if(uploadStatusText) uploadStatusText.textContent = '';
-            reloadCurrentView();
-            updateQuota();
-        }, 1000);
+            if (plan.length > 0 && !isOperationCancelled(operation)) {
+                const workers = [];
+                for (let w = 0; w < Math.min(UPLOAD_CONCURRENCY, plan.length); w++) workers.push(runWorker());
+                await Promise.all(workers);
+            }
+
+            let resultMsg = `上传结束。\n成功: ${successCount}\n失败: ${failCount}`;
+            if (failedFiles.length > 0) {
+                resultMsg += `\n\n失败明细：\n` + failedFiles.slice(0, 10).join('\n');
+                if (failedFiles.length > 10) resultMsg += `\n... 其余 ${failedFiles.length - 10} 项`;
+            }
+            if (isOperationCancelled(operation)) {
+                TaskManager.cancelled(`上传已取消 · 已完成 ${successCount}/${queue.length} 个`);
+                operation.hideDelay = 2500;
+            } else if (failCount > 0) {
+                alert(resultMsg);
+                TaskManager.error ? TaskManager.error('部分文件上传失败') : TaskManager.show('部分文件上传失败');
+                operation.hideDelay = 3000;
+            } else {
+                TaskManager.success('所有文件上传完成');
+                operation.hideDelay = 2000;
+            }
+
+            setTimeout(() => {
+                if(uploadForm) uploadForm.reset();
+                if(uploadStatusText) uploadStatusText.textContent = '';
+                reloadCurrentView();
+                updateQuota();
+            }, 1000);
+        } finally {
+            TaskManager.setCancelable(false);
+            if (activeCancelableOperation === operation) {
+                activeCancelableOperation = null;
+                TaskManager.hide(operation.hideDelay ?? 2000);
+            }
+        }
     }
 
     // 绑定上传相关事件

@@ -288,15 +288,16 @@ body.auth-page {
 .mini-progress-track { width: 80px; height: 4px; flex: 0 0 80px; background: #555; border-radius: 3px; overflow: hidden; }
 .mini-progress-fill { height: 100%; background: var(--primary-color); transition: width 0.2s; }
 .task-cancel-btn {
-    display: none; width: 24px; height: 24px; flex: 0 0 24px;
-    align-items: center; justify-content: center; padding: 0;
-    border: 0; border-radius: 50%; background: #dc3545; color: #fff;
-    cursor: pointer; line-height: 1; font-size: 12px;
+    display: none; min-width: 58px; height: 28px; flex: 0 0 auto;
+    align-items: center; justify-content: center; gap: 6px; padding: 0 10px;
+    border: 0; border-radius: 16px; background: #dc3545; color: #fff;
+    cursor: pointer; line-height: 1; font-size: 12px; font-weight: 600; white-space: nowrap;
 }
 .task-status-bar.cancelable .task-cancel-btn { display: inline-flex; }
 .task-cancel-btn:hover { background: #bd2130; }
 .task-cancel-btn:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
 .task-cancel-btn:disabled { opacity: 0.7; cursor: wait; }
+.task-cancel-btn[hidden] { display: none !important; }
 @media (max-width: 520px) {
     .task-status-bar { right: 10px; max-width: calc(100vw - 20px); padding: 10px 14px; gap: 8px; }
     .task-info { gap: 7px; }
