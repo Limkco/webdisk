@@ -78,7 +78,12 @@ test('rootless PaaS installer creates a start command that honors the platform p
     assert.ok(runner.includes('export NODE_DATA_DIR="${NODE_DATA_DIR:-' + join(homeDirectory, 'persistent-data') + '}"'), runner);
     assert.ok(runner.includes('export NODE_DB_PATH="${NODE_DB_PATH:-$NODE_DATA_DIR/webdisk.sqlite}"'), runner);
     assert.ok(runner.includes('export NODE_STORAGE_ROOT="${NODE_STORAGE_ROOT:-$NODE_DATA_DIR/storage}"'), runner);
-    assert.match(await readFile(join(homeDirectory, 'npm-args'), 'utf8'), /--omit=dev/);
+    const npmArgs = (await readFile(join(homeDirectory, 'npm-args'), 'utf8')).trim().split(/\r?\n/);
+    assert.ok(npmArgs.includes('--omit=dev'), npmArgs.join('\n'));
+    const npmCacheOption = npmArgs.indexOf('--cache');
+    assert.notEqual(npmCacheOption, -1, npmArgs.join('\n'));
+    assert.match(npmArgs[npmCacheOption + 1], /npm-cache$/);
+    assert.doesNotMatch(npmArgs[npmCacheOption + 1], /\/\.npm\//);
 
     const runtimeEnv = { ...installEnv, PORT: '24567', NODE_DATA_DIR: '/mnt/persistent/webdisk' };
     const runtime = spawnSync('bash', [runnerPath], { encoding: 'utf8', env: runtimeEnv });
@@ -229,7 +234,9 @@ test('rootless PaaS Node fallback only extracts runtime and npm and reports quot
     assert.match(extractedMembers, /node-v22\.24\.0-linux-x64\/bin\/npm/);
     assert.match(extractedMembers, /node-v22\.24\.0-linux-x64\/lib\/node_modules\/npm/);
     assert.doesNotMatch(extractedMembers, /node-v22\.24\.0-linux-x64\/include/);
-    assert.match(await readFile(join(homeDirectory, 'bundled-npm-args'), 'utf8'), /--omit=dev/);
+    const bundledNpmArgs = (await readFile(join(homeDirectory, 'bundled-npm-args'), 'utf8')).trim().split(/\r?\n/);
+    assert.ok(bundledNpmArgs.includes('--omit=dev'), bundledNpmArgs.join('\n'));
+    assert.ok(bundledNpmArgs.includes('--cache'), bundledNpmArgs.join('\n'));
 
     const nodeInstallRoot = join(homeDirectory, '.local', 'opt', 'webdisk-node');
     await rm(join(homeDirectory, 'webdisk'), { recursive: true, force: true });
@@ -249,7 +256,9 @@ test('rootless PaaS Node fallback only extracts runtime and npm and reports quot
     const nodeOnlyMembers = await readFile(join(homeDirectory, 'node-tar-args'), 'utf8');
     assert.match(nodeOnlyMembers, /node-v22\.24\.0-linux-x64\/bin\/node/);
     assert.doesNotMatch(nodeOnlyMembers, /node-v22\.24\.0-linux-x64\/(?:bin\/npm|lib\/node_modules\/npm|include)/);
-    assert.match(await readFile(join(homeDirectory, 'system-npm-args'), 'utf8'), /--omit=dev/);
+    const systemNpmArgs = (await readFile(join(homeDirectory, 'system-npm-args'), 'utf8')).trim().split(/\r?\n/);
+    assert.ok(systemNpmArgs.includes('--omit=dev'), systemNpmArgs.join('\n'));
+    assert.ok(systemNpmArgs.includes('--cache'), systemNpmArgs.join('\n'));
 });
 
 test('rootless PaaS installer explains how to proceed when Node is too old and xz is missing', async t => {

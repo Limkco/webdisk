@@ -199,10 +199,16 @@ fi
 [[ -d "$ASSETS_DIR" ]] || die "静态资源目录不存在：$ASSETS_DIR"
 
 log '正在安装生产依赖…'
-(
+# Use an isolated, disposable cache instead of the account-wide ~/.npm cache.
+NPM_CACHE_DIR="$TMP_DIR/npm-cache"
+if ! (
     cd -- "$INSTALL_DIR"
-    PATH="$(dirname -- "$NODE_BIN"):$PATH" "$NPM_BIN" install --omit=dev --no-audit --no-fund
-)
+    PATH="$(dirname -- "$NODE_BIN"):$PATH" "$NPM_BIN" install \
+        --omit=dev --no-audit --no-fund --cache "$NPM_CACHE_DIR"
+); then
+    die 'npm 生产依赖安装失败；请确认磁盘配额可用，并确保没有其他安装进程同时修改此安装目录。'
+fi
+rm -rf -- "$NPM_CACHE_DIR"
 
 RUNNER="$INSTALL_DIR/start-webdisk.sh"
 {
