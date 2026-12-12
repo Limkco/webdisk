@@ -93,6 +93,24 @@ test('failed D1 replacement rolls back every table and removes staging tables', 
     }
 });
 
+test('restore-file rejects an oversized multipart request before Hono buffers/parses its body', async t => {
+    const app = await createTestApp();
+    t.after(() => app.d1.close());
+
+    const requestLimit = BACKUP_LIMITS.maxEnvelopeBytes + 64 * 1024;
+    const response = await app.request('/api/admin/backups/restore-file', {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'multipart/form-data; boundary=oversized',
+            'Content-Length': String(requestLimit + 1)
+        },
+        body: 'x'
+    });
+    assert.equal(response.status, 413, await response.clone().text());
+    assert.equal((await response.json()).message, '备份文件超过安全大小上限');
+    assert.equal((await app.db.get("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name LIKE 'backup_stage_%'")).n, 0);
+});
+
 test('admin can export and restore with the shared short key under the Workers PBKDF2 limit', async (t) => {
     t.mock.method(console, 'warn', () => {});
     const originalDeriveKey = crypto.subtle.deriveKey.bind(crypto.subtle);

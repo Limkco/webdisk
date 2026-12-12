@@ -45,8 +45,12 @@ let ipSeq = 0;
 // 限速器是进程内全局状态，测试里给每个请求一个独立的客户端 IP，避免互相干扰
 async function call(env, path, init = {}, c = ctx()) {
     const headers = new Headers(init.headers || {});
+    const method = String(init.method || 'GET').toUpperCase();
     if (!headers.has('accept')) headers.set('accept', 'text/html');
     if (!headers.has('cf-connecting-ip')) headers.set('cf-connecting-ip', `10.1.0.${++ipSeq}`);
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(method) && !headers.has('origin')) {
+        headers.set('origin', new URL(`${BASE}${path}`).origin);
+    }
     const response = await worker.fetch(new Request(`${BASE}${path}`, { ...init, headers }), env, c);
     // Cloudflare keeps waitUntil work alive after the response. In these tests the SQL.js
     // database is closed at teardown, so drain that work first rather than racing DB.close().

@@ -13,7 +13,7 @@
     const VIDEO_EXT = ['mp4', 'webm', 'mov', 'm4v', 'ogv'];
     const AUDIO_EXT = ['mp3', 'wav', 'ogg', 'flac', 'm4a', 'aac', 'opus'];
     const TEXT_EXT = [
-        'txt', 'md', 'markdown', 'js', 'mjs', 'ts', 'tsx', 'jsx', 'html', 'htm', 'css', 'scss', 'less', 'json', 'xml',
+        'txt', 'md', 'markdown', 'js', 'mjs', 'ts', 'tsx', 'jsx', 'html', 'htm', 'css', 'scss', 'less', 'json', 'xml', 'svg',
         'py', 'java', 'c', 'cpp', 'h', 'hpp', 'go', 'rs', 'rb', 'php', 'sh', 'bash', 'sql', 'yaml', 'yml', 'toml',
         'ini', 'conf', 'log', 'vue', 'kt', 'swift', 'lua', 'diff', 'patch', 'csv'
     ];
@@ -41,6 +41,16 @@
 
     function extOf(name) {
         return String(name || '').split('.').pop().toLowerCase();
+    }
+
+    function isSvgFile(name, mimetype) {
+        const type = String(mimetype || '').split(';', 1)[0].trim().toLowerCase();
+        return extOf(name) === 'svg' || type === 'image/svg+xml';
+    }
+
+    function isImagePreview(name, mimetype) {
+        if (isSvgFile(name, mimetype)) return false;
+        return IMAGE_EXT.includes(extOf(name)) || (mimetype || '').startsWith('image/');
     }
 
     function iconClass(name, mimetype) {
@@ -78,7 +88,7 @@
     // ---------------- 预览 ----------------
     async function buildPreview(name, mimetype, previewUrl) {
         const ext = extOf(name);
-        if (IMAGE_EXT.includes(ext) || (mimetype || '').startsWith('image/')) {
+        if (isImagePreview(name, mimetype)) {
             return `<img src="${escapeHtml(previewUrl)}" alt="${escapeHtml(name)}">`;
         }
         if (VIDEO_EXT.includes(ext) || (mimetype || '').startsWith('video/')) {
@@ -90,7 +100,7 @@
         if (ext === 'pdf' || mimetype === 'application/pdf') {
             return `<iframe src="${escapeHtml(previewUrl)}" title="${escapeHtml(name)}"></iframe>`;
         }
-        if (TEXT_EXT.includes(ext) || (mimetype || '').startsWith('text/')) {
+        if (TEXT_EXT.includes(ext) || (mimetype || '').startsWith('text/') || isSvgFile(name, mimetype)) {
             const res = await axios.get(previewUrl, { responseType: 'text', transformResponse: [(data) => data] });
             const text = typeof res.data === 'string' ? res.data : String(res.data ?? '');
             if (ext === 'md' || ext === 'markdown') {
@@ -200,7 +210,7 @@
         const filesHtml = (data.files || []).map(file => {
             const ext = extOf(file.name);
             let icon;
-            if (IMAGE_EXT.includes(ext) || (file.mimetype || '').startsWith('image/')) {
+            if (isImagePreview(file.name, file.mimetype)) {
                 icon = `<img src="/share/preview/${escapeHtml(token)}/${encodeURIComponent(file.id)}" alt="" loading="lazy">`;
             } else if (VIDEO_EXT.includes(ext) || (file.mimetype || '').startsWith('video/')) {
                 icon = `<video src="/share/preview/${escapeHtml(token)}/${encodeURIComponent(file.id)}#t=0.1" preload="metadata" muted></video>`;

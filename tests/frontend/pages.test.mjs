@@ -83,6 +83,28 @@ test('share.js：文件夹浏览、面包屑、预览弹窗', async () => {
     assert.deepEqual(errors, []);
 });
 
+test('share.js：SVG 分享预览显示为文本而不是活动图像', async () => {
+    const { window, document, errors } = boot('share.html', { url: 'http://localhost/share/view/file/tokSvg' });
+    stubAxios(window, {
+        'GET /api/public/share/tokSvg': { data: {
+            type: 'file', name: 'vector.svg', size: 64, mimetype: 'image/svg+xml',
+            downloadUrl: '/share/download/tokSvg', previewUrl: '/share/preview/tokSvg',
+            viewCount: 0, downloadCount: 0, remaining: null, expiresAt: null
+        } },
+        'GET /share/preview/tokSvg': { data: '<svg><script>unsafe()</script></svg>' }
+    }, []);
+
+    await tick(100);
+    window.eval(readPublic('share.js'));
+    await tick(30);
+
+    const preview = document.querySelector('.preview-box');
+    assert.ok(preview.querySelector('pre'), 'SVG 源码应按文本预览');
+    assert.equal(preview.querySelector('img, svg, script'), null, '不应将 SVG 源码插入活动 DOM');
+    assert.match(preview.textContent, /<svg>/);
+    assert.deepEqual(errors, []);
+});
+
 test('share.js：失效链接给出明确提示', async () => {
     const { window, document, errors } = boot('share.html', { url: 'http://localhost/share/view/file/gone' });
     stubAxios(window, {
