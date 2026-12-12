@@ -261,15 +261,179 @@ test('multi-source reconciliation scopes missing references, versions, and orpha
     assert.equal(firstReport.removedOrphans, 0);
     assert.equal(first.objects.has(secondKey), true, 'a truthy string must not trigger destructive cleanup');
 
-    const deleted = await app.json('/api/admin/reconcile', {
+    const scanWithLegacyFlag = await app.json('/api/admin/reconcile', {
         userId, storageId: 's3-first', deleteOrphans: true
     });
+    assert.equal(scanWithLegacyFlag.status, 200, await scanWithLegacyFlag.clone().text());
+    assert.equal((await scanWithLegacyFlag.json()).removedOrphans, 0);
+    assert.equal(first.objects.has(secondKey), true, 'the scan endpoint is read-only even when given the legacy deletion flag');
+    assert.equal(first.objects.has(secondVersionKey), true);
+    const lateOrphanKey = `${userId}/${rootId}/appeared-after-scan.bin`;
+    first.objects.set(lateOrphanKey, { body: Buffer.from('late orphan'), type: 'application/octet-stream' });
+
+    const deleted = await app.json('/api/admin/reconcile/action', {
+        userId, storageId: 's3-first', action: 'deleteOrphans', orphans: [secondKey, secondVersionKey]
+    });
     assert.equal(deleted.status, 200, await deleted.clone().text());
-    assert.equal((await deleted.json()).removedOrphans, 2);
+    const deletedResult = await deleted.json();
+    assert.equal(deletedResult.removedOrphans, 2);
+    assert.equal(deletedResult.skippedOrphans, 0, 'all approved objects remained orphans; the new object was not part of the approved set');
     assert.equal(first.objects.has(secondKey), false);
     assert.equal(first.objects.has(secondVersionKey), false);
+    assert.equal(first.objects.has(lateOrphanKey), true, 'new objects not in the reviewed scan are not deleted');
     assert.equal(second.objects.has(secondKey), true, 'deleting source-local orphans leaves the other source untouched');
     assert.equal(second.objects.has(secondVersionKey), true);
+});
+
+test('missing-record cleanup is source-scoped, removes local metadata, and leaves remote version objects for explicit orphan cleanup', async t => {
+    const first = await startFakeS3();
+    const second = await startFakeS3();
+    t.after(() => { first.server.close(); second.server.close(); });
+    const app = await createTestApp({ config: {
+        defaultStorageId: 's3-first',
+        storages: [
+            { id: 's3-first', type: 's3', name: 'First S3', enabled: true,
+                config: { endpoint: first.endpoint, bucketName: 'bucket', accessKeyId: 'key', secretAccessKey: 'secret' } },
+            { id: 's3-second', type: 's3', name: 'Second S3', enabled: true,
+                config: { endpoint: second.endpoint, bucketName: 'bucket', accessKeyId: 'key', secretAccessKey: 'secret' } }
+        ]
+    } });
+    t.after(() => app.d1.close());
+    const userId = app.accounts.tester.id;
+    const rootId = app.accounts.tester.rootId;
+    const missingKey = `${userId}/${rootId}/missing.bin`;
+    const liveOtherSourceKey = `${userId}/${rootId}/other-source.bin`;
+    const otherSourceVersionKey = `${userId}/${rootId}/other-source-version.bin`;
+    const versionKey = `${userId}/${rootId}/historical-version.bin`;
+    const messageId = 'missing-file-row';
+    const otherMessageId = 'other-source-row';
+    first.objects.set(versionKey, { body: Buffer.from('old version'), type: 'application/octet-stream' });
+    second.objects.set(liveOtherSourceKey, { body: Buffer.from('other source'), type: 'application/octet-stream' });
+    second.objects.set(otherSourceVersionKey, { body: Buffer.from('other source version'), type: 'application/octet-stream' });
+    await addFile(app.db, {
+        message_id: messageId, fileName: 'missing.bin', mimetype: 'application/octet-stream',
+        file_id: missingKey, date: Date.now(), size: 7
+    }, rootId, userId, 's3', 's3-first');
+    await addFile(app.db, {
+        message_id: otherMessageId, fileName: 'other-source.bin', mimetype: 'application/octet-stream',
+        file_id: liveOtherSourceKey, date: Date.now(), size: 12
+    }, rootId, userId, 's3', 's3-second');
+    await app.db.run(
+        `INSERT INTO file_versions (message_id, user_id, file_id, storage_type, storage_id, size, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [messageId, userId, versionKey, 's3', 's3-first', 11, Date.now()]
+    );
+    await app.db.run(
+        `INSERT INTO file_versions (message_id, user_id, file_id, storage_type, storage_id, size, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [messageId, userId, otherSourceVersionKey, 's3', 's3-second', 21, Date.now()]
+    );
+    await app.db.run(
+        `INSERT INTO shares (token, item_type, item_id, user_id, created_at)
+         VALUES (?, 'file', ?, ?, ?)`,
+        ['share-missing-file-row', messageId, userId, Date.now()]
+    );
+
+    const scanResponse = await app.json('/api/admin/reconcile', { userId, storageId: 's3-first' });
+    assert.equal(scanResponse.status, 200, await scanResponse.clone().text());
+    const report = (await scanResponse.json()).report;
+    assert.deepEqual(report.missing.map(item => item.messageId), [messageId]);
+    assert.deepEqual(report.orphans, [], 'a referenced historical version is not initially an orphan');
+
+    const cleanup = await app.json('/api/admin/reconcile/action', {
+        userId, storageId: 's3-first', action: 'cleanupMissing',
+        missing: report.missing.map(item => ({ messageId: item.messageId, fileId: item.fileId }))
+    });
+    assert.equal(cleanup.status, 200, await cleanup.clone().text());
+    assert.deepEqual((await cleanup.json()).removedMissing, 1);
+    assert.equal(await app.db.get('SELECT message_id FROM files WHERE message_id = ?', [messageId]), null);
+    assert.ok(await app.db.get('SELECT message_id FROM files WHERE message_id = ?', [otherMessageId]),
+        'a file record on another source must remain untouched');
+    assert.equal(await app.db.get('SELECT token FROM shares WHERE token = ?', ['share-missing-file-row']), null);
+    assert.equal(await app.db.get('SELECT file_id FROM file_versions WHERE message_id = ? AND storage_id = ?', [messageId, 's3-first']), null);
+    assert.deepEqual(await app.db.get('SELECT file_id FROM file_versions WHERE message_id = ? AND storage_id = ?', [messageId, 's3-second']), {
+        file_id: otherSourceVersionKey
+    }, 'versions belonging to another source must remain even when they share a message ID');
+    assert.equal(first.objects.has(versionKey), true, 'record cleanup must not delete a historical object from remote storage');
+    assert.equal(second.objects.has(liveOtherSourceKey), true);
+    assert.equal(second.objects.has(otherSourceVersionKey), true);
+
+    const afterCleanup = await app.json('/api/admin/reconcile', { userId, storageId: 's3-first' });
+    assert.equal(afterCleanup.status, 200, await afterCleanup.clone().text());
+    const afterCleanupReport = (await afterCleanup.json()).report;
+    assert.deepEqual(afterCleanupReport.orphans.map(item => item.fileId), [versionKey],
+        'the retained historical object becomes an orphan only after its local version metadata is removed');
+    const deleteVersionObject = await app.json('/api/admin/reconcile/action', {
+        userId, storageId: 's3-first', action: 'deleteOrphans',
+        orphans: afterCleanupReport.orphans.map(item => item.fileId)
+    });
+    assert.equal(deleteVersionObject.status, 200, await deleteVersionObject.clone().text());
+    assert.equal((await deleteVersionObject.json()).removedOrphans, 1);
+    assert.equal(first.objects.has(versionKey), false);
+    assert.equal(second.objects.has(liveOtherSourceKey), true);
+});
+
+test('missing-record cleanup skips permission and network errors, including errors during the final HEAD recheck', async t => {
+    const headCounts = new Map();
+    const app = await createTestApp({
+        config: { storageMode: 'r2' },
+        env: { R2: {
+            async head(key) {
+                const count = (headCounts.get(key) || 0) + 1;
+                headCounts.set(key, count);
+                if (key.endsWith('/access-denied.bin')) throw new Error('403 AccessDenied');
+                if (key.endsWith('/empty-error.bin')) throw new Error('');
+                if (key.endsWith('/flaky.bin') && count >= 3) throw new Error('network timeout');
+                return null;
+            },
+            async list() { return { objects: [], truncated: false }; }
+        } }
+    });
+    t.after(() => app.d1.close());
+    const userId = app.accounts.tester.id;
+    const rootId = app.accounts.tester.rootId;
+    const deniedId = 'access-denied-record';
+    const emptyErrorId = 'empty-error-record';
+    const flakyId = 'flaky-record';
+    const deniedKey = `${userId}/${rootId}/access-denied.bin`;
+    const emptyErrorKey = `${userId}/${rootId}/empty-error.bin`;
+    const flakyKey = `${userId}/${rootId}/flaky.bin`;
+    await addFile(app.db, {
+        message_id: deniedId, fileName: 'access-denied.bin', mimetype: 'application/octet-stream',
+        file_id: deniedKey, date: Date.now(), size: 4
+    }, rootId, userId, 'r2', 'r2');
+    await addFile(app.db, {
+        message_id: emptyErrorId, fileName: 'empty-error.bin', mimetype: 'application/octet-stream',
+        file_id: emptyErrorKey, date: Date.now(), size: 5
+    }, rootId, userId, 'r2', 'r2');
+    await addFile(app.db, {
+        message_id: flakyId, fileName: 'flaky.bin', mimetype: 'application/octet-stream',
+        file_id: flakyKey, date: Date.now(), size: 5
+    }, rootId, userId, 'r2', 'r2');
+
+    const scanResponse = await app.json('/api/admin/reconcile', { userId, storageId: 'r2' });
+    assert.equal(scanResponse.status, 200, await scanResponse.clone().text());
+    const missing = (await scanResponse.json()).report.missing;
+    assert.equal(missing.length, 3);
+    assert.match(missing.find(item => item.messageId === deniedId).error, /AccessDenied/);
+    assert.equal(missing.find(item => item.messageId === emptyErrorId).error, '对象状态检查失败',
+        'an exception with an empty message must remain an error rather than become a confirmed absence');
+    assert.equal(missing.find(item => item.messageId === flakyId).error, null);
+
+    const cleanup = await app.json('/api/admin/reconcile/action', {
+        userId, storageId: 'r2', action: 'cleanupMissing',
+        missing: missing.filter(item => item.error == null).map(item => ({ messageId: item.messageId, fileId: item.fileId }))
+    });
+    assert.equal(cleanup.status, 200, await cleanup.clone().text());
+    const result = await cleanup.json();
+    assert.equal(result.removedMissing, 0);
+    assert.equal(result.skippedMissing, 1);
+    assert.ok(await app.db.get('SELECT message_id FROM files WHERE message_id = ?', [deniedId]));
+    assert.ok(await app.db.get('SELECT message_id FROM files WHERE message_id = ?', [emptyErrorId]));
+    assert.ok(await app.db.get('SELECT message_id FROM files WHERE message_id = ?', [flakyId]));
+    assert.equal(headCounts.get(deniedKey), 2, 'permission failures are not retried as if the object were absent');
+    assert.equal(headCounts.get(emptyErrorKey), 2, 'empty error messages are preserved as failed checks');
+    assert.equal(headCounts.get(flakyKey), 3, 'a transient error during the final verification does not trigger deletion');
 });
 
 test('reconciliation refuses to expose or delete foreign-user, unsafe, hidden, and directory-marker keys', async t => {
@@ -293,6 +457,11 @@ test('reconciliation refuses to expose or delete foreign-user, unsafe, hidden, a
     t.after(() => app.d1.close());
     const deleted = [];
     const userId = app.accounts.tester.id;
+    const submittedCandidates = [
+        `${userId}/orphan.bin`, `${userId + 1}/other-user.bin`,
+        `${userId}/../${userId + 1}/escape.bin`, `${userId}/.hidden`,
+        `${userId}/private/.hidden/nested.bin`, `${userId}/directory/`
+    ];
 
     const response = await app.json('/api/admin/reconcile', {
         userId, storageId: 'r2', deleteOrphans: true
@@ -300,8 +469,34 @@ test('reconciliation refuses to expose or delete foreign-user, unsafe, hidden, a
     assert.equal(response.status, 200, await response.clone().text());
     const body = await response.json();
     assert.deepEqual(body.report.orphans.map(orphan => orphan.fileId), [`${userId}/orphan.bin`]);
-    assert.equal(body.removedOrphans, 1);
-    assert.deepEqual(deleted, [[`${userId}/orphan.bin`]], 'cleanup is locally constrained to safe objects in the selected user namespace');
+    assert.equal(body.removedOrphans, 0, 'scanning must not delete any object');
+    assert.deepEqual(deleted, [], 'the read-only scan never calls the storage deletion API');
+
+    const cleanup = await app.json('/api/admin/reconcile/action', {
+        userId, storageId: 'r2', action: 'deleteOrphans', orphans: submittedCandidates
+    });
+    assert.equal(cleanup.status, 200, await cleanup.clone().text());
+    assert.equal((await cleanup.json()).removedOrphans, 1);
+    assert.deepEqual(deleted, [[`${userId}/orphan.bin`]], 'deletion is locally constrained to safe objects in the selected user namespace');
+});
+
+test('orphan deletion refuses to proceed when the server-side re-scan cannot list storage', async t => {
+    const deleted = [];
+    const app = await createTestApp({
+        config: { storageMode: 'r2' },
+        env: { R2: {
+            async list() { throw new Error('bucket permission denied'); },
+            async delete(keys) { deleted.push(keys); }
+        } }
+    });
+    t.after(() => app.d1.close());
+    const userId = app.accounts.tester.id;
+    const response = await app.json('/api/admin/reconcile/action', {
+        userId, storageId: 'r2', action: 'deleteOrphans', orphans: [`${userId}/1/old-orphan.bin`]
+    });
+    assert.equal(response.status, 409, await response.clone().text());
+    assert.match((await response.json()).message, /未完成，未删除任何对象/);
+    assert.deepEqual(deleted, [], 'a failed re-scan never reaches the deletion API');
 });
 
 test('admin scan reports asynchronous listing failures in the stream and service log', async t => {

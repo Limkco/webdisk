@@ -246,7 +246,8 @@ export class WebDAVStorage {
     // 仅查询对象元信息（提交直传结果时用于确认对象确实存在及其大小）
     async head(fileId) {
         const res = await fetch(this.urlFor(fileId), { method: 'HEAD', headers: this.authHeaders() });
-        if (!res.ok) return null;
+        if (res.status === 404 || res.status === 410) return null;
+        if (!res.ok) throw new Error(`WebDAV HEAD failed: ${res.status} ${res.statusText || ''}`.trim());
         return {
             size: Number(res.headers.get('Content-Length') || 0),
             contentType: res.headers.get('Content-Type') || null

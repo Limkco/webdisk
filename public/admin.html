@@ -424,7 +424,7 @@
 
     <div class="section">
         <h3><i class="fas fa-balance-scale"></i> 存储对账</h3>
-        <p style="font-size:0.85rem; color:#666; margin-top:0;">检查选定存储源中的数据库记录与对象是否一致：找出“记录存在但对象丢失”的文件，以及“对象存在但没有任何记录引用”的孤儿对象。</p>
+        <p style="font-size:0.85rem; color:#666; margin-top:0;">对账只检查并展示结果，不会在扫描时删除数据。完成后可分别清理已确认丢失的数据库记录，或删除无记录引用的远端孤儿对象；网络/权限错误不会被当作对象丢失。</p>
         <div class="form-row" style="align-items:flex-end;">
             <div class="form-group">
                 <label for="reconcileStorageSelect">存储源:</label>
@@ -433,11 +433,6 @@
             <div class="form-group">
                 <label for="reconcileUserSelect">用户:</label>
                 <select id="reconcileUserSelect" class="form-control"></select>
-            </div>
-            <div class="form-group" style="flex:0 0 auto;">
-                <label class="checkbox-label" style="display:flex; align-items:center; gap:6px; font-size:0.85rem; cursor:pointer;">
-                    <input type="checkbox" id="reconcileDeleteOrphans"> 同时删除孤儿对象
-                </label>
             </div>
             <div class="form-group" style="flex:0 0 auto;">
                 <button class="btn primary-btn" data-action="runReconcile"><i class="fas fa-search"></i> 开始对账</button>

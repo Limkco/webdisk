@@ -41,30 +41,100 @@
         }
     }
 
-    async function runReconcile() {
-        const userId = document.getElementById('reconcileUserSelect').value;
-        const storageId = document.getElementById('reconcileStorageSelect')?.value;
-        const deleteOrphans = document.getElementById('reconcileDeleteOrphans').checked;
+    let lastReconcileContext = null;
+    let lastReconcileReport = null;
+
+    async function runReconcile(context = null, notice = '') {
+        const userId = context ? context.userId : document.getElementById('reconcileUserSelect').value;
+        const storageId = context ? context.storageId : document.getElementById('reconcileStorageSelect')?.value;
         const box = document.getElementById('reconcileResult');
         if (!storageId) {
+            lastReconcileContext = null;
+            lastReconcileReport = null;
             box.textContent = '请选择一个启用的存储源。';
             return;
         }
-        box.innerHTML = '正在对账，请稍候...';
+        const scanContext = { userId: userId || '', storageId };
+        lastReconcileContext = null;
+        lastReconcileReport = null;
+        box.textContent = '正在对账，请稍候...';
         try {
             const res = await axios.post('/api/admin/reconcile', {
-                userId: userId || undefined, storageId, deleteOrphans
+                ...(userId ? { userId } : {}), storageId
             });
-            const r = res.data.report;
+            const r = res.data.report || {};
+            const missing = Array.isArray(r.missing) ? r.missing : [];
+            const orphans = Array.isArray(r.orphans) ? r.orphans : [];
+            const confirmedMissing = missing.filter(item => item && item.error == null);
+            const failedChecks = missing.filter(item => item && item.error != null);
+            lastReconcileContext = scanContext;
+            lastReconcileReport = r;
+
+            const actions = [];
+            if (confirmedMissing.length > 0) {
+                actions.push(`<button type="button" class="btn danger-btn" data-action="reconcileAction" data-arg="cleanupMissing">清理缺失记录（${confirmedMissing.length}）</button>`);
+            }
+            if (orphans.length > 0 && r.orphanScan === 'ok') {
+                actions.push(`<button type="button" class="btn warning-btn" data-action="reconcileAction" data-arg="deleteOrphans">删除孤儿对象（${orphans.length}）</button>`);
+            }
             box.innerHTML = `
-                <p>后端：<strong>${esc(r.storageName || r.storageId || r.storageType)}</strong> (${esc(r.storageType)})，检查了 ${r.checked} 个文件${r.truncated ? '（已达单次上限，结果可能不完整）' : ''}。</p>
-                <p style="color:${r.missing.length ? '#dc3545' : '#28a745'};">记录存在但对象缺失：${r.missing.length} 个</p>
-                ${r.missing.slice(0, 20).map(m => `<div style="color:#dc3545;">· ${esc(m.fileName)}（${esc(m.error || '对象不存在')}）</div>`).join('')}
-                <p style="color:${r.orphans.length ? '#856404' : '#28a745'};">孤儿对象：${r.orphans.length} 个${res.data.removedOrphans ? `（已删除 ${res.data.removedOrphans} 个）` : ''}</p>
-                ${r.orphans.slice(0, 20).map(o => `<div style="color:#856404;">· ${esc(o.fileId)}（${formatSize(o.size)}）</div>`).join('')}
-                ${r.orphanScan !== 'ok' ? `<p style="color:#856404;">孤儿扫描未完成：${esc(r.orphanScan)}</p>` : ''}`;
+                ${notice ? `<p style="color:#26713a;">${esc(notice)}</p>` : ''}
+                <p>后端：<strong>${esc(r.storageName || r.storageId || r.storageType || '')}</strong> (${esc(r.storageType || '')})，检查了 ${Number(r.checked) || 0} 个文件${r.truncated ? '（已达单次上限，结果可能不完整）' : ''}。</p>
+                <p style="color:${confirmedMissing.length ? '#dc3545' : '#28a745'};">记录存在但对象确认缺失：${confirmedMissing.length} 个</p>
+                ${failedChecks.length ? `<p style="color:#856404;">检查失败、暂不能判定是否缺失：${failedChecks.length} 个；这些记录不会被清理。</p>` : ''}
+                ${missing.slice(0, 20).map(m => `<div style="color:${m.error ? '#856404' : '#dc3545'};">· ${esc(m.fileName)}（${esc(m.error || '对象不存在')}）</div>`).join('')}
+                ${missing.length > 20 ? '<p style="color:#777;">仅显示前 20 条。</p>' : ''}
+                <p style="color:${orphans.length ? '#856404' : '#28a745'};">孤儿对象：${orphans.length} 个</p>
+                ${orphans.slice(0, 20).map(o => `<div style="color:#856404;">· ${esc(o.fileId)}（${formatSize(o.size)}）</div>`).join('')}
+                ${orphans.length > 20 ? '<p style="color:#777;">仅显示前 20 条。</p>' : ''}
+                ${r.orphanScan !== 'ok' ? `<p style="color:#856404;">孤儿扫描未完成：${esc(r.orphanScan)}</p>` : ''}
+                ${actions.length ? `<div style="display:flex;gap:8px;flex-wrap:wrap;margin:12px 0;">${actions.join('')}</div>` : ''}`;
         } catch (e) {
+            lastReconcileContext = null;
+            lastReconcileReport = null;
             box.innerHTML = `<span style="color:#dc3545;">对账失败: ${esc(e.response?.data?.message || e.message)}</span>`;
+        }
+    }
+
+    async function reconcileAction(action) {
+        const context = lastReconcileContext;
+        const report = lastReconcileReport;
+        if (!context || !report) return;
+        const missingCandidates = (report.missing || [])
+            .filter(item => item && item.error == null && typeof item.messageId === 'string'
+                && item.messageId && typeof item.fileId === 'string' && item.fileId)
+            .map(item => ({ messageId: item.messageId, fileId: item.fileId }));
+        const orphanCandidates = (report.orphans || [])
+            .filter(item => item && typeof item.fileId === 'string' && item.fileId)
+            .map(item => item.fileId);
+        const missingCount = missingCandidates.length;
+        const orphanCount = orphanCandidates.length;
+        let confirmation;
+        if (action === 'cleanupMissing') {
+            if (missingCount === 0) return;
+            confirmation = `将重新检查后清理最多 ${missingCount} 条缺失文件的本地索引、关联分享和历史版本索引；不会删除任何远端对象。清理后，历史版本对象仍留在存储中，但不再能通过版本列表访问；若要保留版本记录，请先取消。此操作不可撤销，继续吗？`;
+        } else if (action === 'deleteOrphans') {
+            if (orphanCount === 0) return;
+            confirmation = `将重新扫描后删除最多 ${orphanCount} 个当前无数据库引用的远端对象。此操作不可撤销，继续吗？`;
+        } else {
+            return;
+        }
+        if (!confirm(confirmation)) return;
+
+        const box = document.getElementById('reconcileResult');
+        box.textContent = action === 'cleanupMissing' ? '正在重新核验并清理缺失记录...' : '正在重新扫描并删除孤儿对象...';
+        try {
+            const candidates = action === 'cleanupMissing'
+                ? { missing: missingCandidates }
+                : { orphans: orphanCandidates };
+            const res = await axios.post('/api/admin/reconcile/action', { ...context, action, ...candidates });
+            const result = res.data || {};
+            const notice = action === 'cleanupMissing'
+                ? `已清理 ${Number(result.removedMissing) || 0} 条缺失记录；跳过 ${Number(result.skippedMissing) || 0} 条已恢复、变更或暂时无法核验的记录。`
+                : `已删除 ${Number(result.removedOrphans) || 0} 个孤儿对象；跳过 ${Number(result.skippedOrphans) || 0} 个在重新核验时已变化或不再是孤儿的对象。`;
+            await runReconcile(context, notice);
+        } catch (e) {
+            box.innerHTML = `<span style="color:#dc3545;">清理失败: ${esc(e.response?.data?.message || e.message)}</span>`;
         }
     }
 

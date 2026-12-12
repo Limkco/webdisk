@@ -79,6 +79,8 @@ test('S3 upload, download, and head cover success, range responses, fallback hea
 
     current = new Response(null, { status: 404 });
     assert.equal(await storage.head('x'), null);
+    current = new Response(null, { status: 403 });
+    await assert.rejects(storage.head('x'), /S3 Head Error: 403/);
     current = new Response(null, { status: 200, headers: { 'Content-Length': '0' } });
     assert.deepEqual(await storage.head('x'), { size: 0, contentType: null });
 });

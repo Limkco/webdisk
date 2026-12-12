@@ -113,7 +113,8 @@ export class S3Storage {
     // 仅查询对象元信息（提交直传结果时用于确认对象确实存在及其大小）
     async head(fileId) {
         const res = await this.client.fetch(this.objectUrl(fileId), { method: 'HEAD' });
-        if (!res.ok) return null;
+        if (res.status === 404 || res.status === 410) return null;
+        if (!res.ok) throw new Error(`S3 Head Error: ${res.status} ${res.statusText || ''}`.trim());
         return {
             size: Number(res.headers.get('Content-Length') || 0),
             contentType: res.headers.get('Content-Type') || null
