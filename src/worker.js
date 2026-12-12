@@ -1292,8 +1292,6 @@ const USER_PERMISSION_DENIAL_MESSAGES = Object.freeze({
     share: '当前账号没有创建分享的权限'
 });
 
-const STORAGE_MUTATION_PERMISSIONS = new Set(['write', 'rename', 'move', 'copy', 'delete']);
-
 function userHasPermission(c, permission) {
     return hasUserPermission(c.get('user'), permission);
 }
@@ -1313,9 +1311,6 @@ function userFolderOptions(c) {
 }
 
 function requireUserPermission(c, permission) {
-    if (STORAGE_MUTATION_PERMISSIONS.has(permission) && !userHasPermission(c, 'storageManage')) {
-        return c.json({ success: false, message: USER_PERMISSION_DENIAL_MESSAGES.storageManage }, 403);
-    }
     if (userHasPermission(c, permission)) return null;
     return c.json({ success: false, message: USER_PERMISSION_DENIAL_MESSAGES[permission] || '权限不足' }, 403);
 }

@@ -7,7 +7,7 @@ export const USER_PERMISSION_DEFINITIONS = Object.freeze([
     { key: 'copy', label: '复制', description: '允许通过 WebDAV COPY 方法复制文件。' },
     { key: 'delete', label: '删除', description: '移入回收站、永久删除及清空回收站。' },
     { key: 'storageRead', label: '存储源读取', description: '允许通过网页、API 或 WebDAV 客户端读取所有类型存储源中的文件。' },
-    { key: 'storageManage', label: '存储源管理', description: '允许管理所有类型的存储源配置并执行文件写操作；具体操作仍受对应细分权限限制。' },
+    { key: 'storageManage', label: '存储源管理', description: '允许查看和管理所有类型的存储源配置；不会自动授予文件读写权限。' },
     { key: 'share', label: '分享', description: '创建分享链接。' }
 ]);
 

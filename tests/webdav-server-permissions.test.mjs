@@ -21,8 +21,9 @@ async function setup(t) {
     t.after(() => app.d1.close());
     const userId = app.accounts.tester.id;
     const rootId = app.accounts.tester.rootId;
+    let permissions = { ...DEFAULT_USER_PERMISSIONS, storageManage: true };
     const updatePermissions = async patch => {
-        const permissions = { ...DEFAULT_USER_PERMISSIONS, storageManage: true, ...patch };
+        permissions = { ...permissions, ...patch };
         await app.db.run('UPDATE users SET permissions = ? WHERE id = ?', [JSON.stringify(permissions), userId]);
     };
     return { app, webdav, userId, rootId, updatePermissions };
@@ -44,6 +45,7 @@ test('WebDAV global and fine-grained permissions guard each method', async t => 
     const child = await createFolder(app.db, 'Child', rootId, userId);
     await add(app.db, userId, rootId, 'source-file', 'source.txt');
     await add(app.db, userId, rootId, 'target-file', 'target.txt');
+    await add(app.db, userId, rootId, 'delete-permission-file', 'delete-permission.txt');
 
     await updatePermissions({ storageRead: false });
     for (const [method, path] of [
@@ -54,17 +56,17 @@ test('WebDAV global and fine-grained permissions guard each method', async t => 
         assert.equal((await dav(app, path, { method })).status, 403, `${method} requires storageRead`);
     }
 
-    await updatePermissions({ storageManage: false });
-    for (const [method, path, headers, body] of [
-        ['PUT', '/dav/new.txt', {}, 'new'],
-        ['DELETE', '/dav/source.txt', {}, undefined],
-        ['MKCOL', '/dav/New', {}, undefined],
-        ['MOVE', '/dav/source.txt', { Destination: '/dav/renamed.txt' }, undefined],
-        ['COPY', '/dav/source.txt', { Destination: '/dav/copied.txt' }, undefined]
-    ]) {
-        assert.equal((await dav(app, path, { method, headers, body })).status, 403,
-            `${method} requires storageManage`);
-    }
+    await updatePermissions({ storageManage: false, storageRead: true });
+    const uploadWithoutSourceManagement = await dav(app, '/dav/new.txt', { method: 'PUT', body: 'new' });
+    assert.equal(uploadWithoutSourceManagement.status, 201,
+        'the write permission allows WebDAV uploads without access to global source configuration');
+    const createFolderWithoutSourceManagement = await dav(app, '/dav/New', { method: 'MKCOL' });
+    assert.equal(createFolderWithoutSourceManagement.status, 201,
+        'the write permission allows WebDAV directory creation without source-management permission');
+    const deleteWithoutSourceManagement = await dav(app, '/dav/delete-permission.txt', { method: 'DELETE' });
+    assert.equal(deleteWithoutSourceManagement.status, 204,
+        'the delete permission allows WebDAV file deletion without source-management permission');
+    assert.equal((await app.db.get('SELECT is_deleted FROM files WHERE message_id = ?', ['delete-permission-file'])).is_deleted, 1);
 
     await updatePermissions({ write: false });
     assert.equal((await dav(app, '/dav/new.txt', { method: 'PUT', body: 'x' })).status, 403);
