@@ -177,7 +177,7 @@ test('moveItems reports a file that disappears after storage-source preflight', 
     const target = { id: 1, user_id: 9, name: '/', parent_id: null, is_deleted: 0, deleted_at: null };
     const db = {
         async get(sql) {
-            if (sql.includes('SELECT f.*, fs.is_path_foreign_mount')) return target;
+            if (sql.includes('SELECT f.*, status.is_path_foreign_mount')) return target;
             if (sql.includes('SELECT id, parent_id, storage_id, mount_source_id FROM folders')) {
                 return { id: 1, parent_id: null, storage_id: 'storage-a', mount_source_id: null };
             }

@@ -829,50 +829,113 @@ export async function getMountContext(db, folderId, userId) {
     };
 }
 
+function folderVisibilityExpressions(alias) {
+    return `(${alias}.is_deleted OR EXISTS(
+                SELECT 1 FROM mount_aliases ma
+                JOIN folders source_mount
+                  ON source_mount.id = ma.mount_folder_id AND source_mount.user_id = ma.owner_user_id
+                WHERE ma.alias_folder_id = ${alias}.id AND ma.user_id = ${alias}.user_id
+                  AND (source_mount.is_deleted = 1 OR source_mount.deleted_at IS NOT NULL)
+            )) AS is_deleted,
+            EXISTS(
+                SELECT 1 FROM mount_aliases ma
+                JOIN mount_folder_hides mh
+                  ON mh.mount_folder_id = ma.mount_folder_id AND mh.user_id = ma.user_id
+                WHERE ma.alias_folder_id = ${alias}.id AND ma.user_id = ${alias}.user_id
+            ) AS is_hidden,
+            EXISTS(
+                SELECT 1 FROM mount_aliases ma
+                WHERE ma.alias_folder_id = ${alias}.id AND ma.user_id = ${alias}.user_id
+                  AND ma.owner_user_id != ${alias}.user_id
+            ) AS is_foreign_mount`;
+}
+
+// 目录列表只需要目标目录的祖先链与本层子项状态；不要像跨目录搜索那样展开用户整棵目录树。
+// 用 UNION（而非 UNION ALL）让脏数据中存在的父目录环也能安全终止。
+const TARGET_FOLDER_VISIBILITY_CTE = `
+    WITH RECURSIVE target_folder_ancestry(id, parent_id, user_id, is_deleted, is_hidden, is_foreign_mount) AS (
+        SELECT f.id, f.parent_id, f.user_id, ${folderVisibilityExpressions('f')}
+        FROM folders f
+        WHERE f.id = ? AND f.user_id = ?
+        UNION
+        SELECT parent.id, parent.parent_id, parent.user_id, ${folderVisibilityExpressions('parent')}
+        FROM folders parent
+        JOIN target_folder_ancestry child
+          ON child.parent_id = parent.id AND child.user_id = parent.user_id
+    ),
+    target_folder_status AS (
+        SELECT COUNT(*) AS ancestor_count,
+               COALESCE(MAX(CASE WHEN parent_id IS NULL THEN 1 ELSE 0 END), 0) AS reaches_root,
+               COALESCE(MAX(is_deleted), 0) AS is_path_deleted,
+               COALESCE(MAX(is_hidden), 0) AS is_path_hidden,
+               COALESCE(MAX(is_foreign_mount), 0) AS is_path_foreign_mount
+        FROM target_folder_ancestry
+    )
+`;
+
 export async function getFolder(db, folderId, userId, { allowHiddenMounts = false } = {}) {
-    const hiddenFilter = allowHiddenMounts ? '1 = 1' : 'fs.is_path_hidden = 0';
-    return await db.get(VISIBLE_FOLDER_CTE + `
-        SELECT f.*, fs.is_path_foreign_mount AS is_foreign_mount,
+    const hiddenFilter = allowHiddenMounts ? '1 = 1' : 'status.is_path_hidden = 0';
+    return await db.get(TARGET_FOLDER_VISIBILITY_CTE + `
+        SELECT f.*, status.is_path_foreign_mount AS is_foreign_mount,
                COALESCE(ma.owner_user_id, f.user_id) AS mount_owner_user_id,
                mount_owner.username AS mount_owner_name
-        FROM folders f
-        JOIN folder_status fs ON fs.id = f.id
+        FROM target_folder_status status
+        JOIN folders f ON f.id = ? AND f.user_id = ?
         LEFT JOIN mount_aliases ma ON ma.alias_folder_id = f.id AND ma.user_id = f.user_id
         LEFT JOIN users mount_owner ON mount_owner.id = ma.owner_user_id
-        WHERE f.id = ? AND f.user_id = ? AND f.is_deleted = 0 AND f.deleted_at IS NULL
-          AND ${hiddenFilter} AND fs.is_path_deleted = 0
+        WHERE status.ancestor_count > 0 AND status.reaches_root = 1
+          AND f.is_deleted = 0 AND f.deleted_at IS NULL
+          AND ${hiddenFilter} AND status.is_path_deleted = 0
         LIMIT 1`,
-        [userId, userId, folderId, userId]
+        [folderId, userId, folderId, userId]
     );
 }
 
 export async function getFolderContents(db, folderId, userId, { allowHiddenMounts = false, includeRemoteSyncToken = false } = {}) {
-    const visibilityFilter = `fs.is_path_deleted = 0 AND ${allowHiddenMounts ? '1 = 1' : 'fs.is_path_hidden = 0'}`;
+    const targetHiddenFilter = allowHiddenMounts ? '1 = 1' : 'status.is_path_hidden = 0';
+    const childHiddenFilter = allowHiddenMounts ? '1 = 1' : `NOT EXISTS(
+        SELECT 1 FROM mount_aliases ma
+        JOIN mount_folder_hides mh
+          ON mh.mount_folder_id = ma.mount_folder_id AND mh.user_id = ma.user_id
+        WHERE ma.alias_folder_id = f.id AND ma.user_id = f.user_id
+    )`;
     const syncTokenColumn = includeRemoteSyncToken ? ', f.remote_sync_token' : '';
-    const sqlFolders = VISIBLE_FOLDER_CTE + `
+    const sqlFolders = TARGET_FOLDER_VISIBILITY_CTE + `
         SELECT f.id, f.name, f.parent_id, f.storage_id, f.starred, 'folder' as type,
                (f.password IS NOT NULL AND f.password != '') as is_locked,
                f.mount_source_id, f.mount_path${syncTokenColumn},
                CASE WHEN ma.owner_user_id IS NOT NULL AND ma.owner_user_id != f.user_id THEN 1 ELSE 0 END AS is_foreign_mount,
                COALESCE(ma.owner_user_id, f.user_id) AS mount_owner_user_id,
                mount_owner.username AS mount_owner_name
-        FROM folders f JOIN folder_status fs ON fs.id = f.id
+        FROM target_folder_status status
+        JOIN folders f ON f.parent_id = ? AND f.user_id = ?
         LEFT JOIN mount_aliases ma ON ma.alias_folder_id = f.id AND ma.user_id = f.user_id
         LEFT JOIN users mount_owner ON mount_owner.id = ma.owner_user_id
-        WHERE f.parent_id = ? AND f.user_id = ? AND f.is_deleted = 0 AND f.deleted_at IS NULL
-          AND ${visibilityFilter}
+        WHERE status.ancestor_count > 0 AND status.reaches_root = 1
+          AND status.is_path_deleted = 0 AND ${targetHiddenFilter}
+          AND f.is_deleted = 0 AND f.deleted_at IS NULL
+          AND NOT EXISTS(
+              SELECT 1 FROM mount_aliases ma
+              JOIN folders source_mount
+                ON source_mount.id = ma.mount_folder_id AND source_mount.user_id = ma.owner_user_id
+              WHERE ma.alias_folder_id = f.id AND ma.user_id = f.user_id
+                AND (source_mount.is_deleted = 1 OR source_mount.deleted_at IS NOT NULL)
+          )
+          AND ${childHiddenFilter}
         ORDER BY f.name ASC`;
-    const sqlFiles = VISIBLE_FOLDER_CTE + `
+    const sqlFiles = TARGET_FOLDER_VISIBILITY_CTE + `
         SELECT ${SAFE_SELECT_MESSAGE_ID}, ${ALL_FILE_COLUMNS}, ${SAFE_SELECT_ID_AS_TEXT},
                f.fileName as name, 'file' as type${syncTokenColumn}
-        FROM files f JOIN folder_status fs ON fs.id = f.folder_id
-        WHERE f.folder_id = ? AND f.user_id = ? AND f.is_deleted = 0 AND f.deleted_at IS NULL
-          AND ${visibilityFilter}
+        FROM target_folder_status status
+        JOIN files f ON f.folder_id = ? AND f.user_id = ?
+        WHERE status.ancestor_count > 0 AND status.reaches_root = 1
+          AND status.is_path_deleted = 0 AND ${targetHiddenFilter}
+          AND f.is_deleted = 0 AND f.deleted_at IS NULL
         ORDER BY f.fileName ASC`;
 
     const [folders, files] = await Promise.all([
-        db.all(sqlFolders, [userId, userId, folderId, userId]),
-        db.all(sqlFiles, [userId, userId, folderId, userId])
+        db.all(sqlFolders, [folderId, userId, folderId, userId]),
+        db.all(sqlFiles, [folderId, userId, folderId, userId])
     ]);
     return {
         folders: folders.map(f => ({ ...f, encrypted_id: encrypt(f.id) })),

@@ -51,6 +51,66 @@ test('Database methods return D1 results, apply run wrapping, and pass query/bat
     assert.match(logged.entries[3][0], /批量操作失败/);
 });
 
+test('opt-in D1 diagnostics aggregate rows_read and never log bound parameter values', async () => {
+    const secret = 'private-session-token';
+    const d1 = {
+        prepare(sql) {
+            return {
+                bind(...params) {
+                    return {
+                        async all() {
+                            return {
+                                results: [{ id: 1 }],
+                                meta: { rows_read: 41, duration: 2.5 }
+                            };
+                        },
+                        async first() { return { id: 1, sql, params }; },
+                        async run() { return { meta: { changes: 1 } }; }
+                    };
+                }
+            };
+        }
+    };
+    const db = new Database(d1, { enabled: true, method: 'GET', route: '/api/folder' });
+    await db.all('SELECT id FROM files WHERE user_id = ?', [secret]);
+    await db.get('SELECT id FROM auth_tokens WHERE token = ?', [secret]);
+    const logged = await captureConsole('log', async () => db.flushDiagnostics());
+    assert.equal(logged.entries.length, 1);
+    assert.equal(logged.entries[0][0], '[D1_DIAGNOSTICS]');
+    const summary = JSON.parse(logged.entries[0][1]);
+    assert.equal(summary.method, 'GET');
+    assert.equal(summary.route, '/api/folder');
+    assert.equal(summary.queryCount, 2);
+    assert.equal(summary.knownRowsRead, 41);
+    assert.equal(summary.rowsReadCalls, 1);
+    assert.equal(summary.unknownReadCalls, 1, 'first() does not expose D1 result metadata');
+    assert.equal(JSON.stringify(summary).includes(secret), false, 'bound values are never logged');
+
+    const quiet = await captureConsole('log', async () => {
+        const uninstrumented = new Database(d1);
+        await uninstrumented.all('SELECT 1');
+        uninstrumented.flushDiagnostics();
+    });
+    assert.equal(quiet.entries.length, 0, 'diagnostics stay silent unless explicitly enabled');
+});
+
+test('Worker emits per-route D1 diagnostics only when explicitly enabled', async t => {
+    const app = await createTestApp({ config: {}, env: { D1_READ_DIAGNOSTICS: '1' } });
+    t.after(() => app.d1.close());
+    const endpoint = `/api/folder/${encodeURIComponent(app.encryptId(app.accounts.tester.rootId))}`;
+    const logged = await captureConsole('log', async () => {
+        const response = await app.request(endpoint);
+        assert.equal(response.status, 200, await response.clone().text());
+    });
+    const diagnostic = logged.entries.find(args => args[0] === '[D1_DIAGNOSTICS]');
+    assert.ok(diagnostic, 'a summary is emitted at the end of the request');
+    const summary = JSON.parse(diagnostic[1]);
+    assert.equal(summary.method, 'GET');
+    assert.equal(summary.route, '/api/folder');
+    assert.ok(summary.queryCount > 0);
+    assert.equal(JSON.stringify(summary).includes('test-token'), false, 'the session cookie is not logged');
+});
+
 test('legacy share columns migrate into the shares table once and are cleared', async t => {
     const app = await createTestApp({ config: {} });
     t.after(() => app.d1.close());
