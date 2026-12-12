@@ -7,9 +7,89 @@ const BACKUP_REVISION_TABLES = [
 ];
 const DEFAULT_USER_PERMISSIONS_SQL = `'${JSON.stringify(DEFAULT_USER_PERMISSIONS).replace(/'/g, "''")}'`;
 
+function diagnosticNumber(value) {
+    const number = Number(value);
+    return Number.isFinite(number) ? number : null;
+}
+
+function diagnosticSqlShape(sql) {
+    // Only SQL text is recorded; prepared-statement parameter values are never logged.
+    return String(sql || '').replace(/\s+/g, ' ').trim().slice(0, 180);
+}
+
 export default class Database {
-    constructor(d1) {
+    constructor(d1, diagnostics = null) {
         this.d1 = d1;
+        this.diagnostics = diagnostics?.enabled ? {
+            method: String(diagnostics.method || 'UNKNOWN').toUpperCase(),
+            route: String(diagnostics.route || '/'),
+            queryCount: 0,
+            knownRowsRead: 0,
+            rowsReadCalls: 0,
+            unknownReadCalls: 0,
+            returnedRows: 0,
+            durationMs: 0,
+            queries: new Map()
+        } : null;
+    }
+
+    recordDiagnostic(operation, sql, meta, elapsedMs, returnedRows = null) {
+        const summary = this.diagnostics;
+        if (!summary) return;
+
+        const rowsRead = diagnosticNumber(meta?.rows_read);
+        const metadataDuration = diagnosticNumber(meta?.duration);
+        const durationMs = metadataDuration ?? elapsedMs;
+        const shape = diagnosticSqlShape(sql);
+        const key = `${operation}:${shape}`;
+        let query = summary.queries.get(key);
+        if (!query) {
+            query = { operation, shape, calls: 0, rowsRead: 0, rowsReadCalls: 0, returnedRows: 0, durationMs: 0 };
+            summary.queries.set(key, query);
+        }
+
+        summary.queryCount += 1;
+        summary.durationMs += Number.isFinite(durationMs) ? durationMs : 0;
+        if (returnedRows !== null && Number.isFinite(Number(returnedRows))) {
+            const count = Number(returnedRows);
+            summary.returnedRows += count;
+            query.returnedRows += count;
+        }
+        query.calls += 1;
+        query.durationMs += Number.isFinite(durationMs) ? durationMs : 0;
+        if (rowsRead === null) {
+            if (operation === 'get' || operation === 'all') summary.unknownReadCalls += 1;
+        } else {
+            summary.knownRowsRead += rowsRead;
+            summary.rowsReadCalls += 1;
+            query.rowsRead += rowsRead;
+            query.rowsReadCalls += 1;
+        }
+    }
+
+    flushDiagnostics() {
+        const summary = this.diagnostics;
+        if (!summary || summary.queryCount === 0) return;
+        const topQueries = [...summary.queries.values()]
+            .sort((a, b) => b.rowsRead - a.rowsRead || b.durationMs - a.durationMs)
+            .slice(0, 8)
+            .map(query => ({
+                ...query,
+                rowsRead: query.rowsReadCalls ? query.rowsRead : null,
+                durationMs: Math.round(query.durationMs * 100) / 100
+            }));
+        console.log('[D1_DIAGNOSTICS]', JSON.stringify({
+            method: summary.method,
+            route: summary.route,
+            queryCount: summary.queryCount,
+            knownRowsRead: summary.knownRowsRead,
+            rowsReadCalls: summary.rowsReadCalls,
+            unknownReadCalls: summary.unknownReadCalls,
+            returnedRows: summary.returnedRows,
+            durationMs: Math.round(summary.durationMs * 100) / 100,
+            topQueries
+        }));
+        this.diagnostics = null;
     }
 
     async initDB({ silent = false } = {}) {
@@ -435,33 +515,47 @@ export default class Database {
 
     // 封装 D1 的 prepare 和 bind
     async run(sql, params = []) {
+        const startedAt = performance.now();
         try {
             const stmt = this.d1.prepare(sql).bind(...params);
-            return await stmt.run();
+            const result = await stmt.run();
+            this.recordDiagnostic('run', sql, result?.meta, performance.now() - startedAt, result?.results?.length ?? null);
+            return result;
         } catch (e) {
+            this.recordDiagnostic('run', sql, null, performance.now() - startedAt);
             console.error(`SQL 执行错误: ${sql}`, e);
             throw new Error('数据库操作失败: ' + e.message);
         }
     }
 
     async get(sql, params = []) {
+        const startedAt = performance.now();
+        let row = null;
         try {
             const stmt = this.d1.prepare(sql).bind(...params);
-            return await stmt.first();
+            row = await stmt.first();
+            return row;
         } catch (e) {
             console.error(`SQL 查询错误 (get): ${sql}`, e);
             throw e;
+        } finally {
+            // D1 first() does not expose result metadata; this records its count and latency only.
+            this.recordDiagnostic('get', sql, null, performance.now() - startedAt, row ? 1 : 0);
         }
     }
 
     async all(sql, params = []) {
+        const startedAt = performance.now();
+        let result = null;
         try {
             const stmt = this.d1.prepare(sql).bind(...params);
-            const result = await stmt.all();
+            result = await stmt.all();
             return result.results || [];
         } catch (e) {
             console.error(`SQL 查询错误 (all): ${sql}`, e);
             throw e;
+        } finally {
+            this.recordDiagnostic('all', sql, result?.meta, performance.now() - startedAt, result?.results?.length ?? 0);
         }
     }
 
@@ -480,6 +574,14 @@ export default class Database {
         const prepared = statements.map(({ sql, params = [] }) =>
             this.d1.prepare(sql).bind(...params)
         );
-        return await this.batch(prepared);
+        const startedAt = performance.now();
+        const results = await this.batch(prepared);
+        const elapsedMs = (performance.now() - startedAt) / Math.max(1, statements.length);
+        for (let index = 0; index < statements.length; index += 1) {
+            const statement = statements[index];
+            const result = results?.[index];
+            this.recordDiagnostic('batch', statement.sql, result?.meta, elapsedMs, result?.results?.length ?? null);
+        }
+        return results;
     }
 }

@@ -1032,7 +1032,14 @@ const initMiddleware = async (c, next) => {
         }
 
         initCrypto(secret);
-        c.set('db', new Database(c.env.DB));
+        const diagnosticsFlag = String(c.env.D1_READ_DIAGNOSTICS || '').toLowerCase();
+        const diagnosticsEnabled = ['1', 'true', 'on'].includes(diagnosticsFlag);
+        const routeFamily = `/${path.split('/').filter(Boolean).slice(0, 2).join('/')}` || '/';
+        c.set('db', new Database(c.env.DB, diagnosticsEnabled ? {
+            enabled: true,
+            method: c.req.method,
+            route: routeFamily
+        } : null));
         c.set('configManager', new ConfigManager(c.env.CONFIG_KV));
         // 每次请求都要确认结构是最新的（内部按 KV 标记短路，正常情况只是一次 KV 读）。
         // 以前只有 /setup 那条路径会迁移，升级后新增的列永远不会被补上。
@@ -1072,7 +1079,11 @@ const initMiddleware = async (c, next) => {
             c.set('storageId', null);
             c.set('storageError', safeStorageInitializationMessage(storageErr));
         }
-        await next();
+        try {
+            await next();
+        } finally {
+            c.get('db')?.flushDiagnostics?.();
+        }
         if (!path.startsWith('/setup') && !path.startsWith('/api/admin/backups')) {
             c.executionCtx.waitUntil(maybeRunAutomaticBackup({ db: c.get('db'), env: c.env }).catch(error => {
                 console.error('[Backup] 自动备份检查失败:', error);

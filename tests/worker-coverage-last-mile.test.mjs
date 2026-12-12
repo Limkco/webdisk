@@ -449,7 +449,7 @@ test('global mount-root deletion reaches the root-specific denial when a stale p
     Database.prototype.get = async function (sql, params) {
         const statement = String(sql);
         const row = await originalGet.call(this, sql, params);
-        if (row && statement.includes('SELECT f.*, fs.is_path_foreign_mount AS is_foreign_mount')
+        if (row && statement.includes('SELECT f.*, status.is_path_foreign_mount AS is_foreign_mount')
             && params?.includes(mount.id)) return { ...row, mount_source_id: null };
         return row;
     };
@@ -595,7 +595,7 @@ test('public folder paths stop safely if a child vanishes after its scope check'
     let childLookups = 0;
     Database.prototype.get = async function (sql, params) {
         const row = await originalGet.call(this, sql, params);
-        if (row && String(sql).includes('SELECT f.*, fs.is_path_foreign_mount AS is_foreign_mount')
+        if (row && String(sql).includes('SELECT f.*, status.is_path_foreign_mount AS is_foreign_mount')
             && params?.includes(child.id)) {
             childLookups++;
             if (childLookups === 2) return null;
@@ -655,7 +655,7 @@ test('folder ZIP falls back to the shared name if its selected subfolder disappe
     let childLookups = 0;
     Database.prototype.get = async function (sql, params) {
         const row = await originalGet.call(this, sql, params);
-        if (row && String(sql).includes('SELECT f.*, fs.is_path_foreign_mount AS is_foreign_mount')
+        if (row && String(sql).includes('SELECT f.*, status.is_path_foreign_mount AS is_foreign_mount')
             && params?.includes(child.id)) {
             childLookups++;
             if (childLookups === 2) return null;

@@ -180,7 +180,7 @@ test('mounted move revalidates destination folders, files, and source folders af
     let targetReads = 0;
     Database.prototype.get = async function (sql, params) {
         const row = await originalGet.call(this, sql, params);
-        if (row && String(sql).includes('SELECT f.*, fs.is_path_foreign_mount AS is_foreign_mount')
+        if (row && String(sql).includes('SELECT f.*, status.is_path_foreign_mount AS is_foreign_mount')
             && params?.includes(destinationId)) {
             targetReads++;
             if (targetReads === 2) return null;
@@ -222,7 +222,7 @@ test('mounted move revalidates destination folders, files, and source folders af
     let folderReads = 0;
     Database.prototype.get = async function (sql, params) {
         const row = await originalGet.call(this, sql, params);
-        if (row && String(sql).includes('SELECT f.*, fs.is_path_foreign_mount AS is_foreign_mount')
+        if (row && String(sql).includes('SELECT f.*, status.is_path_foreign_mount AS is_foreign_mount')
             && params?.includes(sourceFolderId)) {
             folderReads++;
             if (folderReads === 2) return null;
