@@ -4,29 +4,27 @@
 
 ### 无 root 的 PaaS / 容器部署（不需要 systemd）
 
-适用于没有 sudo/root 权限、也没有 systemd 的 Linux PaaS。**不要使用 systemd 专用的 `install-node.sh` 或 `sudo`**；请使用无 root 安装器。建议平台提供 Node.js 22.13+ 和 npm 7+；若没有合适版本，脚本会尝试把 Node.js 22 安装到当前用户目录，且只解压运行时及必要的 npm 文件，不会展开大型开发头文件。Node 可执行文件仍会占用一定空间；如果 PaaS 配额较紧，请优先在平台面板选择 Node.js 22.13+ 运行时。安装器需要 `tar` 和 `realpath`；远程下载安装源码需要 `curl`，如果还要下载 Node.js，则另外需要 `xz`、`sha256sum` 和 `awk`。远程脚本从 GitHub 获取源码，Node.js 回退安装从 Node.js 官方站点下载，npm 安装依赖时需要访问 npm registry。仅支持 glibc Linux（Alpine/musl 不适用）。
+适用于没有 sudo/root 权限、也没有 systemd 的 Linux PaaS。**不要使用 systemd 专用的 `install-node.sh` 或 `sudo`**；请使用无 root 安装器。建议平台提供 Node.js 22.13+ 和 npm 7+；若没有合适版本，脚本会尝试把 Node.js 22 安装到当前用户目录，且只解压运行时及必要的 npm 文件，不会展开大型开发头文件。Node 可执行文件仍会占用一定空间；如果 PaaS 配额较紧，请优先在平台面板选择 Node.js 22.13+ 运行时。安装器需要 `tar` 和 `realpath`；合并安装到非空目录还需要 `find`。远程下载安装源码需要 `curl`，如果还要下载 Node.js，则另外需要 `xz`、`sha256sum` 和 `awk`。远程脚本从 GitHub 获取源码，Node.js 回退安装从 Node.js 官方站点下载，npm 安装依赖时需要访问 npm registry。仅支持 glibc Linux（Alpine/musl 不适用）。
 
-已克隆仓库时运行：
+安装器默认将程序安装到**运行命令时的当前目录**，不创建 `$HOME/webdisk` 子目录；SQLite 数据库和文件存储也与程序共置：分别是该目录下的 `webdisk.sqlite` 和 `storage/`。已克隆仓库时，在仓库目录运行：
 
 ```bash
 bash scripts/install-paas.sh
 ```
 
-也可以直接执行远程安装脚本：
+远程安装时，先切换到要作为应用根目录的持久化目录，再运行：
 
 ```bash
-bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/Limkco/webdisk/main/scripts/install-paas.sh | bash'
+cd /path/to/persistent/app-dir
+INSTALL_DIR="$PWD" NODE_DATA_DIR="$PWD" INSTALL_DIR_ALLOW_NONEMPTY=true \
+  bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/Limkco/webdisk/main/scripts/install-paas.sh | bash'
 ```
 
-安装完成后，在 PaaS 面板将启动命令设为脚本输出的 `start-webdisk.sh` 路径（默认 `$HOME/webdisk/start-webdisk.sh`）。启动器会绑定 `0.0.0.0`，并优先使用平台注入的 `PORT`；如果平台要求显式配置服务端口，请选择与 `PORT` 一致的端口。
+合并到已有目录时，安装器保留现有文件；只要发现同名文件就会停止，不覆盖。安装完成后，在 PaaS 面板将启动命令设为安装器输出的 `start-webdisk.sh` 完整路径。启动器会绑定 `0.0.0.0`，并优先使用平台注入的 `PORT`；如果平台要求显式配置服务端口，请选择与 `PORT` 一致的端口。
 
-**务必配置持久化磁盘**：在平台创建磁盘，并将 `NODE_DATA_DIR` 设为可写的挂载路径（例如 `/data/webdisk`）。如果安装时已知挂载路径，可这样安装：
+**确保当前目录本身位于持久化磁盘上**；不要把 `NODE_DATA_DIR` 配置到其他目录，这样程序、数据库和文件存储会保持共置。若平台重建或重新部署时会清除该目录，其中的 SQLite 数据库和文件也会丢失。首次启动后访问平台分配的 URL `/setup` 创建管理员。若 PaaS 提供 Node.js 22.13+ 和 npm 7+，安装器会直接使用；否则会尝试将 Node.js 22 安装到当前用户目录。自定义安装位置可用 `INSTALL_DIR` 调整；`NODE_DATA_DIR` 默认跟随 `INSTALL_DIR`。
 
-```bash
-NODE_DATA_DIR=/data/webdisk bash scripts/install-paas.sh
-```
-
-也可以在 PaaS 的服务环境变量中设置 `NODE_DATA_DIR`；生成的启动器会在每次启动时读取它，并将 SQLite 数据库和本地存储放在该目录下。未挂载持久化磁盘时，平台重建或重新部署可能会清除数据库及本地存储文件。首次启动后访问平台分配的 URL `/setup` 创建管理员。安装器默认把程序放在 `$HOME/webdisk`、数据放在 `$HOME/.local/share/webdisk`；如果平台提供可靠的 Node.js 22.13+ 运行时，就不会另行下载 Node.js。需要自定义安装位置时，可通过 `INSTALL_DIR` 等环境变量调整，或使用输出的启动器路径。
+从旧版默认布局升级时，原有数据可能还在 `$HOME/.local/share/webdisk`；安装器不会自动迁移，升级前请先备份数据库和 `storage/`，再按需迁到新的共置目录。若旧版自定义过 `NODE_DATA_DIR`，请先核对实际数据位置。
 
 ### Linux systemd 一键安装（需要 root）
 
