@@ -82,6 +82,20 @@ document.addEventListener('DOMContentLoaded', () => {
     let virtualView = null;
     let currentMountRootId = null;
     let currentUserIsAdmin = false;
+    let currentUserPermissions = null;
+
+    function hasUiPermission(permission) {
+        return currentUserIsAdmin || currentUserPermissions?.[permission] === true;
+    }
+
+    function canCreateShare() {
+        return hasUiPermission('share') && hasUiPermission('storageRead');
+    }
+
+    function setControlVisible(id, visible) {
+        const element = document.getElementById(id);
+        if (element) element.style.display = visible ? '' : 'none';
+    }
 
     // --- DOM 引用 ---
     const itemGrid = document.getElementById('itemGrid');
@@ -253,8 +267,11 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
-    // 修改 showConflictModal 签名，增加 isFolder 参数
-    function showConflictModal(message, isFolder = false) {
+    // 仅在该操作需要且用户具备删除权限时，显示覆盖或文件夹合并选项。
+    function showConflictModal(message, isFolder = false, {
+        requireDeleteForOverwrite = false,
+        requireDeleteForMerge = false
+    } = {}) {
         ensureMergeButton();
         return new Promise((resolve) => {
             const modal = document.getElementById('conflictModal');
@@ -273,9 +290,15 @@ document.addEventListener('DOMContentLoaded', () => {
                 applyCheck.checked = false;
             }
 
-            // 控制合并按钮显示
+            if (btnOverwrite) {
+                const canOverwrite = !requireDeleteForOverwrite || hasUiPermission('delete');
+                btnOverwrite.style.display = canOverwrite ? 'flex' : 'none';
+            }
+
+            // 合并会在最后删除已清空的源目录，因此也需要删除权限。
             if (conflictMergeBtn) {
-                conflictMergeBtn.style.display = isFolder ? 'block' : 'none';
+                const canMerge = isFolder && (!requireDeleteForMerge || hasUiPermission('delete'));
+                conflictMergeBtn.style.display = canMerge ? 'block' : 'none';
             }
 
             const cleanup = () => {
@@ -304,6 +327,12 @@ document.addEventListener('DOMContentLoaded', () => {
     // 3. 右键菜单逻辑
     function showContextMenu(x, y) {
         if (!contextMenu) return;
+        const hasVisibleAction = [...contextMenu.querySelectorAll('.menu-item')]
+            .some(item => item.style.display !== 'none');
+        if (!hasVisibleAction) {
+            contextMenu.style.display = 'none';
+            return;
+        }
         const menuWidth = 200; 
         // 回收站模式菜单项变多了（包含还原、永久删除或清空等），高度预留 120px 防止贴底被截断
         const menuHeight = isTrashMode ? 120 : 350; 
@@ -338,6 +367,16 @@ document.addEventListener('DOMContentLoaded', () => {
             selectedItem = items.find(item => getItemId(item) === idStr) || null;
         }
         const isMountedRoot = !!(isSingle && firstType === 'folder' && selectedItem?.mount_source_id);
+        const canRead = hasUiPermission('storageRead');
+        const canWrite = hasUiPermission('write');
+        const canDelete = hasUiPermission('delete');
+        const canRename = hasUiPermission('rename');
+        const canMove = hasUiPermission('move');
+        const canShare = canCreateShare();
+        const setMenuDisplay = (id, show) => {
+            const button = document.getElementById(id);
+            if (button) button.style.display = show ? 'flex' : 'none';
+        };
 
         const globalActions = document.querySelectorAll('.global-action');
         const itemActions = document.querySelectorAll('.item-action');
@@ -348,18 +387,20 @@ document.addEventListener('DOMContentLoaded', () => {
         // 1. 回收站模式逻辑
         // ==========================================
         if (isTrashMode) {
-            // 隐藏普通模式的所有菜单
             globalActions.forEach(el => el.style.display = 'none');
             itemActions.forEach(el => el.style.display = 'none');
 
             if (hasSelection) {
-                // 选中了回收站项目：显示“还原”、“永久删除”
-                trashItemActions.forEach(el => el.style.display = 'flex');
-                trashGlobalActions.forEach(el => el.style.display = 'none');
-            } else {
-                // 回收站空白区域：显示“清空回收站”、“退出回收站”
                 trashItemActions.forEach(el => el.style.display = 'none');
-                trashGlobalActions.forEach(el => el.style.display = 'flex');
+                trashGlobalActions.forEach(el => el.style.display = 'none');
+                setMenuDisplay('ctxRestoreBtn', hasUiPermission('write'));
+                setMenuDisplay('ctxDeleteForeverBtn', canDelete);
+            } else {
+                trashItemActions.forEach(el => el.style.display = 'none');
+                trashGlobalActions.forEach(el => {
+                    const allowed = el.id === 'ctxExitTrashBtn' || canDelete;
+                    el.style.display = allowed ? 'flex' : 'none';
+                });
             }
 
             const infoEl = document.getElementById('selectionInfo');
@@ -385,27 +426,30 @@ document.addEventListener('DOMContentLoaded', () => {
         // ==========================================
         if (hasSelection) {
             globalActions.forEach(el => el.style.display = 'none');
-            itemActions.forEach(el => el.style.display = 'flex');
-            
-            const setDisplay = (id, show) => {
-                const btn = document.getElementById(id);
-                if (btn) btn.style.display = show ? 'flex' : 'none';
-            };
-            
-            setDisplay('openBtn', isSingle && firstType === 'folder');
-            setDisplay('previewBtn', isSingle && firstType === 'file');
-            setDisplay('editBtn', isSingle && firstType === 'file'); 
-            setDisplay('downloadBtn', true);
-            setDisplay('renameBtn', isSingle && !isMountedRoot);
-            setDisplay('shareBtn', isSingle);
-            setDisplay('moveBtn', !isMountedRoot);
+            itemActions.forEach(el => el.style.display = 'none');
+
+            setMenuDisplay('openBtn', canRead && isSingle && firstType === 'folder');
+            setMenuDisplay('previewBtn', canRead && isSingle && firstType === 'file');
+            setMenuDisplay('editBtn', canRead && canWrite && isSingle && firstType === 'file');
+            setMenuDisplay('downloadBtn', canRead);
+            setMenuDisplay('renameBtn', canRename && isSingle && !isMountedRoot);
+            setMenuDisplay('shareBtn', canShare && isSingle);
+            setMenuDisplay('moveBtn', canMove && !isMountedRoot);
             // Password protection is local access metadata, so it also applies to mount roots and their folders.
-            setDisplay('lockBtn', isSingle && firstType === 'folder');
-            setDisplay('batchRenameBtn', !isSingle);
-            setDisplay('starBtn', true);
-            setDisplay('tagsBtn', isSingle && firstType === 'file');
-            setDisplay('versionsBtn', isSingle && firstType === 'file');
-            setDisplay('deleteBtn', !isMountedRoot);
+            setMenuDisplay('lockBtn', canWrite && isSingle && firstType === 'folder');
+            setMenuDisplay('batchRenameBtn', canRename && !isSingle);
+            setMenuDisplay('starBtn', canRead && canWrite);
+            setMenuDisplay('tagsBtn', canRead && canWrite && isSingle && firstType === 'file');
+            setMenuDisplay('versionsBtn', canRead && isSingle && firstType === 'file');
+            setMenuDisplay('deleteBtn', canDelete && !isMountedRoot);
+
+            const separators = document.querySelectorAll('#contextMenu .item-action.menu-separator');
+            if (separators[0]) {
+                separators[0].style.display = canRead && (canShare || canMove || canRename) ? 'block' : 'none';
+            }
+            if (separators[1]) {
+                separators[1].style.display = canDelete && (canRead || canWrite || canMove || canRename || canShare) ? 'block' : 'none';
+            }
 
             const starEl = document.getElementById('starBtn');
             if (starEl) {
@@ -414,15 +458,16 @@ document.addEventListener('DOMContentLoaded', () => {
                     ? '<i class="fas fa-star" style="color:#f5b301;"></i> 取消收藏'
                     : '<i class="fas fa-star"></i> 收藏';
             }
-            
+
             const delBtn = document.getElementById('deleteBtn');
             if (delBtn) delBtn.innerHTML = '<i class="fas fa-trash-alt"></i> 删除';
         } else {
-            // 收藏 / 最近 / 标签等虚拟视图里没有“当前目录”，因此不提供新建/上传入口
-            globalActions.forEach(el => el.style.display = virtualView ? 'none' : 'flex');
+            // 虚拟视图与回收站没有可操作的当前目录；空白处仅为具备 write 权限的用户开放创建入口。
+            const canCreate = canWrite && !virtualView && !isTrashMode;
+            globalActions.forEach(el => el.style.display = canCreate ? 'flex' : 'none');
             itemActions.forEach(el => el.style.display = 'none');
         }
-        
+
         const infoEl = document.getElementById('selectionInfo');
         if (infoEl) {
             if (count > 0) {
@@ -432,6 +477,26 @@ document.addEventListener('DOMContentLoaded', () => {
                 infoEl.style.display = 'none';
             }
         }
+    }
+
+    function updatePermissionAwareControls() {
+        const canRead = hasUiPermission('storageRead');
+        const canWrite = hasUiPermission('write');
+        setControlVisible('shareMgrBtn', canRead);
+        setControlVisible('trashBtn', canRead);
+        setControlVisible('showUploadModalBtn', canWrite && !virtualView && !isTrashMode);
+        setControlVisible('starredViewBtn', canRead);
+        setControlVisible('recentViewBtn', canRead);
+        setControlVisible('tagsViewBtn', canRead);
+        setControlVisible('restoreBtn', hasUiPermission('write'));
+        setControlVisible('deleteForeverBtn', hasUiPermission('delete'));
+        setControlVisible('emptyTrashBtn', hasUiPermission('delete'));
+        setControlVisible('adminBtn', currentUserIsAdmin || hasUiPermission('storageManage'));
+
+        const searchBox = document.querySelector('.search-box');
+        if (searchBox) searchBox.style.display = canRead ? '' : 'none';
+        updateViewButtons();
+        updateContextMenuState(selectedItems.size > 0);
     }
 
     function handleContextMenu(e, item) {
@@ -785,6 +850,10 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     async function loadTrash() {
+        if (!hasUiPermission('storageRead')) {
+            alert('当前账号没有存储源读取权限');
+            return;
+        }
         folderLoadGeneration++;
         isTrashMode = true;
         virtualView = null;
@@ -927,6 +996,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // 1. 公共函数：执行还原
     async function executeRestore() {
+        if (!hasUiPermission('write')) return alert('当前账号没有写入权限，无法还原项目');
         if (selectedItems.size === 0) return alert('请先选择要还原的项目');
         
         const files = []; const folders = [];
@@ -948,7 +1018,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 const moreText = conflicts.length > 3 ? ` 等 ${conflicts.length} 个项目` : '';
                 const msg = `还原的目标位置已存在同名项目: "${conflictNames}"${moreText}。`;
 
-                const result = await showConflictModal(msg);
+                const result = await showConflictModal(msg, false, { requireDeleteForOverwrite: true });
                 
                 if (result.choice === 'cancel') {
                     TaskManager.hide();
@@ -976,6 +1046,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // 2. 公共函数：执行永久删除
     async function executeDeleteForever() {
+        if (!hasUiPermission('delete')) return alert('当前账号没有删除权限');
         if (selectedItems.size === 0) return alert('请先选择要删除的项目');
         if (!confirm('确定要永久删除选中的项目吗？此操作无法撤销！')) return;
         
@@ -995,12 +1066,13 @@ document.addEventListener('DOMContentLoaded', () => {
             TaskManager.success('已永久删除');
         } catch (error) { 
             TaskManager.error('操作失败'); 
-            alert('永久删除失败'); 
+            alert('永久删除失败: ' + errorMessage(error));
         }
     }
 
     // 3. 公共函数：执行清空回收站
     async function executeEmptyTrash() {
+        if (!hasUiPermission('delete')) return alert('当前账号没有删除权限');
         if (!confirm('确定要清空回收站吗？此操作无法撤销。')) return;
         try {
             TaskManager.show('正在清空回收站...');
@@ -1010,7 +1082,7 @@ document.addEventListener('DOMContentLoaded', () => {
             updateQuota();
         } catch(e) { 
             TaskManager.error('清空失败'); 
-            alert('操作失败'); 
+            alert('清空失败: ' + errorMessage(e));
         }
     }
 
@@ -1044,16 +1116,18 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // 正常模式：新建文件夹 / 新建文本
     if (ctxCreateFolderBtn) ctxCreateFolderBtn.addEventListener('click', async () => {
+        if (!hasUiPermission('write')) return alert('当前账号没有写入权限');
         const name = prompt('请输入新文件夹名称:');
         if (name && name.trim()) {
             try {
                 await axios.post('/api/folder/create', { name: name.trim(), parentId: currentFolderId });
                 reloadCurrentView();
-            } catch (error) { alert('创建失败'); }
+            } catch (error) { alert('创建失败: ' + errorMessage(error)); }
         }
     });
 
     if (ctxCreateFileBtn) ctxCreateFileBtn.addEventListener('click', async () => {
+        if (!hasUiPermission('write')) return alert('当前账号没有写入权限');
         const filename = prompt('请输入文件名 (例如: note.txt):', 'new_file.txt');
         if (!filename || !filename.trim()) return;
         const emptyFile = new File([""], filename.trim(), { type: "text/plain" });
@@ -1063,6 +1137,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // 正常模式：移入回收站（按钮与 Delete 快捷键共用）
     async function executeSoftDelete() {
+        if (!hasUiPermission('delete')) return alert('当前账号没有删除权限');
         if (selectedItems.size === 0) return;
         if (!confirm(`确定要删除选中的 ${selectedItems.size} 个项目吗？\n\n若选择中包含全局挂载内容，远端对象会立即删除，并同步影响所有可见该挂载的用户；不能通过个人回收站恢复。`)) return;
         const files = []; const folders = [];
@@ -1087,6 +1162,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // 重命名（按钮与 F2 快捷键共用）
     async function startRename() {
+        if (!hasUiPermission('rename')) return alert('当前账号没有重命名权限');
         if (selectedItems.size !== 1) return;
         const idStr = Array.from(selectedItems)[0]; const [type, id] = parseItemId(idStr); const item = items.find(i => getItemId(i) === idStr);
         if (!item) return;
@@ -1098,6 +1174,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if(renameBtn) renameBtn.addEventListener('click', startRename);
 
     if(downloadBtn) downloadBtn.addEventListener('click', async () => {
+        if (!hasUiPermission('storageRead')) return alert('当前账号没有存储源读取权限');
         if (selectedItems.size === 0) return;
 
         // 1. 检查 JSZip 库
@@ -1298,6 +1375,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // --- [修复补全] 编辑按钮点击事件 ---
     if (editBtn) {
         editBtn.addEventListener('click', () => {
+            if (!hasUiPermission('storageRead') || !hasUiPermission('write')) return alert('在线编辑需要存储源读取和写入权限');
             if (selectedItems.size !== 1) return;
             const idStr = Array.from(selectedItems)[0]; 
             const [type, id] = parseItemId(idStr); 
@@ -1322,6 +1400,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     
     if(openBtn) openBtn.addEventListener('click', () => {
+         if (!hasUiPermission('storageRead')) return alert('当前账号没有存储源读取权限');
          if (selectedItems.size !== 1) return;
          const idStr = Array.from(selectedItems)[0]; const [type, id] = parseItemId(idStr);
          if (type === 'folder') {
@@ -1331,6 +1410,7 @@ document.addEventListener('DOMContentLoaded', () => {
     });
     
     if(previewBtn) previewBtn.addEventListener('click', () => {
+        if (!hasUiPermission('storageRead')) return alert('当前账号没有存储源读取权限');
         if (selectedItems.size !== 1) return;
         const idStr = Array.from(selectedItems)[0];
         const [type] = parseItemId(idStr);
@@ -1341,6 +1421,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if(closePreviewBtn) closePreviewBtn.onclick = () => previewModal.style.display = 'none';
     
     if(lockBtn) lockBtn.addEventListener('click', async () => {
+        if (!hasUiPermission('write')) return alert('当前账号没有写入权限');
         if (selectedItems.size !== 1) return;
         const idStr = Array.from(selectedItems)[0]; const [type, id] = parseItemId(idStr);
         if (type !== 'folder') return;
@@ -1394,13 +1475,15 @@ document.addEventListener('DOMContentLoaded', () => {
     });
     
     if(searchForm) searchForm.addEventListener('submit', async (e) => {
-        e.preventDefault(); const q = searchInput.value.trim(); if(!q) return reloadCurrentView();
+        e.preventDefault();
+        if (!hasUiPermission('storageRead')) return alert('当前账号没有存储源读取权限');
+        const q = searchInput.value.trim(); if(!q) return reloadCurrentView();
         try {
             const res = await axios.get(`/api/search?q=${encodeURIComponent(q)}`);
             items = [...res.data.folders, ...res.data.files];
             renderItems(items);
             if(breadcrumb) breadcrumb.innerHTML = '<span><i class="fas fa-search"></i> 搜索结果</span><a href="#" data-action="reload" style="margin-left:10px;">退出搜索</a>';
-        } catch(e) { alert('搜索失败'); }
+        } catch(e) { alert('搜索失败: ' + errorMessage(e)); }
     });
 
     if(document.getElementById('logoutBtn')) document.getElementById('logoutBtn').addEventListener('click', () => window.location.href = '/logout');
@@ -1420,6 +1503,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     if(shareBtn) {
         shareBtn.addEventListener('click', () => {
+            if (!canCreateShare()) return alert('创建分享需要存储源读取和分享权限');
             if (selectedItems.size !== 1) return alert('一次只能分享一个项目');
             shareModal.style.display = 'block';
             if(shareOptions) shareOptions.style.display = 'block';
@@ -1440,6 +1524,7 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     if(confirmShareBtn) confirmShareBtn.addEventListener('click', async () => {
+        if (!canCreateShare()) return alert('创建分享需要存储源读取和分享权限');
         const itemStr = Array.from(selectedItems)[0];
         const [type, id] = parseItemId(itemStr); 
         const password = sharePasswordInput ? sharePasswordInput.value : '';
@@ -1469,7 +1554,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 if(copyLinkBtn) copyLinkBtn.dataset.link = fullLink;
                 if(shareQrContainer) shareQrContainer.innerHTML = renderQrSvg(fullLink);
             } else { alert('生成失败: ' + res.data.message); }
-        } catch (e) { alert('请求失败: ' + e.message); } 
+        } catch (e) { alert('请求失败: ' + errorMessage(e)); }
         finally { confirmShareBtn.disabled = false; confirmShareBtn.textContent = '生成链接'; }
     });
 
@@ -1486,6 +1571,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // 移动功能
     if (moveBtn) {
         moveBtn.addEventListener('click', () => {
+            if (!hasUiPermission('move')) return alert('当前账号没有移动权限');
             if (selectedItems.size === 0) return;
             selectedMoveTargetId = null;
             confirmMoveBtn.disabled = true;
@@ -1665,7 +1751,10 @@ document.addEventListener('DOMContentLoaded', () => {
                         const msg = `目标位置已存在同名${type === 'folder' ? '文件夹' : '文件'}: "${name}"。`;
                         
                         // 弹出冲突对话框
-                        const result = await showConflictModal(msg, isFolderMergeContext);
+                        const result = await showConflictModal(msg, isFolderMergeContext, {
+                            requireDeleteForOverwrite: true,
+                            requireDeleteForMerge: true
+                        });
                         userChoice = result.choice;
                         
                         if (result.applyToAll) {
@@ -1729,6 +1818,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     }
                 } catch (delErr) {
                     console.warn('合并后清理源文件夹失败:', delErr);
+                    throw new Error(`文件夹内容已合并，但清理源文件夹失败: ${errorMessage(delErr)}`);
                 }
 
             } else {
@@ -1745,6 +1835,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // [修改] 绑定新的移动按钮事件
     if(confirmMoveBtn) confirmMoveBtn.addEventListener('click', async () => {
+        if (!hasUiPermission('move')) return alert('当前账号没有移动权限');
         if (!selectedMoveTargetId) return;
         
         confirmMoveBtn.disabled = true;
@@ -1990,6 +2081,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     async function executeUpload(inputItems, targetEncryptedId) {
+        if (!hasUiPermission('write')) return alert('当前账号没有写入权限');
         if (!inputItems || inputItems.length === 0) return alert('请选择至少一个文件');
         const rootId = targetEncryptedId || currentFolderId;
         let queue = [];
@@ -2402,6 +2494,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     async function downloadSingleFile(item) {
+        if (!hasUiPermission('storageRead')) return alert('当前账号没有存储源读取权限');
         if (!item || item.type !== 'file') return;
         try {
             const res = await axios.get(`/api/file/presign/${encodeURIComponent(item.message_id)}`);
@@ -2451,6 +2544,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     async function openPreview(item) {
+        if (!hasUiPermission('storageRead')) return alert('当前账号没有存储源读取权限');
         const ext = item.name ? item.name.split('.').pop().toLowerCase() : '';
         const mimetype = item.mimetype || '';
         const previewUrl = `/api/file/preview/${encodeURIComponent(item.message_id)}`;
@@ -2502,12 +2596,16 @@ document.addEventListener('DOMContentLoaded', () => {
             const el = document.getElementById(id);
             if (el) el.classList.toggle('active-view', !!virtualView && virtualView.kind === kind);
         });
-        // 虚拟视图没有“当前目录”，上传入口必须隐藏，否则提交时会报“无效的目录 ID”
+        // 虚拟视图与回收站都没有可上传的当前目录；同时遵循写入权限。
         const uploadBtn = document.getElementById('showUploadModalBtn');
-        if (uploadBtn) uploadBtn.style.display = virtualView ? 'none' : '';
+        if (uploadBtn) uploadBtn.style.display = hasUiPermission('write') && !virtualView && !isTrashMode ? '' : 'none';
     }
 
     async function loadVirtualView(kind, tag = null) {
+        if (!hasUiPermission('storageRead')) {
+            alert('当前账号没有存储源读取权限');
+            return;
+        }
         folderLoadGeneration++;
         const view = VIRTUAL_VIEWS[kind];
         if (!view) return;
@@ -2549,21 +2647,24 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // ---------- 收藏 ----------
     async function toggleStar() {
+        if (!hasUiPermission('storageRead') || !hasUiPermission('write')) return alert('收藏操作需要存储源读取和写入权限');
         const targets = selectedEntries();
         if (targets.length === 0) return;
         const next = !targets[0].item.starred;
         TaskManager.show(next ? '正在收藏...' : '正在取消收藏...', 'fas fa-star');
 
-        let failed = 0;
+        const failures = [];
         for (const target of targets) {
             try {
                 await axios.post('/api/item/meta', { itemType: target.type, itemId: target.id, starred: next });
             } catch (e) {
-                failed++;
+                failures.push(errorMessage(e));
             }
         }
-        if (failed > 0) TaskManager.error(`${failed} 个项目操作失败`);
-        else TaskManager.success(next ? '已收藏' : '已取消收藏');
+        if (failures.length > 0) {
+            TaskManager.error(`${failures.length} 个项目操作失败：${failures[0]}`);
+            alert(`收藏操作失败: ${failures[0]}`);
+        } else TaskManager.success(next ? '已收藏' : '已取消收藏');
         selectedItems.clear();
         reloadCurrentView();
     }
@@ -2600,6 +2701,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function openTagsModal() {
+        if (!hasUiPermission('storageRead') || !hasUiPermission('write')) return alert('标签操作需要存储源读取和写入权限');
         const entries = selectedEntries();
         if (entries.length !== 1 || entries[0].type !== 'file') return;
         const { id, item } = entries[0];
@@ -2614,6 +2716,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     async function saveTags() {
+        if (!hasUiPermission('storageRead') || !hasUiPermission('write')) return alert('标签操作需要存储源读取和写入权限');
         if (!tagsTargetId) return;
         const raw = document.getElementById('tagsInput').value;
         try {
@@ -2627,6 +2730,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     async function openTagList() {
+        if (!hasUiPermission('storageRead')) return alert('当前账号没有存储源读取权限');
         const body = document.getElementById('tagListBody');
         if (!body) return;
         showModal('tagListModal');
@@ -2661,6 +2765,7 @@ document.addEventListener('DOMContentLoaded', () => {
     let batchRows = [];
 
     function openBatchRename() {
+        if (!hasUiPermission('rename')) return alert('当前账号没有重命名权限');
         const entries = selectedEntries();
         if (entries.length < 2) return alert('请选择至少 2 个项目');
         const list = document.getElementById('batchRenameList');
@@ -2713,6 +2818,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     async function submitBatchRename() {
+        if (!hasUiPermission('rename')) return alert('当前账号没有重命名权限');
         const payload = batchRows
             .filter(row => row.input.value !== row.input.dataset.original)
             .map(row => ({ type: row.type, id: row.id, name: row.input.value }));
@@ -2749,6 +2855,7 @@ document.addEventListener('DOMContentLoaded', () => {
     let versionsFile = null;
 
     async function openVersions() {
+        if (!hasUiPermission('storageRead')) return alert('当前账号没有存储源读取权限');
         const entries = selectedEntries();
         if (entries.length !== 1 || entries[0].type !== 'file') return;
         versionsFile = { id: entries[0].id, name: entries[0].item.name };
@@ -2768,7 +2875,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const versions = res.data.versions || [];
             const current = res.data.current || {};
             info.textContent = `当前版本：${formatSize(current.size)}，${current.date ? new Date(current.date).toLocaleString() : '未知时间'}。最多保留最近 ${res.data.maxVersions} 个历史版本。`;
-            if (clearBtn) clearBtn.style.display = versions.length ? '' : 'none';
+            if (clearBtn) clearBtn.style.display = versions.length && hasUiPermission('delete') ? '' : 'none';
 
             if (versions.length === 0) {
                 list.innerHTML = '<div class="batch-result">暂无历史版本。覆盖上传或在线编辑保存后，旧内容会自动出现在这里。</div>';
@@ -2786,11 +2893,17 @@ document.addEventListener('DOMContentLoaded', () => {
 
                 const actions = document.createElement('div');
                 actions.className = 'actions';
-                actions.appendChild(makeButton('下载', 'btn btn-sm', () => {
-                    window.open(`/api/file/version/download?messageId=${encodeURIComponent(versionsFile.id)}&versionId=${version.id}`, '_blank');
-                }));
-                actions.appendChild(makeButton('恢复', 'btn btn-sm primary-btn', () => restoreVersion(version.id)));
-                actions.appendChild(makeButton('删除', 'btn btn-sm danger-btn', () => deleteVersion(version.id)));
+                if (hasUiPermission('storageRead')) {
+                    actions.appendChild(makeButton('下载', 'btn btn-sm', () => {
+                        window.open(`/api/file/version/download?messageId=${encodeURIComponent(versionsFile.id)}&versionId=${version.id}`, '_blank');
+                    }));
+                }
+                if (hasUiPermission('write')) {
+                    actions.appendChild(makeButton('恢复', 'btn btn-sm primary-btn', () => restoreVersion(version.id)));
+                }
+                if (hasUiPermission('delete')) {
+                    actions.appendChild(makeButton('删除', 'btn btn-sm danger-btn', () => deleteVersion(version.id)));
+                }
 
                 row.appendChild(meta);
                 row.appendChild(actions);
@@ -2802,6 +2915,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     async function restoreVersion(versionId) {
+        if (!hasUiPermission('write')) return alert('当前账号没有写入权限');
         if (!versionsFile) return;
         if (!confirm('确定恢复到此版本？当前内容会作为新版本保留。')) return;
         try {
@@ -2816,6 +2930,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     async function deleteVersion(versionId) {
+        if (!hasUiPermission('delete')) return alert('当前账号没有删除权限');
         if (!versionsFile) return;
         if (!confirm('确定删除此历史版本？此操作无法撤销。')) return;
         try {
@@ -2828,6 +2943,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     async function clearVersions() {
+        if (!hasUiPermission('delete')) return alert('当前账号没有删除权限');
         if (!versionsFile) return;
         if (!confirm('确定清空全部历史版本？此操作无法撤销。')) return;
         try {
@@ -3171,17 +3287,17 @@ document.addEventListener('DOMContentLoaded', () => {
         currentFolderId = initPath[2];
     }
     
+    // 在用户权限载入前先隐藏受限入口，避免短暂显示后再因 403 失败。
+    updatePermissionAwareControls();
     updateViewModeUI();
     loadFolder(currentFolderId);
     updateQuota();
 
-    // 管理员显示后台入口
     axios.get('/api/user/me').then(res => {
         currentUserIsAdmin = !!(res.data && res.data.isAdmin);
-        if (currentUserIsAdmin) {
-            const adminBtn = document.getElementById('adminBtn');
-            if (adminBtn) adminBtn.style.display = '';
-            if (selectedItems.size > 0) updateContextMenuState(true);
-        }
+        currentUserPermissions = res.data?.permissions && typeof res.data.permissions === 'object'
+            ? res.data.permissions
+            : {};
+        updatePermissionAwareControls();
     }).catch(() => {});
 });
