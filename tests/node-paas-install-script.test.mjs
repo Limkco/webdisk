@@ -33,6 +33,10 @@ test('rootless PaaS installer creates a start command that honors the platform p
     const homeDirectory = join(temporaryDirectory, 'home');
     const fakeBin = join(temporaryDirectory, 'fake-bin');
     const inheritedTempDirectory = join(temporaryDirectory, 'platform-temp');
+    const staleWorkspace = join('/tmp', `webdisk-paas.stale-${process.pid}-${Date.now()}`);
+    const staleLegacyTemp = join(inheritedTempDirectory, 'tmp.webdisk-install-stale');
+    const staleNodeStage = join(homeDirectory, '.local', 'opt', 'webdisk-node', '.webdisk-node-install.stale');
+    const staleNpmCache = join(homeDirectory, '.npm', '_cacache');
     const fixtureInstaller = join(sourceDirectory, 'scripts', 'install-paas.sh');
     await mkdir(join(sourceDirectory, 'src', 'node'), { recursive: true });
     await mkdir(join(sourceDirectory, 'public'), { recursive: true });
@@ -40,6 +44,15 @@ test('rootless PaaS installer creates a start command that honors the platform p
     await mkdir(fakeBin, { recursive: true });
     await mkdir(homeDirectory, { recursive: true });
     await mkdir(inheritedTempDirectory, { recursive: true });
+    await mkdir(join(staleWorkspace, 'npm-cache'), { recursive: true });
+    await mkdir(join(staleLegacyTemp, 'npm-cache-retry'), { recursive: true });
+    await mkdir(staleNodeStage, { recursive: true });
+    await mkdir(staleNpmCache, { recursive: true });
+    await writeFile(join(staleWorkspace, 'marker'), 'old workspace\n');
+    await writeFile(join(staleLegacyTemp, 'marker'), 'old legacy cache\n');
+    await writeFile(join(staleNodeStage, 'marker'), 'old Node staging directory\n');
+    await writeFile(join(staleNpmCache, 'marker'), 'old npm cache\n');
+    t.after(() => rm(staleWorkspace, { recursive: true, force: true }));
     await writeFile(join(sourceDirectory, 'package.json'), '{"name":"webdisk-test-fixture"}\n');
     await writeFile(join(sourceDirectory, 'src', 'node', 'server.js'), '// fixture\n');
     await writeFile(join(sourceDirectory, 'public', 'index.html'), '<h1>fixture</h1>\n');
@@ -78,6 +91,10 @@ test('rootless PaaS installer creates a start command that honors the platform p
 
     const installation = spawnSync('bash', [fixtureInstaller], { encoding: 'utf8', env: installEnv });
     assert.equal(installation.status, 0, installation.stderr || installation.stdout);
+    await assert.rejects(readFile(join(staleWorkspace, 'marker')));
+    await assert.rejects(readFile(join(staleLegacyTemp, 'marker')));
+    await assert.rejects(readFile(join(staleNodeStage, 'marker')));
+    await assert.rejects(readFile(join(staleNpmCache, 'marker')));
     assert.match(installation.stdout, /安装遇到临时错误，正在清理临时缓存并重试一次/);
     assert.match(installation.stdout, /安装完成/);
 

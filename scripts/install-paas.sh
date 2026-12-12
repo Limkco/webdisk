@@ -90,6 +90,7 @@ if [[ -e "$INSTALL_DIR" ]]; then
     fi
 fi
 
+PREVIOUS_TMPDIR="${TMPDIR:-}"
 TEMP_ROOT='/tmp'
 if [[ ! -d "$TEMP_ROOT" || ! -w "$TEMP_ROOT" ]]; then
     TEMP_ROOT="${TMPDIR:-$HOME}"
@@ -99,8 +100,7 @@ TEMP_ROOT="${TEMP_ROOT%/}"
 export TMPDIR="$TEMP_ROOT"
 TMP_TEMPLATE="$TEMP_ROOT/webdisk-paas.XXXXXX"
 [[ "$TEMP_ROOT" != / ]] || TMP_TEMPLATE='/webdisk-paas.XXXXXX'
-TMP_DIR="$(mktemp -d "$TMP_TEMPLATE")" || die "无法在临时目录中创建安装工作区：$TEMP_ROOT"
-NODE_STAGING_DIR=''
+
 remove_tree() {
     local path="$1" attempt
     for attempt in 1 2 3; do
@@ -110,9 +110,52 @@ remove_tree() {
     done
     return 1
 }
+
+log '正在清理此前安装留下的缓存和临时文件…'
+for stale_temp in "$TEMP_ROOT"/webdisk-paas.*; do
+    [[ -d "$stale_temp" && -O "$stale_temp" ]] || continue
+    if [[ -f "$stale_temp/.install-pid" ]]; then
+        stale_pid=''
+        IFS= read -r stale_pid < "$stale_temp/.install-pid" || true
+        if [[ "$stale_pid" =~ ^[0-9]+$ ]] && kill -0 "$stale_pid" 2>/dev/null; then
+            die "检测到另一个 PaaS 安装仍在运行（PID $stale_pid）；请等待它结束后再重试。"
+        fi
+    fi
+    remove_tree "$stale_temp" || die "无法清理旧临时目录：$stale_temp"
+done
+if [[ -n "$PREVIOUS_TMPDIR" && "$PREVIOUS_TMPDIR" != "$TEMP_ROOT" && -d "$PREVIOUS_TMPDIR" ]]; then
+    for stale_temp in "$PREVIOUS_TMPDIR"/tmp.*; do
+        [[ -d "$stale_temp" && -O "$stale_temp" ]] || continue
+        if [[ -d "$stale_temp/npm-cache" || -d "$stale_temp/npm-cache-retry" ]]; then
+            remove_tree "$stale_temp" || die "无法清理旧 npm 临时目录：$stale_temp"
+        fi
+    done
+fi
+for stale_stage in "$NODE_INSTALL_ROOT"/.webdisk-node-install.*; do
+    [[ -d "$stale_stage" && -O "$stale_stage" ]] || continue
+    if [[ -f "$stale_stage/.install-pid" ]]; then
+        stale_pid=''
+        IFS= read -r stale_pid < "$stale_stage/.install-pid" || true
+        if [[ "$stale_pid" =~ ^[0-9]+$ ]] && kill -0 "$stale_pid" 2>/dev/null; then
+            die "检测到另一个 Node.js 安装仍在运行（PID $stale_pid）；请等待它结束后再重试。"
+        fi
+    fi
+    remove_tree "$stale_stage" || die "无法清理旧 Node.js 临时目录：$stale_stage"
+done
+if [[ -e "$HOME/.npm/_cacache" || -L "$HOME/.npm/_cacache" ]]; then
+    if [[ -O "$HOME/.npm/_cacache" ]]; then
+        remove_tree "$HOME/.npm/_cacache" || die "无法清理旧 npm 缓存：$HOME/.npm/_cacache"
+    else
+        log "跳过非当前账户拥有的 npm 缓存：$HOME/.npm/_cacache"
+    fi
+fi
+
+TMP_DIR="$(mktemp -d "$TMP_TEMPLATE")" || die "无法在临时目录中创建安装工作区：$TEMP_ROOT"
+printf '%s\n' "$$" > "$TMP_DIR/.install-pid"
+NODE_STAGING_DIR=''
 cleanup() {
     [[ -z "$NODE_STAGING_DIR" ]] || remove_tree "$NODE_STAGING_DIR" || true
-    remove_tree "$TMP_DIR" || log "警告：临时目录未能完全清理：$TMP_DIR"
+    [[ -z "$TMP_DIR" ]] || remove_tree "$TMP_DIR" || log "警告：临时目录未能完全清理：$TMP_DIR"
 }
 trap cleanup EXIT
 
@@ -224,6 +267,7 @@ else
             || die "无法创建 Node.js 运行时目录：$NODE_INSTALL_ROOT；请检查 PaaS 磁盘配额。"
         NODE_STAGING_DIR="$(mktemp -d "$NODE_INSTALL_ROOT/.webdisk-node-install.XXXXXX")" \
             || die "无法创建 Node.js 临时目录：$NODE_INSTALL_ROOT；请检查 PaaS 磁盘配额。"
+        printf '%s\n' "$$" > "$NODE_STAGING_DIR/.install-pid"
         if [[ -n "$SYSTEM_NPM_BIN" ]]; then
             if ! tar -xJf "$TMP_DIR/$NODE_ARCHIVE" -C "$NODE_STAGING_DIR" --strip-components=1 \
                 "$NODE_PREFIX/bin/node"; then
@@ -240,6 +284,7 @@ else
             [[ -x "$NODE_STAGING_DIR/bin/npm" ]] || die 'Node.js 安装包中缺少 npm。'
         fi
         rm -f -- "$TMP_DIR/$NODE_ARCHIVE"
+        rm -f -- "$NODE_STAGING_DIR/.install-pid"
         mv -- "$NODE_STAGING_DIR" "$NODE_HOME"
         NODE_STAGING_DIR=''
     fi
