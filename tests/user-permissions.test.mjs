@@ -153,6 +153,8 @@ test('普通用户默认可读取但无存储源管理权，管理员接口可�
     assert.equal(forbiddenMove.status, 403);
     const forbiddenDelete = await jsonAs('alice', '/api/delete', {});
     assert.equal(forbiddenDelete.status, 403);
+    assert.equal((await forbiddenDelete.json()).message, '当前账号没有删除权限',
+        'delete denial reports the fine-grained delete permission, not storage-management permission');
     const forbiddenShare = await jsonAs('alice', '/api/share/create', { itemType: 'file', itemId: 'missing' });
     assert.equal(forbiddenShare.status, 403);
 
@@ -206,8 +208,23 @@ test('普通用户默认可读取但无存储源管理权，管理员接口可�
         rename: true,
         copy: true
     });
-    assert.equal((await requestAsWithBasic(app, 'alice', '/dav/new.txt', 'PUT', 'hello')).status, 403,
-        '细分写入权限不能替代存储源管理权限');
+    const createdWithoutSourceManagement = await jsonAs('alice', '/api/folder/create', {
+        name: 'fine-grained-write', parentId: app.encryptId(app.accounts.alice.rootId)
+    });
+    assert.equal(createdWithoutSourceManagement.status, 200,
+        `fine-grained write access works without global storage-source management: ${await createdWithoutSourceManagement.clone().text()}`);
+    await data.addFile(app.db, {
+        message_id: 'alice-delete-without-manage', fileName: 'delete-without-manage.txt',
+        mimetype: 'text/plain', file_id: '', date: Date.now(), size: 0
+    }, app.accounts.alice.rootId, app.accounts.alice.id);
+    const deletedWithoutSourceManagement = await jsonAs('alice', '/api/delete', {
+        files: ['alice-delete-without-manage'], folders: []
+    });
+    assert.equal(deletedWithoutSourceManagement.status, 200,
+        `the delete permission allows ordinary file deletion without source-management permission: ${await deletedWithoutSourceManagement.clone().text()}`);
+    assert.equal((await app.db.get('SELECT is_deleted FROM files WHERE message_id = ?', ['alice-delete-without-manage'])).is_deleted, 1);
+    assert.equal((await requestAs('alice', '/api/admin/storages')).status, 403,
+        'file deletion permission does not grant access to global storage configuration');
 
     await setPermissions(jsonAs, app.accounts.admin, app.accounts.alice, {
         storageManage: true,

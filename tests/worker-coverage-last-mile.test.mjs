@@ -65,7 +65,7 @@ test('trash emptying denies an authenticated user without delete permission', as
 
     const response = await app.json('/api/trash/empty', {});
     assert.equal(response.status, 403);
-    assert.equal((await response.json()).message, '当前账号没有存储源管理权限');
+    assert.equal((await response.json()).message, '当前账号没有删除权限');
 });
 
 test('scheduled cleanup logs token and audit failures and uses the default trash retention window', async t => {

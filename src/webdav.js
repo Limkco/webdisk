@@ -508,10 +508,6 @@ export function createWebDavHandler({ rateLimit, clientIp }) {
         if (['GET', 'HEAD', 'PROPFIND'].includes(method) && !hasUserPermission(user, 'storageRead')) {
             return davError(403, '当前账号没有存储源读取权限');
         }
-        if (['PUT', 'DELETE', 'MKCOL', 'MOVE', 'COPY'].includes(method)
-            && !hasUserPermission(user, 'storageManage')) {
-            return davError(403, '当前账号没有存储源管理权限');
-        }
         if (['PUT', 'MKCOL'].includes(method) && !hasUserPermission(user, 'write')) {
             return davError(403, '当前账号没有写入权限');
         }
