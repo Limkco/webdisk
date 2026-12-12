@@ -54,6 +54,11 @@ test('rootless PaaS installer creates a start command that honors the platform p
     await makeExecutable(join(fakeBin, 'npm'), [
         '#!/usr/bin/env bash',
         'if [[ "${1:-}" == "--version" ]]; then printf "10.9.0\\n"; exit 0; fi',
+        'if [[ "${FAKE_NPM_FAIL_ONCE:-}" == 1 && ! -f "$HOME/npm-failed-once" ]]; then',
+        '    : > "$HOME/npm-failed-once"',
+        '    printf "npm error code EEXIST\\n" >&2',
+        '    exit 1',
+        'fi',
         'printf "%s\\n" "$@" > "$HOME/npm-args"'
     ].join('\n') + '\n');
 
@@ -64,11 +69,13 @@ test('rootless PaaS installer creates a start command that honors the platform p
         HOME: homeDirectory,
         PATH: `${fakeBin}:${process.env.PATH}`,
         INSTALL_DIR: installDirectory,
-        NODE_DATA_DIR: join(homeDirectory, 'persistent-data')
+        NODE_DATA_DIR: join(homeDirectory, 'persistent-data'),
+        FAKE_NPM_FAIL_ONCE: '1'
     };
 
     const installation = spawnSync('bash', [fixtureInstaller], { encoding: 'utf8', env: installEnv });
     assert.equal(installation.status, 0, installation.stderr || installation.stdout);
+    assert.match(installation.stdout, /安装遇到临时错误，正在清理临时缓存并重试一次/);
     assert.match(installation.stdout, /安装完成/);
 
     const runnerPath = join(installDirectory, 'start-webdisk.sh');
@@ -82,7 +89,8 @@ test('rootless PaaS installer creates a start command that honors the platform p
     assert.ok(npmArgs.includes('--omit=dev'), npmArgs.join('\n'));
     const npmCacheOption = npmArgs.indexOf('--cache');
     assert.notEqual(npmCacheOption, -1, npmArgs.join('\n'));
-    assert.match(npmArgs[npmCacheOption + 1], /npm-cache$/);
+    assert.match(npmArgs[npmCacheOption + 1], /npm-cache-retry$/);
+    assert.ok(npmArgs.includes('--maxsockets=1'), npmArgs.join('\n'));
     assert.doesNotMatch(npmArgs[npmCacheOption + 1], /\/\.npm\//);
 
     const runtimeEnv = { ...installEnv, PORT: '24567', NODE_DATA_DIR: '/mnt/persistent/webdisk' };
@@ -297,6 +305,7 @@ test('rootless PaaS Node fallback only extracts runtime and npm and reports quot
     const bundledNpmArgs = (await readFile(join(homeDirectory, 'bundled-npm-args'), 'utf8')).trim().split(/\r?\n/);
     assert.ok(bundledNpmArgs.includes('--omit=dev'), bundledNpmArgs.join('\n'));
     assert.ok(bundledNpmArgs.includes('--cache'), bundledNpmArgs.join('\n'));
+    assert.ok(bundledNpmArgs.includes('--maxsockets=1'), bundledNpmArgs.join('\n'));
 
     const nodeInstallRoot = join(homeDirectory, '.local', 'opt', 'webdisk-node');
     await rm(join(homeDirectory, 'webdisk'), { recursive: true, force: true });
@@ -319,6 +328,7 @@ test('rootless PaaS Node fallback only extracts runtime and npm and reports quot
     const systemNpmArgs = (await readFile(join(homeDirectory, 'system-npm-args'), 'utf8')).trim().split(/\r?\n/);
     assert.ok(systemNpmArgs.includes('--omit=dev'), systemNpmArgs.join('\n'));
     assert.ok(systemNpmArgs.includes('--cache'), systemNpmArgs.join('\n'));
+    assert.ok(systemNpmArgs.includes('--maxsockets=1'), systemNpmArgs.join('\n'));
 });
 
 test('rootless PaaS installer explains how to proceed when Node is too old and xz is missing', async t => {
