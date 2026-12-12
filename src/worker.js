@@ -759,6 +759,9 @@ async function runMaintenance(c, { force = false } = {}) {
             let storage = c.get('storage');
             if (!storage) storage = initStorage(config, c.env);
             const retentionDays = Number(c.env.TRASH_RETENTION_DAYS) > 0 ? Number(c.env.TRASH_RETENTION_DAYS) : 30;
+            // 全局挂载回收站必须先按共享路径删除一次，并清掉所有别名镜像，
+            // 否则逐用户清理会留下其他用户仍可见的悬空条目。
+            await purgeExpiredMountedWebDAVTrash(c, Date.now() - retentionDays * 24 * 60 * 60 * 1000);
             // 切换过存储后端时，回收站里的旧对象要交给原来的后端回收
             const resolveStorage = (row) => resolveStorageForFile(row, config, c.env, storage);
             await data.cleanupTrash(db, storage, retentionDays, resolveStorage);
@@ -3210,9 +3213,14 @@ app.post('/api/delete', async (c) => {
         const resolveStorage = (row) => resolveStorageForFile(row, config, c.env, storage);
         const mountedFileIds = new Set();
         const mountedFolderIds = new Set();
+        const mountedFileContexts = new Map();
+        const mountedFolderContexts = new Map();
         for (const file of accessibleFileRows) {
-            if (await getWebDAVMountContext(c, db, file.folder_id, userId, config, { includeDeleted: permanent })) {
-                mountedFileIds.add(String(file.message_id));
+            const context = await getWebDAVMountContext(c, db, file.folder_id, userId, config, { includeDeleted: permanent });
+            if (context) {
+                const id = String(file.message_id);
+                mountedFileIds.add(id);
+                mountedFileContexts.set(id, context);
             }
         }
         for (const folderId of validFolderIds) {
@@ -3221,7 +3229,11 @@ app.post('/api/delete', async (c) => {
                 if (context.isMountRoot) {
                     return c.json({ success: false, message: '不能删除全局挂载入口，请使用管理员的解除挂载功能' }, 409);
                 }
+                if (normalizeMountPath(context.path || '/') === '/') {
+                    return c.json({ success: false, message: '不能通过删除操作清空 WebDAV 源根目录' }, 400);
+                }
                 mountedFolderIds.add(Number(folderId));
+                mountedFolderContexts.set(Number(folderId), context);
             }
         }
 
@@ -3245,18 +3257,58 @@ app.post('/api/delete', async (c) => {
             }
             audit(c, 'delete_permanent', { userId, detail: `files=${validFileIds.length} folders=${validFolderIds.length}` });
         } else {
-            // 全局挂载是同一份远端内容：其中的 DELETE 立即作用于源并清掉所有用户的镜像，
-            // 不放入某个用户独有的回收站；普通个人文件仍走软删除。
-            const mountedFiles = [...mountedFileIds];
-            const mountedFolders = [...mountedFolderIds];
-            const remoteTargets = await collectWebDAVDeleteTargets(c, db, userId, mountedFiles, mountedFolders, config);
-            if (mountedFiles.length || mountedFolders.length) {
-                await deleteWebDAVTargets(c, remoteTargets);
-                for (const [sourceId, targets] of remoteTargets) {
+            // 全局 WebDAV 挂载中的项目是共享内容：普通删除只同步到所有别名的
+            // 回收站，不改动远端对象；只有“永久删除”才会触发 WebDAV DELETE。
+            const sharedTrashGroups = new Map();
+            const getSharedTrashGroup = (context) => {
+                const mountFolderId = context.aliasContext?.mountFolderId;
+                if (!mountFolderId) throw new Error('无法确定全局 WebDAV 挂载归属');
+                const key = `${context.sourceId}:${mountFolderId}`;
+                if (!sharedTrashGroups.has(key)) {
+                    sharedTrashGroups.set(key, { sourceId: context.sourceId, mountFolderId, files: [], folders: [] });
+                }
+                return sharedTrashGroups.get(key);
+            };
+            const legacyMountedFiles = [];
+            const metadataOnlyMountedFileIds = new Set();
+            for (const file of accessibleFileRows) {
+                const context = mountedFileContexts.get(String(file.message_id));
+                if (!context) continue;
+                if (!file.file_id) {
+                    metadataOnlyMountedFileIds.add(String(file.message_id));
+                    continue;
+                }
+                const key = toSafeStorageKey(file.file_id || joinMountedPath(context.path, file.fileName));
+                if (!key || isReservedWebDAVPath(key)) {
+                    legacyMountedFiles.push(String(file.message_id));
+                    continue;
+                }
+                getSharedTrashGroup(context).files.push({
+                    key,
+                    parentPath: context.path,
+                    fileName: file.fileName,
+                    mimetype: file.mimetype,
+                    size: file.size,
+                    date: file.date
+                });
+            }
+            for (const folderId of mountedFolderIds) {
+                const context = mountedFolderContexts.get(Number(folderId));
+                if (context) getSharedTrashGroup(context).folders.push({ path: context.path });
+            }
+            for (const group of sharedTrashGroups.values()) {
+                await applyMountedWebDAVTrashState(c, group, true);
+            }
+
+            // 保留旧版覆盖备份（.webdisk-trash）的私有恢复语义；它不是共享挂载中的实时对象。
+            if (legacyMountedFiles.length) {
+                const legacyTargets = await collectWebDAVDeleteTargets(c, db, userId, legacyMountedFiles, [], config);
+                await deleteWebDAVTargets(c, legacyTargets);
+                for (const [sourceId, targets] of legacyTargets) {
                     await purgeWebDAVMirrorRecords(c, sourceId, [...targets.fileKeys], [...targets.folderPaths]);
                 }
             }
-            const localFiles = validFileIds.filter(id => !mountedFileIds.has(id));
+            const localFiles = validFileIds.filter(id => !mountedFileIds.has(id) || metadataOnlyMountedFileIds.has(id));
             const localFolders = validFolderIds.filter(id => !mountedFolderIds.has(Number(id)));
             if (localFiles.length || localFolders.length) {
                 await data.softDeleteItems(db, localFiles, localFolders, userId, {
@@ -3385,8 +3437,46 @@ app.post('/api/trash/restore', async (c) => {
             }
         }
 
-        await data.restoreItems(db, c.get('storage'), validFileIds, validFolderIds, userId, mode);
+        const mountedRestoreGroups = new Map();
+        const mountedFolderSelections = new Set();
+        const ordinaryFileIds = [];
+        const ordinaryFolderIds = [];
+        for (const fileId of validFileIds) {
+            const file = candidateMap.get(fileId);
+            const mounted = file
+                ? await getMountedWebDAVTrashFileTarget(c, db, file, userId, config)
+                : null;
+            if (mounted) getMountedWebDAVTrashGroup(mountedRestoreGroups, mounted.context).files.push(mounted.target);
+            else ordinaryFileIds.push(fileId);
+        }
+        for (const folderId of validFolderIds) {
+            const mounted = await getMountedWebDAVTrashFolderTarget(c, db, folderId, userId, config);
+            if (mounted) {
+                mountedFolderSelections.add(Number(folderId));
+                getMountedWebDAVTrashGroup(mountedRestoreGroups, mounted.context).folders.push(mounted.target);
+            } else ordinaryFolderIds.push(folderId);
+        }
+
+        // Mounted folder subtrees can also contain this user's private overwrite backups.
+        // Restore those only after the shared folder path is active, preserving their existing MOVE behavior.
+        const mountedFolderStashFileIds = new Set();
+        for (const folderId of mountedFolderSelections) {
+            for (const file of candidates) {
+                if (!String(file.file_id || '').replace(/^\/+/, '').startsWith('.webdisk-trash/')) continue;
+                if (await data.isDescendant(db, folderId, file.folder_id, userId)) {
+                    mountedFolderStashFileIds.add(String(file.message_id));
+                }
+            }
+        }
+        const ordinaryFileIdsBeforeMountedRestore = ordinaryFileIds.filter(id => !mountedFolderStashFileIds.has(String(id)));
+        await data.restoreItems(db, c.get('storage'), ordinaryFileIdsBeforeMountedRestore, ordinaryFolderIds, userId, mode);
         await data.ensureGlobalMountAliasesForAllUsers(db);
+        for (const group of mountedRestoreGroups.values()) {
+            await applyMountedWebDAVTrashState(c, group, false);
+        }
+        if (mountedFolderStashFileIds.size) {
+            await data.restoreItems(db, c.get('storage'), [...mountedFolderStashFileIds], [], userId, mode);
+        }
         await restoreWebDAVTrashObjects(c, candidates, userId);
         return c.json({ success: true });
     } catch (e) {
@@ -3400,8 +3490,10 @@ app.post('/api/trash/empty', async (c) => {
     try {
         const config = c.get('config');
         const storage = c.get('storage');
+        const userId = c.get('user').id;
         const resolveStorage = (row) => resolveStorageForFile(row, config, c.env, storage);
-        const result = await data.emptyTrash(c.get('db'), storage, c.get('user').id, resolveStorage, {
+        await purgeMountedWebDAVTrashForUser(c, userId);
+        const result = await data.emptyTrash(c.get('db'), storage, userId, resolveStorage, {
             allowLocked: userHasPermission(c, 'passwordBypass'),
             allowHiddenMounts: userHasPermission(c, 'viewHidden')
         });
@@ -3956,6 +4048,408 @@ async function deleteWebDAVTargets(c, targetsBySource) {
             if (failures.length) throw new Error(`WebDAV 删除对象失败：${failures.join('；')}`);
         }
     }
+}
+
+function mountedKeyIsWithin(parentKey, key) {
+    return parentKey === key || key.startsWith(`${parentKey}/`);
+}
+
+async function getWebDAVMountAliasRoots(db, mountFolderId, sourceId) {
+    const ownerRoot = await db.get(
+        'SELECT id, user_id, mount_source_id, mount_path FROM folders WHERE id = ?',
+        [mountFolderId]
+    );
+    if (!ownerRoot || String(ownerRoot.mount_source_id || '') !== String(sourceId)) {
+        throw new Error('全局 WebDAV 挂载已变化，无法同步回收站状态');
+    }
+
+    const mappings = await db.all(
+        'SELECT user_id, alias_folder_id FROM mount_aliases WHERE mount_folder_id = ? ORDER BY user_id, alias_folder_id',
+        [mountFolderId]
+    );
+    if (!mappings.some(row => String(row.user_id) === String(ownerRoot.user_id)
+        && String(row.alias_folder_id) === String(mountFolderId))) {
+        mappings.unshift({ user_id: ownerRoot.user_id, alias_folder_id: mountFolderId });
+    }
+
+    const aliases = [];
+    const seen = new Set();
+    for (const mapping of mappings) {
+        const key = `${mapping.user_id}:${mapping.alias_folder_id}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const folder = await db.get(
+            `SELECT id, user_id, mount_source_id, mount_path
+             FROM folders WHERE id = ? AND user_id = ?`,
+            [mapping.alias_folder_id, mapping.user_id]
+        );
+        if (!folder) continue;
+        const context = await data.getMountContext(db, folder.id, folder.user_id);
+        const isOwnerRoot = String(folder.user_id) === String(ownerRoot.user_id)
+            && String(folder.id) === String(mountFolderId)
+            && String(folder.mount_source_id || '') === String(sourceId);
+        if (context) {
+            if (String(context.mountFolderId) !== String(mountFolderId)
+                || String(context.sourceId || '') !== String(sourceId)
+                || String(context.aliasFolderId) !== String(folder.id)) continue;
+        } else if (!isOwnerRoot) {
+            continue;
+        }
+        const mountPath = normalizeMountPath(context?.mountPath || folder.mount_path || ownerRoot.mount_path || '/');
+        if (mountPath === null) throw new Error('WebDAV 挂载路径无效，无法同步回收站状态');
+        aliases.push({ userId: folder.user_id, aliasFolderId: folder.id, mountPath });
+    }
+    return aliases;
+}
+
+async function ensureMountedFolderPathForAlias(db, alias, sourceId, remoteFolderPath) {
+    const targetPath = normalizeMountPath(remoteFolderPath || '/');
+    const rootPath = normalizeMountPath(alias.mountPath || '/');
+    const rootKey = toSafeStorageKey(rootPath);
+    const targetKey = toSafeStorageKey(targetPath);
+    if (targetPath === null || rootPath === null || rootKey === null || targetKey === null
+        || (rootKey && targetKey !== rootKey && !targetKey.startsWith(`${rootKey}/`))) {
+        throw new Error('回收站路径不在全局 WebDAV 挂载范围内');
+    }
+    if (targetPath === rootPath) return { folderId: alias.aliasFolderId, pathFolderIds: [] };
+
+    const relative = rootKey ? targetKey.slice(rootKey.length + 1) : targetKey;
+    let parentId = alias.aliasFolderId;
+    let currentPath = rootPath;
+    const pathFolderIds = [];
+    for (const rawSegment of relative.split('/').filter(Boolean)) {
+        currentPath = joinMountedPath(currentPath, rawSegment);
+        const name = data.sanitizeName(rawSegment);
+        if (!name) throw new Error('WebDAV 挂载目录名称无效');
+
+        let child = await db.get(
+            `SELECT id, name, parent_id, storage_id, mount_source_id, mount_path
+             FROM folders
+             WHERE parent_id = ? AND user_id = ? AND storage_id = ?
+               AND mount_source_id IS NULL AND mount_path = ?
+             ORDER BY id LIMIT 1`,
+            [parentId, alias.userId, sourceId, currentPath]
+        );
+        if (!child) {
+            child = await db.get(
+                `SELECT id, name, parent_id, storage_id, mount_source_id, mount_path
+                 FROM folders WHERE parent_id = ? AND user_id = ? AND name = ?
+                 ORDER BY id LIMIT 1`,
+                [parentId, alias.userId, name]
+            );
+            if (child) {
+                const existingPath = child.mount_path ? normalizeMountPath(child.mount_path) : null;
+                if (child.mount_source_id || (child.storage_id && String(child.storage_id) !== String(sourceId))
+                    || (existingPath && existingPath !== currentPath)) {
+                    throw new Error(`用户目录与共享 WebDAV 路径冲突：${name}`);
+                }
+                await db.run(
+                    'UPDATE folders SET storage_id = ?, mount_path = ? WHERE id = ? AND user_id = ?',
+                    [sourceId, currentPath, child.id, alias.userId]
+                );
+            } else {
+                const created = await data.createFolder(db, name, parentId, alias.userId, sourceId, { mountPath: currentPath });
+                child = await db.get(
+                    `SELECT id, name, parent_id, storage_id, mount_source_id, mount_path
+                     FROM folders WHERE id = ? AND user_id = ?`,
+                    [created.id, alias.userId]
+                );
+                if (!child) throw new Error(`无法创建共享挂载目录镜像：${name}`);
+            }
+        }
+        parentId = child.id;
+        pathFolderIds.push(Number(child.id));
+    }
+    return { folderId: parentId, pathFolderIds };
+}
+
+async function ensureMountedFileMirrorIds(db, alias, sourceId, target, parentFolderId) {
+    const key = toSafeStorageKey(target.key || '');
+    const fileName = data.sanitizeName(target.fileName);
+    if (!key || isReservedWebDAVPath(key) || !fileName) throw new Error('共享 WebDAV 文件路径无效');
+    const variants = [...new Set([key, `/${key}`])];
+    const candidates = await db.all(
+        `SELECT CAST(message_id AS TEXT) AS message_id, file_id, folder_id, storage_id, storage_type
+         FROM files WHERE user_id = ? AND file_id IN (?, ?)
+           AND (storage_id = ? OR (storage_id IS NULL AND storage_type = 'webdav'))`,
+        [alias.userId, variants[0], variants[1], sourceId]
+    );
+    const rows = [];
+    for (const candidate of candidates) {
+        const location = await resolveMountedFolderPath(db, candidate.folder_id, alias.userId, { includeDeleted: true });
+        if (location && String(location.sourceId) === String(sourceId)
+            && String(location.mountRootId) === String(alias.aliasFolderId)
+            && toSafeStorageKey(candidate.file_id || '') === key) rows.push(candidate);
+    }
+    if (!rows.length) {
+        const emptyKeyRows = await db.all(
+            `SELECT CAST(message_id AS TEXT) AS message_id, file_id, folder_id, storage_id, storage_type
+             FROM files WHERE user_id = ? AND folder_id = ? AND fileName = ? AND file_id = ''
+               AND (storage_id = ? OR storage_id IS NULL) ORDER BY id`,
+            [alias.userId, parentFolderId, fileName, sourceId]
+        );
+        rows.push(...emptyKeyRows);
+    }
+
+    if (!rows.length) {
+        const result = await data.addFile(db, {
+            message_id: crypto.randomUUID(),
+            fileName,
+            mimetype: target.mimetype || 'application/octet-stream',
+            file_id: key,
+            date: Number(target.date) || Date.now(),
+            size: Number(target.size) || 0
+        }, parentFolderId, alias.userId, 'webdav', sourceId);
+        return [String(result.fileId)];
+    }
+
+    for (const row of rows) {
+        await db.run(
+            `UPDATE files SET fileName = ?, mimetype = COALESCE(?, mimetype),
+                              size = COALESCE(?, size), date = COALESCE(?, date),
+                              folder_id = ?, file_id = ?, storage_type = 'webdav', storage_id = ?
+             WHERE message_id = ? AND user_id = ?`,
+            [fileName, target.mimetype || null, Number.isFinite(Number(target.size)) ? Number(target.size) : null,
+                Number.isFinite(Number(target.date)) ? Number(target.date) : null,
+                parentFolderId, key, sourceId, row.message_id, alias.userId]
+        );
+    }
+    return [...new Set(rows.map(row => String(row.message_id)))];
+}
+
+async function collectMountedSubtreeMirrorIds(db, alias, sourceId, folderId, remoteFolderPath) {
+    const baseKey = toSafeStorageKey(remoteFolderPath || '');
+    if (!baseKey) throw new Error('不能把 WebDAV 源根目录放入回收站');
+    const subtree = await data.getFolderDeletionData(db, folderId, alias.userId);
+    const folderIds = new Set();
+    const fileIds = new Set();
+    for (const folder of subtree.folders) {
+        const location = await resolveMountedFolderPath(db, folder.id, alias.userId, { includeDeleted: true });
+        if (!location || String(location.sourceId) !== String(sourceId)
+            || String(location.mountRootId) !== String(alias.aliasFolderId)) continue;
+        const key = toSafeStorageKey(location.path || '');
+        if (key && mountedKeyIsWithin(baseKey, key)) folderIds.add(Number(folder.id));
+    }
+    for (const file of subtree.files) {
+        const location = await resolveMountedFolderPath(db, file.folder_id, alias.userId, { includeDeleted: true });
+        if (!location || String(location.sourceId) !== String(sourceId)
+            || String(location.mountRootId) !== String(alias.aliasFolderId)) continue;
+        let key = toSafeStorageKey(file.file_id || '');
+        if (!key) key = toSafeStorageKey(joinMountedPath(location.path, file.fileName));
+        if (!key || isReservedWebDAVPath(key) || !mountedKeyIsWithin(baseKey, key)) continue;
+        fileIds.add(String(file.message_id));
+    }
+    return { fileIds: [...fileIds], folderIds: [...folderIds] };
+}
+
+async function updateMountedTrashState(db, alias, fileIds, folderIds, deleted, deletedAt = Date.now()) {
+    const fileList = [...new Set((fileIds || []).map(String))];
+    const folderList = [...new Set((folderIds || []).map(Number).filter(Number.isInteger))];
+    for (let i = 0; i < fileList.length; i += data.SQL_CHUNK_SIZE) {
+        const chunk = fileList.slice(i, i + data.SQL_CHUNK_SIZE);
+        const placeholders = chunk.map(() => '?').join(',');
+        if (deleted) {
+            await db.run(
+                `UPDATE files SET is_deleted = 1, deleted_at = ?, share_token = NULL,
+                                  share_expires_at = NULL, share_password = NULL
+                 WHERE user_id = ? AND message_id IN (${placeholders})`,
+                [deletedAt, alias.userId, ...chunk]
+            );
+        } else {
+            await db.run(
+                `UPDATE files SET is_deleted = 0, deleted_at = NULL
+                 WHERE user_id = ? AND message_id IN (${placeholders})`,
+                [alias.userId, ...chunk]
+            );
+        }
+        if (deleted) await shares.deleteSharesForItems(db, 'file', chunk, alias.userId);
+    }
+    for (let i = 0; i < folderList.length; i += data.SQL_CHUNK_SIZE) {
+        const chunk = folderList.slice(i, i + data.SQL_CHUNK_SIZE);
+        const placeholders = chunk.map(() => '?').join(',');
+        if (deleted) {
+            await db.run(
+                `UPDATE folders SET is_deleted = 1, deleted_at = ?, share_token = NULL,
+                                    share_expires_at = NULL, share_password = NULL
+                 WHERE user_id = ? AND id IN (${placeholders})`,
+                [deletedAt, alias.userId, ...chunk]
+            );
+        } else {
+            await db.run(
+                `UPDATE folders SET is_deleted = 0, deleted_at = NULL
+                 WHERE user_id = ? AND id IN (${placeholders})`,
+                [alias.userId, ...chunk]
+            );
+        }
+        if (deleted) await shares.deleteSharesForItems(db, 'folder', chunk, alias.userId);
+    }
+}
+
+async function applyMountedWebDAVTrashState(c, group, deleted) {
+    const db = c.get('db');
+    const aliases = await getWebDAVMountAliasRoots(db, group.mountFolderId, group.sourceId);
+    const deletedAt = Date.now();
+    for (const alias of aliases) {
+        const fileIds = new Set();
+        const folderIds = new Set();
+        for (const target of group.files || []) {
+            const parent = await ensureMountedFolderPathForAlias(db, alias, group.sourceId, target.parentPath);
+            const ids = await ensureMountedFileMirrorIds(db, alias, group.sourceId, target, parent.folderId);
+            for (const id of ids) fileIds.add(id);
+            if (!deleted) for (const id of parent.pathFolderIds) folderIds.add(id);
+        }
+        for (const target of group.folders || []) {
+            const targetFolder = await ensureMountedFolderPathForAlias(db, alias, group.sourceId, target.path);
+            const subtreeIds = await collectMountedSubtreeMirrorIds(
+                db, alias, group.sourceId, targetFolder.folderId, target.path
+            );
+            for (const id of subtreeIds.fileIds) fileIds.add(id);
+            for (const id of subtreeIds.folderIds) folderIds.add(id);
+            if (!deleted) for (const id of targetFolder.pathFolderIds) folderIds.add(id);
+        }
+        await updateMountedTrashState(db, alias, [...fileIds], [...folderIds], deleted, deletedAt);
+    }
+}
+
+function getMountedWebDAVTrashGroup(groups, context) {
+    const mountFolderId = context.aliasContext?.mountFolderId;
+    if (!mountFolderId) throw new Error('无法确定全局 WebDAV 挂载归属');
+    const key = `${context.sourceId}:${mountFolderId}`;
+    if (!groups.has(key)) {
+        groups.set(key, { sourceId: context.sourceId, mountFolderId, files: [], folders: [] });
+    }
+    return groups.get(key);
+}
+
+async function getMountedWebDAVTrashFileTarget(c, db, file, userId, config) {
+    const context = await getWebDAVMountContext(c, db, file.folder_id, userId, config, { includeDeleted: true });
+    if (!context || !file.file_id) return null;
+    const key = toSafeStorageKey(file.file_id || joinMountedPath(context.path, file.fileName));
+    if (!key || isReservedWebDAVPath(key)) return null;
+    return {
+        context,
+        target: {
+            key,
+            parentPath: context.path,
+            fileName: file.fileName,
+            mimetype: file.mimetype,
+            size: file.size,
+            date: file.date
+        }
+    };
+}
+
+async function getMountedWebDAVTrashFolderTarget(c, db, folderId, userId, config) {
+    const context = await getWebDAVMountContext(c, db, folderId, userId, config, { includeDeleted: true });
+    if (!context || context.isMountRoot) return null;
+    return { context, target: { path: context.path } };
+}
+
+async function permanentlyDeleteMountedWebDAVTrashGroups(c, groups) {
+    const targetsBySource = new Map();
+    for (const group of groups.values()) {
+        if (!targetsBySource.has(group.sourceId)) {
+            targetsBySource.set(group.sourceId, { fileKeys: new Set(), folderPaths: new Set() });
+        }
+        const targets = targetsBySource.get(group.sourceId);
+        for (const file of group.files || []) targets.fileKeys.add(file.key);
+        for (const folder of group.folders || []) targets.folderPaths.add(folder.path);
+    }
+    await deleteWebDAVTargets(c, targetsBySource);
+    for (const [sourceId, targets] of targetsBySource) {
+        await purgeWebDAVMirrorRecords(c, sourceId, [...targets.fileKeys], [...targets.folderPaths]);
+    }
+}
+
+async function purgeMountedWebDAVTrashForUser(c, userId) {
+    const db = c.get('db');
+    const config = c.get('config') || {};
+    const contents = await data.getTrashContents(db, userId, {
+        allowHiddenMounts: userHasPermission(c, 'viewHidden'),
+        allowLocked: true
+    });
+    const fileRows = await data.getFilesByIds(db, contents.files.map(file => String(file.message_id)), userId, {
+        includeDeleted: true,
+        ...userFolderOptions(c)
+    });
+    if (!userHasPermission(c, 'passwordBypass')) {
+        for (const file of fileRows) {
+            if (await data.isFolderPathLocked(db, file.folder_id, userId)) {
+                throw new Error('回收站中包含已加密路径内的文件，无法清空');
+            }
+        }
+        for (const folder of contents.folders) {
+            if (await data.isFolderPathLocked(db, folder.id, userId)
+                || await data.findLockedDescendantName(db, [folder.id], userId)) {
+                throw new Error('回收站中包含受密码保护的目录，无法清空');
+            }
+        }
+    }
+
+    const groups = new Map();
+    for (const file of fileRows) {
+        if (!file.is_deleted && !file.deleted_at) continue;
+        const mounted = await getMountedWebDAVTrashFileTarget(c, db, file, userId, config);
+        if (mounted) getMountedWebDAVTrashGroup(groups, mounted.context).files.push(mounted.target);
+    }
+    for (const folder of contents.folders) {
+        const mounted = await getMountedWebDAVTrashFolderTarget(c, db, folder.id, userId, config);
+        if (mounted) getMountedWebDAVTrashGroup(groups, mounted.context).folders.push(mounted.target);
+    }
+    if (groups.size) await permanentlyDeleteMountedWebDAVTrashGroups(c, groups);
+}
+
+async function purgeExpiredMountedWebDAVTrash(c, cutoff) {
+    const db = c.get('db');
+    const config = c.get('config') || {};
+    const groups = new Map();
+    const files = await db.all(
+        `SELECT CAST(fi.message_id AS TEXT) AS message_id, fi.fileName, fi.file_id, fi.folder_id,
+                fi.user_id, fi.storage_id, fi.storage_type, fi.mimetype, fi.size, fi.date
+         FROM files fi LEFT JOIN folders parent ON parent.id = fi.folder_id AND parent.user_id = fi.user_id
+         WHERE fi.is_deleted = 1 AND fi.deleted_at < ?
+           AND (parent.is_deleted = 0 OR parent.is_deleted IS NULL)`,
+        [cutoff]
+    );
+    for (const file of files) {
+        if (!file.file_id || await data.isFolderPathLocked(db, file.folder_id, file.user_id)) continue;
+        const location = await resolveMountedFolderPath(db, file.folder_id, file.user_id, { includeDeleted: true });
+        if (!location) continue;
+        const aliasContext = await data.getMountContext(db, location.mountRootId, file.user_id);
+        const source = findStorage(config, location.sourceId);
+        if (!aliasContext || aliasContext.isHidden || !source || source.type !== 'webdav') continue;
+        const key = toSafeStorageKey(file.file_id || joinMountedPath(location.path, file.fileName));
+        if (!key || isReservedWebDAVPath(key)) continue;
+        const context = { sourceId: location.sourceId, aliasContext };
+        getMountedWebDAVTrashGroup(groups, context).files.push({
+            key,
+            parentPath: location.path,
+            fileName: file.fileName,
+            mimetype: file.mimetype,
+            size: file.size,
+            date: file.date
+        });
+    }
+
+    const folders = await db.all(
+        `SELECT f.id, f.user_id, f.mount_source_id
+         FROM folders f LEFT JOIN folders parent ON parent.id = f.parent_id AND parent.user_id = f.user_id
+         WHERE f.is_deleted = 1 AND f.deleted_at < ?
+           AND (f.parent_id IS NULL OR parent.is_deleted = 0 OR parent.is_deleted IS NULL)`,
+        [cutoff]
+    );
+    for (const folder of folders) {
+        if (folder.mount_source_id || await data.isFolderPathLocked(db, folder.id, folder.user_id)
+            || await data.findLockedDescendantName(db, [folder.id], folder.user_id)) continue;
+        const location = await resolveMountedFolderPath(db, folder.id, folder.user_id, { includeDeleted: true });
+        if (!location || location.isMountRoot || location.path === '/') continue;
+        const aliasContext = await data.getMountContext(db, location.mountRootId, folder.user_id);
+        const source = findStorage(config, location.sourceId);
+        if (!aliasContext || aliasContext.isHidden || !source || source.type !== 'webdav') continue;
+        getMountedWebDAVTrashGroup(groups, { sourceId: location.sourceId, aliasContext })
+            .folders.push({ path: location.path });
+    }
+    if (groups.size) await permanentlyDeleteMountedWebDAVTrashGroups(c, groups);
 }
 
 function isLegacyWebDAVObjectKey(key) {
@@ -7010,6 +7504,17 @@ export default {
 
                 if (storage) {
                     const retentionDays = Number(env.TRASH_RETENTION_DAYS) > 0 ? Number(env.TRASH_RETENTION_DAYS) : 30;
+                    const maintenanceContext = {
+                        env,
+                        get(name) {
+                            if (name === 'db') return db;
+                            if (name === 'config') return config;
+                            if (name === 'storage') return storage;
+                            return null;
+                        }
+                    };
+                    await purgeExpiredMountedWebDAVTrash(maintenanceContext,
+                        Date.now() - retentionDays * 24 * 60 * 60 * 1000);
                     const resolveStorage = (row) => resolveStorageForFile(row, config, env, storage);
                     await data.cleanupTrash(db, storage, retentionDays, resolveStorage);
                     console.log('[Cron] 回收站清理完成');
