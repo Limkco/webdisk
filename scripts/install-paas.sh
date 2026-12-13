@@ -402,12 +402,13 @@ if [[ "$INSTALL_DIR_HAS_APP" == true ]]; then
         if [[ -e "$INSTALL_DIR/.gitignore" || -L "$INSTALL_DIR/.gitignore" ]]; then
             update_excludes+=(--exclude='.gitignore')
         fi
+        # Some PaaS volumes allow writes but deny utime on the destination root; --touch skips archive timestamp restoration.
         tar -C "$SOURCE_DIR" "${update_excludes[@]}" -cf - . \
-            | tar --overwrite -C "$INSTALL_DIR" -xf -
+            | tar --overwrite --touch -C "$INSTALL_DIR" -xf -
     fi
     if [[ "$ASSETS_DIR" != "$INSTALL_DIR/public" ]]; then
         mkdir -p "$ASSETS_DIR"
-        tar -C "$SOURCE_DIR/public" -cf - . | tar --overwrite -C "$ASSETS_DIR" -xf -
+        tar -C "$SOURCE_DIR/public" -cf - . | tar --overwrite --touch -C "$ASSETS_DIR" -xf -
     fi
 elif [[ "$INSTALL_DIR_OVERLAY" == true ]]; then
     overlay_excludes=(

@@ -140,6 +140,8 @@ test('rootless PaaS installer updates existing source from main and preserves da
     const archivePath = join(temporaryDirectory, 'webdisk-main.tar.gz');
     const fixtureInstaller = join(installerDirectory, 'install-paas.sh');
     const fakeBin = join(temporaryDirectory, 'fake-bin');
+    const realTar = spawnSync('bash', ['-c', 'command -v tar'], { encoding: 'utf8' });
+    assert.equal(realTar.status, 0, realTar.stderr || realTar.stdout);
     await mkdir(join(installDirectory, 'src', 'node'), { recursive: true });
     await mkdir(join(installDirectory, 'public'), { recursive: true });
     await mkdir(join(installDirectory, 'data', 'storage'), { recursive: true });
@@ -221,6 +223,21 @@ test('rootless PaaS installer updates existing source from main and preserves da
         '[[ -n "$output" ]] || exit 99',
         'cp -- "$FAKE_SOURCE_ARCHIVE" "$output"'
     ].join('\n') + '\n');
+    await makeExecutable(join(fakeBin, 'tar'), [
+        '#!/usr/bin/env bash',
+        'set -Eeuo pipefail',
+        'has_overwrite=false',
+        'has_touch=false',
+        'for argument in "$@"; do',
+        '    [[ "$argument" != --overwrite ]] || has_overwrite=true',
+        '    [[ "$argument" != --touch ]] || has_touch=true',
+        'done',
+        'if [[ "$has_overwrite" == true && "$has_touch" != true ]]; then',
+        '    printf "tar: .: Cannot utime: Operation not permitted\\n" >&2',
+        '    exit 2',
+        'fi',
+        'exec "$REAL_TAR" "$@"'
+    ].join('\n') + '\n');
 
     const baseEnv = { ...process.env };
     for (const name of ['HOST', 'PORT', 'INSTALL_DIR', 'NODE_DATA_DIR', 'NODE_DB_PATH', 'NODE_STORAGE_ROOT', 'NODE_ASSETS_DIR', 'NODE_INSTALL_ROOT']) {
@@ -233,7 +250,8 @@ test('rootless PaaS installer updates existing source from main and preserves da
             HOME: homeDirectory,
             PATH: `${fakeBin}:${process.env.PATH}`,
             INSTALL_DIR: installDirectory,
-            FAKE_SOURCE_ARCHIVE: archivePath
+            FAKE_SOURCE_ARCHIVE: archivePath,
+            REAL_TAR: realTar.stdout.trim()
         }
     });
     assert.equal(installation.status, 0, installation.stderr || installation.stdout);
