@@ -166,6 +166,7 @@ test('rootless PaaS installer updates existing source from main and preserves da
     await writeFile(join(installDirectory, 'node_modules', 'fixture', 'keep.txt'), 'installed dependency\n');
     await writeFile(join(dataDirectory, 'custom.sqlite'), 'existing external database\n');
     await writeFile(join(dataDirectory, 'storage', 'external-user-file.bin'), 'external user data\n');
+    await writeFile(join(assetsDirectory, 'index.html'), '<h1>old external asset</h1>\n');
     await writeFile(join(assetsDirectory, 'custom-theme.css'), 'preserve custom asset\n');
     const previousRunner = [
         '#!/usr/bin/env bash',
@@ -258,6 +259,28 @@ test('rootless PaaS installer updates existing source from main and preserves da
     assert.match(installation.stdout, /更新前请先在 PaaS 面板停止正在运行的应用/);
     assert.match(installation.stdout, /正在下载 main 最新源码以更新程序/);
     assert.match(installation.stdout, /正在更新已有 Webdisk 源码/);
+    assert.match(installation.stdout, /以下现有程序文件将被源码更新覆盖/);
+    assert.match(installation.stdout, /以下外置静态资源文件将被更新覆盖/);
+    for (const replacedPath of [
+        join(installDirectory, 'package.json'),
+        join(installDirectory, 'src', 'node', 'server.js'),
+        join(installDirectory, 'public', 'index.html'),
+        join(assetsDirectory, 'index.html')
+    ]) {
+        assert.ok(installation.stdout.includes(`覆盖：${replacedPath}`), `更新日志应列出被覆盖文件：${replacedPath}`);
+    }
+    for (const preservedOrNewPath of [
+        join(installDirectory, '.gitignore'),
+        join(installDirectory, 'custom-user-file.txt'),
+        join(installDirectory, 'data', 'webdisk.sqlite'),
+        join(installDirectory, 'logs', 'app.log'),
+        join(installDirectory, 'node_modules', 'fixture', 'keep.txt'),
+        join(assetsDirectory, 'custom-theme.css'),
+        join(assetsDirectory, 'updated.css')
+    ]) {
+        assert.ok(!installation.stdout.includes(`覆盖：${preservedOrNewPath}`), `不应将未覆盖文件列入覆盖清单：${preservedOrNewPath}`);
+    }
+    assert.match(installation.stdout, /npm install 还会更新 node_modules 依赖/);
     assert.match(await readFile(join(homeDirectory, 'npm-args'), 'utf8'), /--cache/);
     assert.match(await readFile(join(homeDirectory, 'curl-calls'), 'utf8'), /refs\/heads\/main/);
     assert.equal(await readFile(join(installDirectory, 'package.json'), 'utf8'), '{"name":"webdisk-updated-fixture"}\n');

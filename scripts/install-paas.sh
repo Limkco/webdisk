@@ -387,6 +387,34 @@ check_overlay_conflicts() {
     )
 }
 
+list_existing_overwrites() {
+    local source_root="$1" destination_root="$2" scope="$3"
+    local source_file relative destination quoted_path count=0
+
+    while IFS= read -r -d '' source_file; do
+        relative="${source_file#"$source_root"/}"
+        if [[ "$scope" == application ]] && [[ -e "$INSTALL_DIR/.gitignore" || -L "$INSTALL_DIR/.gitignore" ]]; then
+            [[ "${relative##*/}" != .gitignore ]] || continue
+        fi
+        destination="$destination_root/$relative"
+        [[ -e "$destination" || -L "$destination" ]] || continue
+        printf -v quoted_path '%q' "$destination"
+        log "  覆盖：$quoted_path"
+        count=$((count + 1))
+    done < <(
+        if [[ "$scope" == application ]]; then
+            find "$source_root" \( -name .git -o -name node_modules -o -name data -o -name .wrangler -o -name coverage -o -name dist -o -name out -o -name tests -o -name logs -o -name start-webdisk.sh \) -prune -o \( -type f -o -type l \) -print0
+        else
+            find "$source_root" \( -type f -o -type l \) -print0
+        fi
+    )
+
+    if (( count == 0 )); then
+        log '  （没有已存在的同名文件）'
+    fi
+    log "  共 $count 个已存在路径将被覆盖。"
+}
+
 if [[ "$INSTALL_DIR_HAS_APP" == false && "$INSTALL_DIR_OVERLAY" == true ]]; then
     check_overlay_conflicts
 fi
@@ -394,6 +422,8 @@ mkdir -p "$INSTALL_DIR" "$DATA_DIR" "$STORAGE_ROOT" "$DB_PARENT"
 if [[ "$INSTALL_DIR_HAS_APP" == true ]]; then
     log '正在更新已有 Webdisk 源码（保留数据、日志及无冲突的其他文件）…'
     if [[ "$SOURCE_DIR" != "$INSTALL_DIR" ]]; then
+        log '以下现有程序文件将被源码更新覆盖（新增文件不列出）：'
+        list_existing_overwrites "$SOURCE_DIR" "$INSTALL_DIR" application
         update_excludes=(
             --exclude='.git' --exclude='node_modules' --exclude='data' --exclude='.wrangler'
             --exclude='coverage' --exclude='dist' --exclude='out' --exclude='tests'
@@ -405,11 +435,16 @@ if [[ "$INSTALL_DIR_HAS_APP" == true ]]; then
         # Some PaaS volumes allow writes but deny utime on the destination root; --touch skips archive timestamp restoration.
         tar -C "$SOURCE_DIR" "${update_excludes[@]}" -cf - . \
             | tar --overwrite --touch -C "$INSTALL_DIR" -xf -
+    else
+        log '源码目录与安装目录相同，跳过程序文件覆盖。'
     fi
     if [[ "$ASSETS_DIR" != "$INSTALL_DIR/public" ]]; then
+        log '以下外置静态资源文件将被更新覆盖（新增文件不列出）：'
+        list_existing_overwrites "$SOURCE_DIR/public" "$ASSETS_DIR" assets
         mkdir -p "$ASSETS_DIR"
         tar -C "$SOURCE_DIR/public" -cf - . | tar --overwrite --touch -C "$ASSETS_DIR" -xf -
     fi
+    log '以上清单列出源码/静态资源复制阶段会替换的已有路径；后续 npm install 还会更新 node_modules 依赖。'
 elif [[ "$INSTALL_DIR_OVERLAY" == true ]]; then
     overlay_excludes=(
         --exclude='.git' --exclude='node_modules' --exclude='data' --exclude='.wrangler'
