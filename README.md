@@ -30,7 +30,7 @@ sudo bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/Limkco/we
 sudo systemctl status webdisk          # 查看状态
 sudo journalctl -u webdisk -f          # 查看实时日志
 sudo systemctl restart webdisk         # 重启
-sudo nano /etc/webdisk/webdisk.env     # 修改端口、存储路径或反向代理设置；修改后需重启
+sudo nano /etc/webdisk/webdisk.env     # 修改端口、存储路径、SETUP_TOKEN 或反向代理设置；修改后需重启
 ```
 
 安装脚本位于 `scripts/install-node.sh`。已有 Webdisk 源码目录会被保留并复用；非空的其他目录、已有 systemd 服务或配置文件不会被覆盖。如需自定义路径/端口，可在运行时传入 `INSTALL_DIR`、`NODE_DATA_DIR`、`NODE_STORAGE_ROOT`、`NODE_DB_PATH`、`HOST`、`PORT` 等变量，例如：
@@ -44,10 +44,14 @@ sudo env PORT=8181 INSTALL_DIR=/srv/webdisk NODE_DATA_DIR=/srv/webdisk-data \
 
 ### 手动启动
 
+普通 Node.js 服务可用下面的命令安装并启动（将 `xxxxxxxxx` 替换为自己生成的长随机值）：
+
 ```bash
 npm install
-npm start
+SETUP_TOKEN=xxxxxxxxx NODE_TRUST_PROXY=true npm start
 ```
+
+`NODE_TRUST_PROXY=true` 仅适用于部署在**可信 HTTPS 反向代理**后的服务；代理必须覆盖客户端传入的 `X-Forwarded-Proto`、`X-Forwarded-Host` 和 `X-Forwarded-For`。如果服务直接对外提供或无法确认代理可信，请省略此变量，使用默认值 `false`。设置 `SETUP_TOKEN` 后，访问 `/setup` 初始化或重置密码时都必须提供该 token；请妥善保存，不要提交到代码仓库。PaaS 部署请在平台环境变量面板中设置这些值，并继续使用安装器打印的启动命令；systemd 部署请将变量写入 `/etc/webdisk/webdisk.env` 并重启服务。仅在 SSH shell 临时 `export` 不会更改已运行服务的环境。
 
 Node 运行时要求 **Node.js 22.13 或更新版本**（使用内置 `node:sqlite`）。默认监听 `0.0.0.0:8100`；首次打开站点会进入 `/setup` 初始化。
 
@@ -59,8 +63,9 @@ Node 运行时要求 **Node.js 22.13 或更新版本**（使用内置 `node:sqli
 | `NODE_STORAGE_ROOT` | `NODE_DATA_DIR/storage` | 本地文件系统存储源的受限根目录 |
 | `NODE_ASSETS_DIR` | `./public` | 前端静态资源目录 |
 | `SESSION_SECRET` | 自动生成并保存到本地 KV | 建议自行设置并妥善备份 |
+| `SETUP_TOKEN` | 未设置 | 保护 `/setup` 初始化，并可用于后续重置管理员密码；设置后必须在 `/setup` 提供该 token |
 | `NODE_SCHEDULE_INTERVAL_MS` | `3600000` | Worker 定时维护的检查间隔；设为 `0` 或 `off` 可关闭 |
-| `NODE_TRUST_PROXY` | `false` | 仅在受信任的反向代理后设为 `true`，以读取转发的 HTTPS 协议和客户端 IP；代理必须覆盖而不是追加客户端传来的 `X-Forwarded-For` |
+| `NODE_TRUST_PROXY` | `false` | 仅在受信任的反向代理后设为 `true`，以读取转发的协议、主机和客户端 IP；代理必须覆盖客户端传入的转发头，尤其是 `X-Forwarded-For` |
 
 Node 模式将 D1 数据保存在 SQLite 文件中，`CONFIG_KV` 也存于同一数据库；请持久化并备份 `data/`（或你配置的数据库路径）。SQLite 使用 WAL；复制数据库文件做离线备份前请先停止服务，或使用管理后台的系统备份。单机部署可直接使用，**不要让多个 Node 进程同时写同一个数据库文件**。本地存储源也仅在普通 Node.js 自托管中提供：它只能读写 `NODE_STORAGE_ROOT` 下的文件（默认 `./data/storage`）；每个新源默认使用自动隔离的子目录，也可在管理界面填写该根目录下的相对路径。绝对路径、`..` 路径和源目录内部的符号链接都会被拒绝。删除本地存储源配置不会删除其实际文件；请单独备份本地存储目录。Cloudflare Workers/Pages 无法访问主机文件系统；Cloudflare R2 绑定仅适用于 Cloudflare，自托管也可选择 S3、WebDAV 或 Telegram 等外部存储。当前没有自动把 Cloudflare D1/KV 数据迁移到本地 SQLite 的工具，迁移已有实例前请先另行导出并验证备份。
 
