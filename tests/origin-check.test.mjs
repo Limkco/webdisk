@@ -90,8 +90,36 @@ test('跨站 Origin + Sec-Fetch-Site: cross-site 拒绝', async () => {
     assert.equal(body.message, '跨站请求被拒绝');
 });
 
-test('恶意或不完整的 Origin 不能通过同源 Fetch Metadata 覆盖', async () => {
-    for (const origin of ['null', 'http://[invalid-host', 'http://localhost:8788/path']) {
+test('Origin: null 仅在浏览器标记为 same-origin 时放行', async () => {
+    const sameOrigin = await post('http://localhost:8788/api/file/save', {
+        Origin: 'null',
+        'Sec-Fetch-Site': 'same-origin'
+    });
+    assert.equal(sameOrigin.status, 401, 'same-origin 元数据应通过 CSRF 检查并进入认证中间件');
+
+    for (const site of ['', 'same-site', 'cross-site', 'none']) {
+        const headers = { Origin: 'null' };
+        if (site) headers['Sec-Fetch-Site'] = site;
+        const res = await post('http://localhost:8788/api/file/save', headers);
+        assert.equal(res.status, 403, `Origin: null + ${site || '缺少 Fetch Metadata'} 必须被拒绝`);
+    }
+});
+
+test('Pages 登录表单的 Origin: null + same-origin 元数据进入登录处理器', async () => {
+    const res = await worker.fetch(new Request('https://diskweb.pages.dev/login', {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+            Origin: 'null',
+            'Sec-Fetch-Site': 'same-origin'
+        },
+        body: 'username=test&password=redacted&remember=on'
+    }), env, ctx);
+    assert.equal(res.status, 401, '登录处理器拒绝测试账户，而不是 CSRF 中间件拒绝请求');
+});
+
+test('恶意或不完整的非空 Origin 不能通过同源 Fetch Metadata 覆盖', async () => {
+    for (const origin of ['http://[invalid-host', 'http://localhost:8788/path']) {
         const res = await post('http://localhost:8788/api/file/save', {
             Origin: origin,
             'Sec-Fetch-Site': 'same-origin'
