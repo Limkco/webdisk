@@ -740,8 +740,13 @@ function isSameOriginRequest(c) {
     const secFetchSite = (c.req.header('sec-fetch-site') || '').trim().toLowerCase();
 
     if (hasOrigin) {
+        // An opaque document origin is serialized as "null". Accept it only when browser Fetch
+        // Metadata independently identifies the request as same-origin; same-site/none are not enough.
+        if (typeof origin === 'string' && origin.trim().toLowerCase() === 'null') {
+            return secFetchSite === 'same-origin';
+        }
         // Origin is an origin, not merely a hostname: scheme and non-default port are security
-        // boundaries. A malformed or explicit "null" origin must not fall back to metadata.
+        // boundaries. Malformed origins must not fall back to Fetch Metadata.
         if (parseHttpOrigin(origin) !== requestUrl.origin) return false;
         return !secFetchSite || secFetchSite === 'same-origin' || secFetchSite === 'none';
     }
