@@ -33,11 +33,52 @@ INSTALL_DIR_ALLOW_NONEMPTY="${INSTALL_DIR_ALLOW_NONEMPTY:-true}"
     || die 'INSTALL_DIR_ALLOW_NONEMPTY 只能设为 true 或 false。'
 CURRENT_DIR="$(pwd -P)" || die '无法读取当前工作目录。'
 INSTALL_DIR="$(normalize_path "${INSTALL_DIR:-$CURRENT_DIR}" "$HOME")"
-DATA_DIR="$(normalize_path "${NODE_DATA_DIR:-${DATA_DIR:-$INSTALL_DIR/data}}" "$HOME")"
-STORAGE_ROOT="$(normalize_path "${NODE_STORAGE_ROOT:-$DATA_DIR/storage}" "$DATA_DIR")"
-DB_PATH="$(normalize_path "${NODE_DB_PATH:-$DATA_DIR/webdisk.sqlite}" "$DATA_DIR")"
+RUNNER_PATH="$INSTALL_DIR/start-webdisk.sh"
+[[ ! -L "$RUNNER_PATH" ]] || die "启动脚本不能是符号链接：$RUNNER_PATH"
+
+runner_default() {
+    local name="$1" line prefix value
+    [[ -f "$RUNNER_PATH" && ! -L "$RUNNER_PATH" ]] || return 1
+    printf -v prefix 'export %s="${%s:-' "$name" "$name"
+    while IFS= read -r line; do
+        [[ "$line" == "$prefix"* ]] || continue
+        value="${line#"$prefix"}"
+        [[ ${#value} -ge 2 && "${value: -2}" == "}\"" ]] || return 1
+        value="${value:0:${#value}-2}"
+        [[ "$value" =~ ^/[A-Za-z0-9._/+:-]+$ ]] || return 1
+        printf '%s\n' "$value"
+        return 0
+    done < "$RUNNER_PATH"
+    return 1
+}
+
+RUNNER_DATA_DIR=''
+RUNNER_STORAGE_ROOT=''
+RUNNER_DB_PATH=''
+RUNNER_ASSETS_DIR=''
+if [[ -f "$INSTALL_DIR/package.json" && -f "$INSTALL_DIR/src/node/server.js" \
+    && -d "$INSTALL_DIR/public" && -f "$RUNNER_PATH" && ! -L "$RUNNER_PATH" ]]; then
+    RUNNER_DATA_DIR="$(runner_default NODE_DATA_DIR || true)"
+    RUNNER_STORAGE_ROOT="$(runner_default NODE_STORAGE_ROOT || true)"
+    RUNNER_DB_PATH="$(runner_default NODE_DB_PATH || true)"
+    RUNNER_ASSETS_DIR="$(runner_default NODE_ASSETS_DIR || true)"
+fi
+[[ -n "$CUSTOM_STORAGE_ROOT" || -z "$RUNNER_STORAGE_ROOT" ]] || CUSTOM_STORAGE_ROOT="$RUNNER_STORAGE_ROOT"
+[[ -n "$CUSTOM_DB_PATH" || -z "$RUNNER_DB_PATH" ]] || CUSTOM_DB_PATH="$RUNNER_DB_PATH"
+
+DATA_DIR_DEFAULT="$INSTALL_DIR/data"
+[[ -z "$RUNNER_DATA_DIR" ]] || DATA_DIR_DEFAULT="$RUNNER_DATA_DIR"
+DATA_DIR="$(normalize_path "${NODE_DATA_DIR:-${DATA_DIR:-$DATA_DIR_DEFAULT}}" "$HOME")"
+STORAGE_ROOT_DEFAULT="$DATA_DIR/storage"
+[[ -z "$RUNNER_STORAGE_ROOT" ]] || STORAGE_ROOT_DEFAULT="$RUNNER_STORAGE_ROOT"
+STORAGE_ROOT="$(normalize_path "${NODE_STORAGE_ROOT:-$STORAGE_ROOT_DEFAULT}" "$DATA_DIR")"
+DB_PATH_DEFAULT="$DATA_DIR/webdisk.sqlite"
+[[ -z "$RUNNER_DB_PATH" ]] || DB_PATH_DEFAULT="$RUNNER_DB_PATH"
+DB_PATH="$(normalize_path "${NODE_DB_PATH:-$DB_PATH_DEFAULT}" "$DATA_DIR")"
 DB_PARENT="$(dirname -- "$DB_PATH")"
-ASSETS_DIR="$(normalize_path "${NODE_ASSETS_DIR:-$INSTALL_DIR/public}" "$INSTALL_DIR")"
+ASSETS_DIR_DEFAULT="$INSTALL_DIR/public"
+[[ -z "$RUNNER_ASSETS_DIR" ]] || ASSETS_DIR_DEFAULT="$RUNNER_ASSETS_DIR"
+ASSETS_DIR="$(normalize_path "${NODE_ASSETS_DIR:-$ASSETS_DIR_DEFAULT}" "$INSTALL_DIR")"
 DEFAULT_NODE_INSTALL_ROOT="$(normalize_path "$HOME/.local/opt/webdisk-node" "$HOME")"
 NODE_INSTALL_ROOT="$(normalize_path "${NODE_INSTALL_ROOT:-$DEFAULT_NODE_INSTALL_ROOT}" "$HOME")"
 ALLOW_COLOCATED_DATA=false
@@ -160,18 +201,32 @@ cleanup() {
 trap cleanup EXIT
 
 SOURCE_DIR=''
-if [[ "$INSTALL_DIR_HAS_APP" == true ]]; then
-    # The app will be reused below, so don't download and unpack a duplicate source tree.
-    SOURCE_DIR="$INSTALL_DIR"
-else
-    SCRIPT_SOURCE="${BASH_SOURCE[0]:-}"
-    if [[ -n "$SCRIPT_SOURCE" && -f "$SCRIPT_SOURCE" ]]; then
-        SCRIPT_DIR="$(cd -- "$(dirname -- "$SCRIPT_SOURCE")" && pwd -P)"
-        CANDIDATE_SOURCE="$(cd -- "$SCRIPT_DIR/.." && pwd -P)"
-        if [[ -f "$CANDIDATE_SOURCE/package.json" && -f "$CANDIDATE_SOURCE/src/node/server.js" ]]; then
-            SOURCE_DIR="$CANDIDATE_SOURCE"
-        fi
+SCRIPT_SOURCE="${BASH_SOURCE[0]:-}"
+if [[ -n "$SCRIPT_SOURCE" && -f "$SCRIPT_SOURCE" ]]; then
+    SCRIPT_DIR="$(cd -- "$(dirname -- "$SCRIPT_SOURCE")" && pwd -P)"
+    CANDIDATE_SOURCE="$(cd -- "$SCRIPT_DIR/.." && pwd -P)"
+    if [[ -f "$CANDIDATE_SOURCE/package.json" && -f "$CANDIDATE_SOURCE/src/node/server.js" && -d "$CANDIDATE_SOURCE/public" ]]; then
+        SOURCE_DIR="$CANDIDATE_SOURCE"
     fi
+fi
+
+if [[ "$INSTALL_DIR_HAS_APP" == true ]]; then
+    log '更新前请先在 PaaS 面板停止正在运行的应用；安装器不会自动停止该进程。'
+    if [[ -n "$SOURCE_DIR" && "$SOURCE_DIR" != "$INSTALL_DIR" ]]; then
+        log "将使用本地源码更新已有安装：$SOURCE_DIR"
+    else
+        SOURCE_DIR=''
+        command -v curl >/dev/null 2>&1 || die '缺少 curl。'
+        log '检测到已有 Webdisk 安装，正在下载 main 最新源码以更新程序…'
+        curl --fail --silent --show-error --location --retry 3 \
+            'https://codeload.github.com/Limkco/webdisk/tar.gz/refs/heads/main' \
+            --output "$TMP_DIR/webdisk.tar.gz"
+        mkdir -p "$TMP_DIR/source"
+        tar -xzf "$TMP_DIR/webdisk.tar.gz" --strip-components=1 -C "$TMP_DIR/source"
+        rm -f -- "$TMP_DIR/webdisk.tar.gz"
+        SOURCE_DIR="$TMP_DIR/source"
+    fi
+else
     if [[ -z "$SOURCE_DIR" && "$INSTALL_DIR_OVERLAY" == true ]]; then
         for CANDIDATE_SOURCE in "$HOME/webdisk" "$INSTALL_DIR/webdisk"; do
             [[ -d "$CANDIDATE_SOURCE" && "$CANDIDATE_SOURCE" != "$INSTALL_DIR" ]] || continue
@@ -194,7 +249,8 @@ else
         SOURCE_DIR="$TMP_DIR/source"
     fi
 fi
-[[ -f "$SOURCE_DIR/package.json" && -f "$SOURCE_DIR/src/node/server.js" ]] || die '源码不完整，缺少 Node.js 自托管服务。'
+[[ -f "$SOURCE_DIR/package.json" && -f "$SOURCE_DIR/src/node/server.js" && -d "$SOURCE_DIR/public" ]] \
+    || die '源码不完整，缺少 Node.js 自托管服务或静态资源。'
 
 node_version_supported() {
     "$1" -e 'const [major, minor] = process.versions.node.split(".").map(Number); process.exit(major > 22 || (major === 22 && minor >= 13) ? 0 : 1)' \
@@ -335,25 +391,41 @@ if [[ "$INSTALL_DIR_HAS_APP" == false && "$INSTALL_DIR_OVERLAY" == true ]]; then
     check_overlay_conflicts
 fi
 mkdir -p "$INSTALL_DIR" "$DATA_DIR" "$STORAGE_ROOT" "$DB_PARENT"
-if [[ "$INSTALL_DIR_HAS_APP" == false ]]; then
-    if [[ "$INSTALL_DIR_OVERLAY" == true ]]; then
-        overlay_excludes=(
+if [[ "$INSTALL_DIR_HAS_APP" == true ]]; then
+    log '正在更新已有 Webdisk 源码（保留数据、日志及无冲突的其他文件）…'
+    if [[ "$SOURCE_DIR" != "$INSTALL_DIR" ]]; then
+        update_excludes=(
             --exclude='.git' --exclude='node_modules' --exclude='data' --exclude='.wrangler'
             --exclude='coverage' --exclude='dist' --exclude='out' --exclude='tests'
-            --exclude='start-webdisk.sh'
+            --exclude='logs' --exclude='start-webdisk.sh'
         )
         if [[ -e "$INSTALL_DIR/.gitignore" || -L "$INSTALL_DIR/.gitignore" ]]; then
-            overlay_excludes+=(--exclude='.gitignore')
+            update_excludes+=(--exclude='.gitignore')
         fi
-        tar -C "$SOURCE_DIR" "${overlay_excludes[@]}" -cf - . \
-            | tar --keep-old-files -C "$INSTALL_DIR" -xf -
-    else
-        tar -C "$SOURCE_DIR" \
-            --exclude='.git' --exclude='node_modules' --exclude='data' --exclude='.wrangler' \
-            --exclude='coverage' --exclude='dist' --exclude='out' --exclude='tests' \
-            --exclude='start-webdisk.sh' -cf - . \
-            | tar -C "$INSTALL_DIR" -xf -
+        tar -C "$SOURCE_DIR" "${update_excludes[@]}" -cf - . \
+            | tar --overwrite -C "$INSTALL_DIR" -xf -
     fi
+    if [[ "$ASSETS_DIR" != "$INSTALL_DIR/public" ]]; then
+        mkdir -p "$ASSETS_DIR"
+        tar -C "$SOURCE_DIR/public" -cf - . | tar --overwrite -C "$ASSETS_DIR" -xf -
+    fi
+elif [[ "$INSTALL_DIR_OVERLAY" == true ]]; then
+    overlay_excludes=(
+        --exclude='.git' --exclude='node_modules' --exclude='data' --exclude='.wrangler'
+        --exclude='coverage' --exclude='dist' --exclude='out' --exclude='tests'
+        --exclude='start-webdisk.sh'
+    )
+    if [[ -e "$INSTALL_DIR/.gitignore" || -L "$INSTALL_DIR/.gitignore" ]]; then
+        overlay_excludes+=(--exclude='.gitignore')
+    fi
+    tar -C "$SOURCE_DIR" "${overlay_excludes[@]}" -cf - . \
+        | tar --keep-old-files -C "$INSTALL_DIR" -xf -
+else
+    tar -C "$SOURCE_DIR" \
+        --exclude='.git' --exclude='node_modules' --exclude='data' --exclude='.wrangler' \
+        --exclude='coverage' --exclude='dist' --exclude='out' --exclude='tests' \
+        --exclude='start-webdisk.sh' -cf - . \
+        | tar -C "$INSTALL_DIR" -xf -
 fi
 [[ -d "$ASSETS_DIR" ]] || die "静态资源目录不存在：$ASSETS_DIR"
 
@@ -380,9 +452,13 @@ done
     || die 'npm 生产依赖安装失败；若日志含 errno -122，通常是账户/目录配额限制（df 显示的是文件系统总空间），请检查 PaaS 配额。'
 remove_tree "$NPM_CACHE_DIR" || log "警告：npm 临时缓存未能完全清理：$NPM_CACHE_DIR"
 
-RUNNER="$INSTALL_DIR/start-webdisk.sh"
-{
-    cat <<EOF
+RUNNER="$RUNNER_PATH"
+if [[ "$INSTALL_DIR_HAS_APP" == true && -f "$RUNNER" ]]; then
+    chmod 0755 "$RUNNER"
+    log '保留现有 PaaS 启动脚本及其中的端口、数据目录配置。'
+else
+    {
+        cat <<EOF
 #!/usr/bin/env bash
 set -Eeuo pipefail
 export HOST="\${HOST:-0.0.0.0}"
@@ -392,23 +468,28 @@ export NODE_ASSETS_DIR="\${NODE_ASSETS_DIR:-$ASSETS_DIR}"
 export NODE_SCHEDULE_INTERVAL_MS="\${NODE_SCHEDULE_INTERVAL_MS:-3600000}"
 export NODE_TRUST_PROXY="\${NODE_TRUST_PROXY:-false}"
 EOF
-    if [[ -n "$CUSTOM_DB_PATH" ]]; then
-        printf 'export NODE_DB_PATH="${NODE_DB_PATH:-%s}"\n' "$DB_PATH"
-    else
-        printf 'export NODE_DB_PATH="${NODE_DB_PATH:-$NODE_DATA_DIR/webdisk.sqlite}"\n'
-    fi
-    if [[ -n "$CUSTOM_STORAGE_ROOT" ]]; then
-        printf 'export NODE_STORAGE_ROOT="${NODE_STORAGE_ROOT:-%s}"\n' "$STORAGE_ROOT"
-    else
-        printf 'export NODE_STORAGE_ROOT="${NODE_STORAGE_ROOT:-$NODE_DATA_DIR/storage}"\n'
-    fi
-    printf 'exec %q %q\n' "$NODE_BIN" "$INSTALL_DIR/src/node/server.js"
-} > "$RUNNER"
-chmod 0755 "$RUNNER"
+        if [[ -n "$CUSTOM_DB_PATH" ]]; then
+            printf 'export NODE_DB_PATH="${NODE_DB_PATH:-%s}"\n' "$DB_PATH"
+        else
+            printf 'export NODE_DB_PATH="${NODE_DB_PATH:-$NODE_DATA_DIR/webdisk.sqlite}"\n'
+        fi
+        if [[ -n "$CUSTOM_STORAGE_ROOT" ]]; then
+            printf 'export NODE_STORAGE_ROOT="${NODE_STORAGE_ROOT:-%s}"\n' "$STORAGE_ROOT"
+        else
+            printf 'export NODE_STORAGE_ROOT="${NODE_STORAGE_ROOT:-$NODE_DATA_DIR/storage}"\n'
+        fi
+        printf 'exec %q %q\n' "$NODE_BIN" "$INSTALL_DIR/src/node/server.js"
+    } > "$RUNNER"
+    chmod 0755 "$RUNNER"
+fi
 
 log '安装完成。'
 printf '\nPaaS 启动命令： %s\n' "$RUNNER"
 printf '请在平台设置此启动命令，并将 Web 服务端口绑定到平台提供的 PORT 环境变量。\n'
 printf '程序目录： %s\n数据目录： %s\n' "$INSTALL_DIR" "$DATA_DIR"
 printf '请确认数据目录位于持久化磁盘且当前用户可写；未持久化的数据可能在平台重建时丢失。\n'
-printf '首次启动后访问平台分配的 URL/setup 初始化管理员。\n'
+if [[ "$INSTALL_DIR_HAS_APP" == true ]]; then
+    printf '源码和依赖已更新；请在 PaaS 面板重启应用以加载新代码。\n'
+else
+    printf '首次启动后访问平台分配的 URL/setup 初始化管理员。\n'
+fi

@@ -126,23 +126,68 @@ test('rootless PaaS installer creates a start command that honors the platform p
     assert.ok(capturedLines.includes(`NODE_ASSETS_DIR=${join(installDirectory, 'public')}`), capturedEnvironment);
 });
 
-test('rootless PaaS installer skips downloading a duplicate source tree when reusing an existing app', async t => {
+test('rootless PaaS installer updates existing source from main and preserves data and custom files', async t => {
     const temporaryDirectory = await mkdtemp(join(tmpdir(), 'webdisk-paas-reuse-source-'));
     t.after(() => rm(temporaryDirectory, { recursive: true, force: true }));
 
     const homeDirectory = join(temporaryDirectory, 'home');
     const installDirectory = join(homeDirectory, 'webdisk');
+    const dataDirectory = join(homeDirectory, 'persistent-data');
+    const assetsDirectory = join(homeDirectory, 'persistent-assets');
+    const databasePath = join(dataDirectory, 'custom.sqlite');
     const installerDirectory = join(temporaryDirectory, 'remote-installer');
+    const updateSource = join(temporaryDirectory, 'update-source');
+    const archivePath = join(temporaryDirectory, 'webdisk-main.tar.gz');
     const fixtureInstaller = join(installerDirectory, 'install-paas.sh');
     const fakeBin = join(temporaryDirectory, 'fake-bin');
     await mkdir(join(installDirectory, 'src', 'node'), { recursive: true });
     await mkdir(join(installDirectory, 'public'), { recursive: true });
+    await mkdir(join(installDirectory, 'data', 'storage'), { recursive: true });
+    await mkdir(join(installDirectory, 'logs'), { recursive: true });
+    await mkdir(join(installDirectory, 'node_modules', 'fixture'), { recursive: true });
+    await mkdir(join(dataDirectory, 'storage'), { recursive: true });
+    await mkdir(assetsDirectory, { recursive: true });
+    await mkdir(join(updateSource, 'src', 'node'), { recursive: true });
+    await mkdir(join(updateSource, 'public'), { recursive: true });
+    await mkdir(join(updateSource, 'data'), { recursive: true });
+    await mkdir(join(updateSource, 'logs'), { recursive: true });
     await mkdir(installerDirectory, { recursive: true });
     await mkdir(fakeBin, { recursive: true });
-    await writeFile(join(installDirectory, 'package.json'), '{"name":"webdisk-test-fixture"}\n');
-    await writeFile(join(installDirectory, 'src', 'node', 'server.js'), '// fixture\n');
-    await writeFile(join(installDirectory, 'public', 'index.html'), '<h1>fixture</h1>\n');
+    await writeFile(join(installDirectory, 'package.json'), '{"name":"webdisk-old-fixture"}\n');
+    await writeFile(join(installDirectory, 'src', 'node', 'server.js'), '// old version\n');
+    await writeFile(join(installDirectory, 'public', 'index.html'), '<h1>old version</h1>\n');
+    await writeFile(join(installDirectory, '.gitignore'), '# keep custom ignore rules\nprivate-files/\n');
+    await writeFile(join(installDirectory, 'custom-user-file.txt'), 'preserve me\n');
+    await writeFile(join(installDirectory, 'data', 'webdisk.sqlite'), 'existing database\n');
+    await writeFile(join(installDirectory, 'data', 'storage', 'user-file.bin'), 'user data\n');
+    await writeFile(join(installDirectory, 'logs', 'app.log'), 'existing log\n');
+    await writeFile(join(installDirectory, 'node_modules', 'fixture', 'keep.txt'), 'installed dependency\n');
+    await writeFile(join(dataDirectory, 'custom.sqlite'), 'existing external database\n');
+    await writeFile(join(dataDirectory, 'storage', 'external-user-file.bin'), 'external user data\n');
+    await writeFile(join(assetsDirectory, 'custom-theme.css'), 'preserve custom asset\n');
+    const previousRunner = [
+        '#!/usr/bin/env bash',
+        'set -Eeuo pipefail',
+        `export HOST="\${HOST:-0.0.0.0}"`,
+        `export PORT="\${PORT:-8100}"`,
+        `export NODE_DATA_DIR="\${NODE_DATA_DIR:-${dataDirectory}}"`,
+        `export NODE_ASSETS_DIR="\${NODE_ASSETS_DIR:-${assetsDirectory}}"`,
+        `export NODE_DB_PATH="\${NODE_DB_PATH:-${databasePath}}"`,
+        `export NODE_STORAGE_ROOT="\${NODE_STORAGE_ROOT:-${join(dataDirectory, 'storage')}}"`,
+        `exec /old/node/bin/node ${join(installDirectory, 'src/node/server.js')}`,
+        ''
+    ].join('\n');
+    await writeFile(join(installDirectory, 'start-webdisk.sh'), previousRunner);
+    await writeFile(join(updateSource, 'package.json'), '{"name":"webdisk-updated-fixture"}\n');
+    await writeFile(join(updateSource, 'src', 'node', 'server.js'), '// updated from main\n');
+    await writeFile(join(updateSource, 'public', 'index.html'), '<h1>updated from main</h1>\n');
+    await writeFile(join(updateSource, 'public', 'updated.css'), '/* new asset */\n');
+    await writeFile(join(updateSource, '.gitignore'), '# new default ignore rules\n');
+    await writeFile(join(updateSource, 'data', 'must-not-replace.txt'), 'archive data must be ignored\n');
+    await writeFile(join(updateSource, 'logs', 'must-not-replace.log'), 'archive log must be ignored\n');
     await writeFile(fixtureInstaller, await readFile(installerPath, 'utf8'));
+    const archive = spawnSync('tar', ['-czf', archivePath, '-C', updateSource, '.'], { encoding: 'utf8' });
+    assert.equal(archive.status, 0, archive.stderr || archive.stdout);
 
     await makeExecutable(join(fakeBin, 'id'), '#!/bin/sh\nprintf "1000\\n"\n');
     await makeExecutable(join(fakeBin, 'uname'), [
@@ -162,8 +207,19 @@ test('rootless PaaS installer skips downloading a duplicate source tree when reu
     ].join('\n') + '\n');
     await makeExecutable(join(fakeBin, 'curl'), [
         '#!/usr/bin/env bash',
+        'set -Eeuo pipefail',
         'printf "%s\\n" "$@" >> "$HOME/curl-calls"',
-        'exit 99'
+        'output= url=',
+        'while (($#)); do',
+        '    case "$1" in',
+        '        --output) output="$2"; shift 2 ;;',
+        '        http://*|https://*) url="$1"; shift ;;',
+        '        *) shift ;;',
+        '    esac',
+        'done',
+        '[[ "$url" == https://codeload.github.com/Limkco/webdisk/tar.gz/refs/heads/main ]] || exit 98',
+        '[[ -n "$output" ]] || exit 99',
+        'cp -- "$FAKE_SOURCE_ARCHIVE" "$output"'
     ].join('\n') + '\n');
 
     const baseEnv = { ...process.env };
@@ -177,13 +233,35 @@ test('rootless PaaS installer skips downloading a duplicate source tree when reu
             HOME: homeDirectory,
             PATH: `${fakeBin}:${process.env.PATH}`,
             INSTALL_DIR: installDirectory,
-            NODE_DATA_DIR: join(homeDirectory, 'persistent-data')
+            FAKE_SOURCE_ARCHIVE: archivePath
         }
     });
     assert.equal(installation.status, 0, installation.stderr || installation.stdout);
-    assert.match(installation.stdout, /复用已有 Webdisk 源码/);
-    assert.doesNotMatch(installation.stdout, /正在下载 Webdisk 源码/);
+    assert.match(installation.stdout, /更新前请先在 PaaS 面板停止正在运行的应用/);
+    assert.match(installation.stdout, /正在下载 main 最新源码以更新程序/);
+    assert.match(installation.stdout, /正在更新已有 Webdisk 源码/);
     assert.match(await readFile(join(homeDirectory, 'npm-args'), 'utf8'), /--cache/);
+    assert.match(await readFile(join(homeDirectory, 'curl-calls'), 'utf8'), /refs\/heads\/main/);
+    assert.equal(await readFile(join(installDirectory, 'package.json'), 'utf8'), '{"name":"webdisk-updated-fixture"}\n');
+    assert.equal(await readFile(join(installDirectory, 'src', 'node', 'server.js'), 'utf8'), '// updated from main\n');
+    assert.equal(await readFile(join(installDirectory, 'public', 'index.html'), 'utf8'), '<h1>updated from main</h1>\n');
+    assert.equal(await readFile(join(installDirectory, '.gitignore'), 'utf8'), '# keep custom ignore rules\nprivate-files/\n');
+    assert.equal(await readFile(join(installDirectory, 'custom-user-file.txt'), 'utf8'), 'preserve me\n');
+    assert.equal(await readFile(join(installDirectory, 'data', 'webdisk.sqlite'), 'utf8'), 'existing database\n');
+    assert.equal(await readFile(join(installDirectory, 'data', 'storage', 'user-file.bin'), 'utf8'), 'user data\n');
+    assert.equal(await readFile(join(installDirectory, 'logs', 'app.log'), 'utf8'), 'existing log\n');
+    assert.equal(await readFile(join(installDirectory, 'node_modules', 'fixture', 'keep.txt'), 'utf8'), 'installed dependency\n');
+    assert.equal(await readFile(databasePath, 'utf8'), 'existing external database\n');
+    assert.equal(await readFile(join(dataDirectory, 'storage', 'external-user-file.bin'), 'utf8'), 'external user data\n');
+    assert.equal(await readFile(join(assetsDirectory, 'index.html'), 'utf8'), '<h1>updated from main</h1>\n');
+    assert.equal(await readFile(join(assetsDirectory, 'updated.css'), 'utf8'), '/* new asset */\n');
+    assert.equal(await readFile(join(assetsDirectory, 'custom-theme.css'), 'utf8'), 'preserve custom asset\n');
+    await assert.rejects(readFile(join(installDirectory, 'data', 'must-not-replace.txt')));
+    await assert.rejects(readFile(join(installDirectory, 'logs', 'must-not-replace.log')));
+    assert.equal(await readFile(join(installDirectory, 'start-webdisk.sh'), 'utf8'), previousRunner);
+    const runnerStat = await stat(join(installDirectory, 'start-webdisk.sh'));
+    assert.ok((runnerStat.mode & 0o100) !== 0);
+    assert.ok(installation.stdout.includes(`数据目录： ${dataDirectory}`), installation.stdout);
 });
 
 test('rootless PaaS installer defaults to the current directory for both app and data', async t => {
