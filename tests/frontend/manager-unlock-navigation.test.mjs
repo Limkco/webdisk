@@ -25,7 +25,7 @@ async function bootManagerWithLockedFolder(routes) {
     stubAxios(app.window, {
         'GET /api/folder/root': routes.root || createRootResponse(),
         'GET /api/folder/locked-folder': routes.locked,
-        'GET /api/user/quota': { data: { used: 0, max: 1024 } },
+        'GET /api/storage/usage': { data: { used: 0, max: 1024 } },
         'GET /api/user/me': { data: { id: 1, username: 'tester', isAdmin: false } },
         'POST /api/folder/auth': routes.auth || { data: { success: true } }
     }, calls);

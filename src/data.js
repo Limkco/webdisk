@@ -339,31 +339,21 @@ export async function deleteUserWithData(db, storage, userId, resolveStorage = n
 
 export async function getUserQuota(db, userId) {
     const user = await db.get("SELECT max_storage_bytes FROM users WHERE id = ?", [userId]);
-    // 全局挂载内容按存储源计量，不重复占用每个用户的个人配额。
+    // 挂载目录中的文件镜像也属于当前用户可访问的内容，纳入个人配额；共享源总用量另由源级统计去重。
     const usage = await db.get(`
-        WITH RECURSIVE global_mount_folders(id) AS (
-            SELECT alias_folder_id FROM mount_aliases WHERE user_id = ?
-            UNION
-            SELECT id FROM folders WHERE user_id = ? AND mount_source_id IS NOT NULL
-            UNION
-            SELECT f.id FROM folders f
-            JOIN global_mount_folders gm ON f.parent_id = gm.id
-            WHERE f.user_id = ?
-        )
-        SELECT SUM(fi.size) AS total_size
-        FROM files fi
-        WHERE fi.user_id = ? AND fi.deleted_at IS NULL
-          AND NOT EXISTS (SELECT 1 FROM global_mount_folders gm WHERE gm.id = fi.folder_id)
-    `, [userId, userId, userId, userId]);
-    
-    let maxStorage = 1073741824; 
+        SELECT COALESCE(SUM(size), 0) AS total_size
+        FROM files
+        WHERE user_id = ? AND COALESCE(is_deleted, 0) = 0 AND deleted_at IS NULL
+    `, [userId]);
+
+    let maxStorage = 1073741824;
     if (user && user.max_storage_bytes !== null && user.max_storage_bytes !== undefined) {
         maxStorage = user.max_storage_bytes;
     }
 
     return {
         max: maxStorage,
-        used: usage && usage.total_size ? usage.total_size : 0
+        used: Number(usage?.total_size) || 0
     };
 }
 
@@ -435,6 +425,38 @@ export async function getSourceUsage(db, fallbackStorageId = null) {
     return usage;
 }
 
+/** 汇总所有已配置存储源的占用与容量上限；任一源不限额时总上限为 0（表示无限）。 */
+export async function getStorageUsageSummary(db, sources, fallbackStorageId = null) {
+    const uniqueSources = new Map();
+    if (Array.isArray(sources)) {
+        for (const source of sources) {
+            if (source && source.id) uniqueSources.set(String(source.id), source);
+        }
+    }
+    const configuredSources = [...uniqueSources.values()];
+    if (configuredSources.length === 0) return { max: null, used: 0 };
+
+    const usage = await getSourceUsage(db, fallbackStorageId);
+    let totalUsed = 0;
+    let totalMax = 0;
+    let hasUnlimitedSource = false;
+
+    for (const source of configuredSources) {
+        const sourceUsage = usage.get(String(source.id));
+        const bytes = Number(sourceUsage?.bytes);
+        if (Number.isFinite(bytes) && bytes > 0) totalUsed += bytes;
+
+        const sourceMax = Number(source.quotaBytes);
+        if (!Number.isFinite(sourceMax) || sourceMax <= 0) {
+            hasUnlimitedSource = true;
+        } else {
+            totalMax += sourceMax;
+        }
+    }
+
+    return { max: hasUnlimitedSource ? 0 : totalMax, used: totalUsed };
+}
+
 /** 单个源的实际占用 */
 export async function getSingleSourceUsage(db, sourceId, fallbackStorageId = sourceId) {
     // 按物理对象去重：同一 WebDAV 路径被多个用户共享时，只计一次源占用。
@@ -480,23 +502,13 @@ export async function listAllUsersWithQuota(db) {
     for (const chunk of chunkArray(userIds)) {
         const placeholders = chunk.map(() => '?').join(',');
         const usageSql = `
-            WITH RECURSIVE global_mount_folders(user_id, id) AS (
-                SELECT user_id, alias_folder_id FROM mount_aliases
-                UNION
-                SELECT user_id, id FROM folders WHERE mount_source_id IS NOT NULL
-                UNION
-                SELECT f.user_id, f.id FROM folders f
-                JOIN global_mount_folders gm ON f.parent_id = gm.id AND f.user_id = gm.user_id
-            )
-            SELECT fi.user_id, SUM(fi.size) AS total_size
-            FROM files fi
-            WHERE fi.user_id IN (${placeholders}) AND fi.deleted_at IS NULL
-              AND NOT EXISTS (
-                  SELECT 1 FROM global_mount_folders gm WHERE gm.user_id = fi.user_id AND gm.id = fi.folder_id
-              )
-            GROUP BY fi.user_id`;
+            SELECT user_id, COALESCE(SUM(size), 0) AS total_size
+            FROM files
+            WHERE user_id IN (${placeholders})
+              AND COALESCE(is_deleted, 0) = 0 AND deleted_at IS NULL
+            GROUP BY user_id`;
         const usageData = await db.all(usageSql, chunk);
-        for (const row of usageData) usageMap.set(row.user_id, row.total_size);
+        for (const row of usageData) usageMap.set(row.user_id, Number(row.total_size) || 0);
     }
     
     return users.map(user => {

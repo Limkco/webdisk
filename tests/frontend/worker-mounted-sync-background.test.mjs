@@ -18,7 +18,7 @@ test('manager.js automatically reloads a mounted folder after its background ref
             ] }, sync: { pending: false, failed: false, completedAt: Date.now() } }
             : { ...emptyFolder(), sync: { pending: true, failed: false, completedAt: 0 } }
         }),
-        'GET /api/user/quota': { data: { used: 0, max: 1024 } },
+        'GET /api/storage/usage': { data: { used: 0, max: 1024 } },
         'GET /api/user/me': { data: { id: 1, username: 'tester', isAdmin: false } }
     };
     stubAxios(window, routes, calls);

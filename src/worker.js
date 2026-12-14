@@ -2605,9 +2605,9 @@ app.post('/api/file/save', async (c) => {
         }
         if (!storage) return c.json({ success: false, message: '存储服务未配置' }, 500);
 
-        // WebDAV 挂载内容按存储源配额计量，不重复占用用户个人配额。
+        // 用户配额按当前用户可访问的文件记录统计，挂载内容也计入个人配额。
         const delta = contentBytes - (Number(fileInfo.size) || 0);
-        if (!mountContext && delta > 0 && !(await data.checkQuota(db, user.id, delta))) {
+        if (delta > 0 && !(await data.checkQuota(db, user.id, delta))) {
             return c.json({ success: false, message: '存储空间不足' }, 413);
         }
         if (delta > 0) {
@@ -2778,7 +2778,7 @@ app.post('/upload', async (c, next) => {
         if (totalSize > MAX_REQUEST_BYTES) {
             return c.json({ success: false, message: '单次上传总大小不能超过 95 MB，请分批上传' }, 413);
         }
-        if (!mountContext && !await data.checkQuota(db, user.id, totalSize)) {
+        if (!await data.checkQuota(db, user.id, totalSize)) {
             return c.json({ success: false, message: '空间不足' }, 413);
         }
         // 源级配额（①）：目标目录所属的源如果设了上限，这里再拦一次
@@ -3195,6 +3195,19 @@ app.post('/api/move', async (c) => {
 });
 
 app.get('/api/user/quota', async (c) => c.json(await data.getUserQuota(c.get('db'), c.get('user').id)));
+
+// 管理器状态栏显示所有已配置存储源的合计，不按当前登录用户拆分。
+app.get('/api/storage/usage', async (c) => {
+    const config = c.get('config') || {};
+    const sources = listStorages(config);
+    const fallbackStorageId = defaultStorageId(config) || sources[0]?.id || null;
+    try {
+        return c.json(await data.getStorageUsageSummary(c.get('db'), sources, fallbackStorageId));
+    } catch (error) {
+        console.warn('存储源总用量统计失败:', error.message);
+        return c.json({ success: false, message: '存储用量统计暂不可用' }, 500);
+    }
+});
 
 app.get('/api/user/me', async (c) => {
     const user = c.get('user');
@@ -3956,7 +3969,7 @@ app.post('/api/file/version/restore', async (c) => {
     const config = c.get('config') || {};
     const mountContext = await getWebDAVMountContext(c, db, file.folder_id, user.id, config);
     const delta = (Number(version.size) || 0) - (Number(file.size) || 0);
-    if (!mountContext && delta > 0 && !(await data.checkQuota(db, user.id, delta))) {
+    if (delta > 0 && !(await data.checkQuota(db, user.id, delta))) {
         return c.json({ success: false, message: '存储空间不足' }, 413);
     }
     if (delta > 0) {

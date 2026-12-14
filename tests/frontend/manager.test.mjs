@@ -20,7 +20,7 @@ test('manager.js：第二梯队功能的页面交互', async (t) => {
             },
             path: [{ id: 1, name: '/', encrypted_id: 'enc-root' }]
         } },
-        'GET /api/user/quota': { data: { used: 1024, max: 10240 } },
+        'GET /api/storage/usage': { data: { used: 1024, max: 10240 } },
         'GET /api/user/me': { data: { id: 1, username: 'tester', isAdmin: true } },
         'GET /api/items/starred': { data: { folders: [], files: [{ message_id: 'f2', name: 'b.md', type: 'file', size: 20, date: 1, mimetype: 'text/markdown', starred: 1 }] } },
         'GET /api/items/recent': { data: { folders: [], files: [] } },
@@ -62,6 +62,9 @@ test('manager.js：第二梯队功能的页面交互', async (t) => {
     window.eval(readPublic('manager.js'));
     document.dispatchEvent(new window.Event('DOMContentLoaded'));
     await tick(20);
+    assert.ok(calls.some(call => call[0] === 'GET' && call[1] === '/api/storage/usage'), '状态栏应读取全局存储源用量');
+    assert.equal(document.getElementById('quotaUsed').textContent, '1 KB');
+    assert.equal(document.getElementById('quotaMax').textContent, '10 KB');
 
     const gridItems = () => [...document.querySelectorAll('#itemGrid .grid-item')];
     const click = (el, init = {}) => el.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true, ...init }));
@@ -283,7 +286,7 @@ test('manager.js：登出按钮通过 POST 表单提交', async () => {
     const { window, document, errors } = boot('manager.html', { url: 'http://localhost/view/root' });
     stubAxios(window, {
         'GET /api/folder/root': { data: { contents: { folders: [], files: [] }, path: [{ id: 1, name: '/', encrypted_id: 'root' }] } },
-        'GET /api/user/quota': { data: { used: 0, max: 1024 } },
+        'GET /api/storage/usage': { data: { used: 0, max: 1024 } },
         'GET /api/user/me': { data: { id: 1, username: 'tester', isAdmin: true } }
     }, []);
     const submissions = [];
@@ -327,7 +330,7 @@ test('manager.js：全局挂载入口和挂载内容都可使用目录密码控�
             ],
             mount: { rootFolderId: 40 }
         } },
-        'GET /api/user/quota': { data: { used: 0, max: 1024 } },
+        'GET /api/storage/usage': { data: { used: 0, max: 1024 } },
         'GET /api/user/me': { data: { id: 2, username: 'alice', isAdmin: false, permissions: { storageRead: true, write: true, rename: true, move: true, delete: true, share: true, storageManage: false } } },
         'GET /api/tags': { data: { tags: [] } },
         'POST /api/share/create': { data: { success: true, token: 'share-token', link: '/share/view/file/share-token' } }
@@ -395,7 +398,7 @@ test('manager.js：“最近”视图里双击文件能正常打开，且不会�
             contents: { folders: [], files: [] },
             path: [{ id: 1, name: '/', encrypted_id: 'enc-root' }]
         } },
-        'GET /api/user/quota': { data: { used: 0, max: 10240 } },
+        'GET /api/storage/usage': { data: { used: 0, max: 10240 } },
         'GET /api/user/me': { data: { id: 1, username: 'tester', isAdmin: false, permissions: { storageRead: true, write: true, rename: true, move: true, delete: true, share: true, storageManage: false } } },
         'GET /api/items/recent': { data: {
             folders: [],
@@ -460,7 +463,7 @@ test('manager.js：按细分权限隐藏无权操作，并为存储管理者显�
             },
             path: [{ id: 1, name: '/', encrypted_id: 'root' }]
         } },
-        'GET /api/user/quota': { data: { used: 0, max: 1024 } },
+        'GET /api/storage/usage': { data: { used: 0, max: 1024 } },
         'GET /api/user/me': { data: { id: 2, username: 'operator', isAdmin: false, permissions: {
             storageRead: true, storageManage: true, write: false, rename: false, move: false,
             delete: false, share: false
@@ -495,7 +498,7 @@ test('manager.js：按细分权限隐藏无权操作，并为存储管理者显�
             contents: { folders: [], files: [] },
             path: [{ id: 1, name: '/', encrypted_id: 'root' }]
         } },
-        'GET /api/user/quota': { data: { used: 0, max: 1024 } },
+        'GET /api/storage/usage': { data: { used: 0, max: 1024 } },
         'GET /api/user/me': { data: { id: 3, username: 'dropbox', isAdmin: false, permissions: {
             storageRead: false, storageManage: false, write: true, rename: false, move: false,
             delete: false, share: true
@@ -534,7 +537,7 @@ test('manager.js：移动和还原冲突在没有 delete 权限时不提供覆�
                 { id: 2, parent_id: 1, name: 'source-folder', encrypted_id: 'source' },
                 { id: 3, parent_id: 1, name: 'Destination', encrypted_id: 'dest' }
             ] },
-            'GET /api/user/quota': { data: { used: 0, max: 1024 } },
+            'GET /api/storage/usage': { data: { used: 0, max: 1024 } },
             'GET /api/user/me': { data: { isAdmin: false, permissions: {
                 storageRead: true, write: true, rename: true, move: true, delete: false, share: false
             } } }
@@ -580,7 +583,7 @@ test('manager.js：移动和还原冲突在没有 delete 权限时不提供覆�
             deleted_at: 1700000000000
         }] } },
         'POST /api/trash/check': { data: { conflicts: ['source.txt'] } },
-        'GET /api/user/quota': { data: { used: 0, max: 1024 } },
+        'GET /api/storage/usage': { data: { used: 0, max: 1024 } },
         'GET /api/user/me': { data: { isAdmin: false, permissions: {
             storageRead: true, write: true, delete: false, share: false
         } } }
@@ -615,7 +618,7 @@ test('manager.js：右键菜单按实际尺寸限制在视口内', async () => {
             }] },
             path: [{ id: 1, name: '/', encrypted_id: 'root' }]
         } },
-        'GET /api/user/quota': { data: { used: 0, max: 1024 } },
+        'GET /api/storage/usage': { data: { used: 0, max: 1024 } },
         'GET /api/user/me': { data: { id: 1, username: 'tester', isAdmin: true } },
         'GET /api/items/starred': { data: { folders: [], files: [] } },
         'GET /api/items/recent': { data: { folders: [], files: [] } },
@@ -675,7 +678,7 @@ async function bootZipDownloadFixture({ ZipClass, proxyRoutes }) {
             contents: { folders: [], files },
             path: [{ id: 1, name: '/', encrypted_id: 'root' }]
         } },
-        'GET /api/user/quota': { data: { used: 0, max: 1024 } },
+        'GET /api/storage/usage': { data: { used: 0, max: 1024 } },
         'GET /api/user/me': { data: { id: 1, username: 'tester', isAdmin: true } },
         ...proxyRoutes
     };
@@ -827,7 +830,7 @@ test('manager.js：移动目录加载错误按文本转义', async () => {
             contents: { folders: [], files: [{ message_id: 'f1', name: 'source.txt', fileName: 'source.txt', type: 'file', size: 1 }] },
             path: [{ id: 1, name: '/', encrypted_id: 'root' }]
         } },
-        'GET /api/user/quota': { data: { used: 0, max: 1024 } },
+        'GET /api/storage/usage': { data: { used: 0, max: 1024 } },
         'GET /api/user/me': { data: { isAdmin: false, permissions: { storageRead: true, move: true } } },
         'GET /api/folders': () => { throw new Error(payload); }
     }, []);
