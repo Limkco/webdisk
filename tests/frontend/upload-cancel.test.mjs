@@ -29,7 +29,7 @@ async function bootUploadFixture({ post, XMLHttpRequestClass, omitCancelButton =
                     path: [{ id: 1, name: '/', encrypted_id: 'enc-root' }]
                 } };
             }
-            if (url === '/api/user/quota') return { data: { used: 0, max: 0 } };
+            if (url === '/api/storage/usage') return { data: { used: 0, max: 0 } };
             if (url === '/api/user/me') return { data: { id: 1, username: 'tester', isAdmin: true } };
             if (url === '/api/items/starred' || url === '/api/items/recent') {
                 return { data: { files: [], folders: [] } };

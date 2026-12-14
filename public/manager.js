@@ -761,20 +761,23 @@ document.addEventListener('DOMContentLoaded', () => {
 
     async function updateQuota() {
         try {
-            const res = await axios.get('/api/user/quota');
+            const res = await axios.get('/api/storage/usage');
             const { max, used } = res.data;
             if (quotaUsedEl) quotaUsedEl.textContent = formatSize(used);
-            if (quotaMaxEl) quotaMaxEl.textContent = max == 0 ? '无限' : formatSize(max);
+            if (quotaMaxEl) quotaMaxEl.textContent = max == null ? '未配置' : max == 0 ? '无限' : formatSize(max);
             if (quotaBar) {
                 if (max > 0) {
                     const percent = Math.min(100, (used / max) * 100);
                     quotaBar.style.width = percent + '%';
                 } else {
-                    quotaBar.style.width = '0%'; 
+                    quotaBar.style.width = '0%';
                 }
             }
         } catch (e) {
-            console.error('更新配额失败:', e);
+            if (quotaUsedEl) quotaUsedEl.textContent = '—';
+            if (quotaMaxEl) quotaMaxEl.textContent = '—';
+            if (quotaBar) quotaBar.style.width = '0%';
+            console.error('更新存储用量失败:', e);
         }
     }
 

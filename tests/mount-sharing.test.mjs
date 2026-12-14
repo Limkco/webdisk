@@ -176,11 +176,27 @@ test('全局挂载默认向所有用户开放完整读写，并保留公开分�
     assert.equal(download.status, 200);
     assert.equal(await download.text(), 'seed');
 
-    // 挂载内容属于共享源，不占用每个用户的个人配额；源级配额仍然由系统检查。
+    // 每个用户的挂载镜像计入个人配额；同一共享对象仍由源级用量统计去重。
     await app.db.run('UPDATE users SET max_storage_bytes = 1 WHERE id = ?', [app.accounts.bob.id]);
-    assert.equal((await (await requestAs('bob', '/api/user/quota')).json()).used, 0);
+    assert.deepEqual(await (await requestAs('bob', '/api/user/quota')).json(), { max: 1, used: 4 });
+    const blockedEdit = await jsonAs('bob', '/api/file/save', { id: seed.message_id, content: 'edited by Bob' });
+    assert.equal(blockedEdit.status, 413, '挂载内容已超过个人配额时，在线编辑应被拒绝');
+    const blockedUpload = await uploadAs(requestAs, 'bob', app, bobAlias.id, 'blocked.txt', 'new content');
+    assert.equal(blockedUpload.status, 413, '挂载目录上传也应受个人配额限制');
+    const davAuth = { Authorization: `Basic ${Buffer.from('bob:password123').toString('base64')}` };
+    const blockedDavPut = await app.request('/dav/Team/blocked-dav.txt', {
+        method: 'PUT', headers: davAuth, body: 'dav content'
+    });
+    assert.equal(blockedDavPut.status, 507, 'WebDAV PUT 到挂载目录也应受个人配额限制');
+    const blockedDavCopy = await app.request('/dav/Team/seed.txt', {
+        method: 'COPY', headers: { ...davAuth, Destination: '/dav/Team/copied.txt' }
+    });
+    assert.equal(blockedDavCopy.status, 507, 'WebDAV COPY 到挂载目录也应受个人配额限制');
+
+    // 后续共享挂载行为测试取消个人限额.
+    await app.db.run('UPDATE users SET max_storage_bytes = 0 WHERE id = ?', [app.accounts.bob.id]);
     const edit = await jsonAs('bob', '/api/file/save', { id: seed.message_id, content: 'edited by Bob' });
-    assert.equal(edit.status, 200, '超过个人配额不应阻断对全局挂载文件的写入');
+    assert.equal(edit.status, 200);
     const version = app.d1.query(
         'SELECT file_id FROM file_versions WHERE user_id = ? AND message_id = ?',
         [app.accounts.bob.id, seed.message_id]

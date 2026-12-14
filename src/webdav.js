@@ -648,7 +648,7 @@ export function createWebDavHandler({ rateLimit, clientIp }) {
 
             const existing = resolved.type === 'file' ? resolved.file : null;
             const delta = body.byteLength - (existing ? (Number(existing.size) || 0) : 0);
-            if (!mount && delta > 0 && !(await data.checkQuota(db, user.id, delta))) {
+            if (delta > 0 && !(await data.checkQuota(db, user.id, delta))) {
                 return davError(507, 'Insufficient Storage');
             }
             const targetSourceId = mount?.source.id || parent.mount_source_id
@@ -944,7 +944,12 @@ export function createWebDavHandler({ rateLimit, clientIp }) {
                     : joinMountedPath(sourceMount.path, resolved.file.fileName));
                 if (!targetKey || !sourceKey) return davError(400, 'Invalid WebDAV Path');
                 const size = Number(resolved.file.size) || 0;
-                if (size > 0 && await sourceQuotaExceeded(c, db, sourceMount.source.id, size)) {
+                const existingSize = dest.type === 'file' ? (Number(dest.file.size) || 0) : 0;
+                const delta = size - existingSize;
+                if (delta > 0 && !(await data.checkQuota(db, user.id, delta))) {
+                    return davError(507, 'Insufficient Storage');
+                }
+                if (delta > 0 && await sourceQuotaExceeded(c, db, sourceMount.source.id, delta)) {
                     return davError(507, 'Insufficient Storage');
                 }
                 try {

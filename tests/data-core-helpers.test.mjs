@@ -4,7 +4,7 @@ import {
     SQL_CHUNK_SIZE, addFile, changeUserPassword, checkFileExist, checkQuota, checkSourceQuota,
     cleanupExpiredTokens, collectFolderSubtreeIds, createFolder, createUser, deleteAuthTokensForUser, deleteUser,
     disableTotp, enableTotp, findLockedAncestor, findLockedDescendantName, findUserById, findUserByName,
-    getFilesByIds, getFolderPath, getSingleSourceUsage, getSourceUsage, getUniqueName,
+    getFilesByIds, getFolderPath, getSingleSourceUsage, getSourceUsage, getStorageUsageSummary, getUniqueName,
     getUserQuota, isDescendant, isFolderPathLocked, isItemLocked, listAllUsers,
     listAllUsersWithQuota, markFileOpened, normalizeTags, parseBackupCodes,
     setItemMeta, setMaxStorageForUser, setTotpSecret, setUserPermissions,
@@ -117,6 +117,16 @@ test('user, permission, quota, and source-usage helpers cover defaults and no-op
 
     const usageDb = fakeDb({ all: () => [{ source_id: 'a', bytes: '12', files: '3' }, { source_id: 'b', bytes: 'bad', files: null }] });
     assert.deepEqual(await getSourceUsage(usageDb, 'default'), new Map([['a', { bytes: 12, files: 3 }], ['b', { bytes: 0, files: 0 }]]));
+    const aggregateDb = fakeDb({ all: () => [
+        { source_id: 'a', bytes: '12', files: '1' },
+        { source_id: 'b', bytes: '30', files: '2' },
+        { source_id: 'orphan', bytes: '99', files: '1' }
+    ] });
+    const configuredSources = [{ id: 'a', quotaBytes: 100 }, { id: 'b', quotaBytes: 200 }];
+    assert.deepEqual(await getStorageUsageSummary(aggregateDb, configuredSources, 'a'), { max: 300, used: 42 });
+    assert.deepEqual(await getStorageUsageSummary(aggregateDb, [{ id: 'a', quotaBytes: 0 }, { id: 'b', quotaBytes: 200 }], 'a'), { max: 0, used: 42 },
+        '任一存储源不限额时，合计上限显示为无限');
+    assert.deepEqual(await getStorageUsageSummary(aggregateDb, [], null), { max: null, used: 0 }, '没有配置存储源时不显示无限');
     assert.deepEqual(await getSingleSourceUsage(fakeDb({ get: () => null }), 'source'), { bytes: 0, files: 0 });
     assert.deepEqual(await checkSourceQuota(fakeDb(), 's', 100, 0), { allowed: true, used: 0, max: 0 });
     assert.deepEqual(await checkSourceQuota(fakeDb(), 's', -1, 50), { allowed: true, used: 0, max: 50 });

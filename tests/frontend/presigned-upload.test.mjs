@@ -40,7 +40,7 @@ test('manager direct upload performs a CORS preflight, PUTs the exact body, and 
                 path: [{ id: app.accounts.tester.rootId, name: '/', encrypted_id: encryptedRootId }]
             } };
         }
-        if (route === '/api/user/quota') return { data: { max: 0, used: 0 } };
+        if (route === '/api/storage/usage') return { data: { max: 0, used: 0 } };
         if (route === '/api/user/me') return { data: { id: app.accounts.tester.id, username: 'tester', isAdmin: true } };
         throw new Error(`unexpected GET ${url}`);
     };
@@ -150,7 +150,7 @@ test('manager falls back to the proxy when the S3 CORS preflight is rejected', a
                 path: [{ id: app.accounts.tester.rootId, name: '/', encrypted_id: encryptedRootId }]
             } };
         }
-        if (url === '/api/user/quota') return { data: { max: 0, used: 0 } };
+        if (url === '/api/storage/usage') return { data: { max: 0, used: 0 } };
         if (url === '/api/user/me') return { data: { id: app.accounts.tester.id, username: 'tester', isAdmin: true } };
         throw new Error(`unexpected GET ${url}`);
     };
