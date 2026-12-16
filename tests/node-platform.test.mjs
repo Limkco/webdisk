@@ -18,6 +18,15 @@ async function makeTempDirectory(t) {
     return directory;
 }
 
+test('default npm start preserves Wrangler Pages mode; standalone Node is an explicit command', async () => {
+    const packageJson = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
+    assert.equal(packageJson.scripts.start, 'npm run dev');
+    assert.equal(packageJson.scripts['start:pages'], 'npm run dev');
+    assert.equal(packageJson.scripts['start:node'], 'node src/node/server.js');
+    assert.equal(packageJson.engines.node, '>=20.3.0');
+    assert.equal(packageJson.devDependencies.wrangler, '4.86.0');
+});
+
 test('Node D1 and KV bindings persist data and roll back failed batches', { skip: !supportsNodeSqlite }, async t => {
     const directory = await makeTempDirectory(t);
     const databasePath = join(directory, 'webdisk.sqlite');
