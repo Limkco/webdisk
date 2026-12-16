@@ -48,7 +48,7 @@ sudo env PORT=8181 INSTALL_DIR=/srv/webdisk NODE_DATA_DIR=/srv/webdisk-data \
 
 ```bash
 npm install
-SETUP_TOKEN=xxxxxxxxx NODE_TRUST_PROXY=true npm start
+SETUP_TOKEN=xxxxxxxxx NODE_TRUST_PROXY=true npm run start:node
 ```
 
 `NODE_TRUST_PROXY=true` 仅适用于部署在**可信 HTTPS 反向代理**后的服务；代理必须覆盖客户端传入的 `X-Forwarded-Proto`、`X-Forwarded-Host` 和 `X-Forwarded-For`。如果服务直接对外提供或无法确认代理可信，请省略此变量，使用默认值 `false`。设置 `SETUP_TOKEN` 后，访问 `/setup` 初始化或重置密码时都必须提供该 token；请妥善保存，不要提交到代码仓库。PaaS 部署请在平台环境变量面板中设置这些值，并继续使用安装器打印的启动命令；systemd 部署请将变量写入 `/etc/webdisk/webdisk.env` 并重启服务。仅在 SSH shell 临时 `export` 不会更改已运行服务的环境。
@@ -69,7 +69,7 @@ Node 运行时要求 **Node.js 22.13 或更新版本**（使用内置 `node:sqli
 
 Node 模式将 D1 数据保存在 SQLite 文件中，`CONFIG_KV` 也存于同一数据库；请持久化并备份 `data/`（或你配置的数据库路径）。SQLite 使用 WAL；复制数据库文件做离线备份前请先停止服务，或使用管理后台的系统备份。单机部署可直接使用，**不要让多个 Node 进程同时写同一个数据库文件**。本地存储源也仅在普通 Node.js 自托管中提供：它只能读写 `NODE_STORAGE_ROOT` 下的文件（默认 `./data/storage`）；每个新源默认使用自动隔离的子目录，也可在管理界面填写该根目录下的相对路径。绝对路径、`..` 路径和源目录内部的符号链接都会被拒绝。删除本地存储源配置不会删除其实际文件；请单独备份本地存储目录。Cloudflare Workers/Pages 无法访问主机文件系统；Cloudflare R2 绑定仅适用于 Cloudflare，自托管也可选择 S3、WebDAV 或 Telegram 等外部存储。当前没有自动把 Cloudflare D1/KV 数据迁移到本地 SQLite 的工具，迁移已有实例前请先另行导出并验证备份。
 
-`npm start` 启动普通 Node 服务；`npm run dev` / `npm run start:pages` 仍启动 Wrangler Pages 本地环境，Cloudflare 部署命令不变。
+`npm run start:node` 启动普通 Node HTTP 服务（要求 Node.js 22.13+）；`npm start`、`npm run dev` 和 `npm run start:pages` 启动 Wrangler Pages 环境（要求 Node.js 20.3+），Cloudflare 部署命令不变。
 
 ## ☁️ 部署：一条命令零配置（推荐）
 
