@@ -18,12 +18,13 @@ async function makeTempDirectory(t) {
     return directory;
 }
 
-test('default npm start preserves Wrangler Pages mode; standalone Node is an explicit command', async () => {
+test('default npm start runs standalone Node without build-time development dependencies', async () => {
     const packageJson = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
-    assert.equal(packageJson.scripts.start, 'npm run dev');
-    assert.equal(packageJson.scripts['start:pages'], 'npm run dev');
+    assert.equal(packageJson.scripts.start, 'node src/node/server.js');
     assert.equal(packageJson.scripts['start:node'], 'node src/node/server.js');
-    assert.equal(packageJson.engines.node, '>=20.3.0');
+    assert.equal(packageJson.scripts['start:pages'], 'npm run dev');
+    assert.equal(packageJson.scripts.dev, 'npm run build && wrangler pages dev public');
+    assert.equal(packageJson.engines.node, '>=22.13.0');
     assert.equal(packageJson.devDependencies.wrangler, '4.86.0');
 });
 
