@@ -160,7 +160,7 @@ export default class Database {
         `);
 
         // ---------------------------------------------------------------------
-        // 功能扩展表：文件版本历史 / 多条分享链接 / 审计日志 / 邀请码 / 用量统计
+        // 功能扩展表：文件版本历史 / 分享链接 / 审计日志 / 邀请码 / 用量统计
         // ---------------------------------------------------------------------
         await this.run(`
             CREATE TABLE IF NOT EXISTS file_versions (
@@ -454,6 +454,28 @@ export default class Database {
         } catch (e) {
             console.warn('Migration Warning (legacy shares):', e.message);
         }
+
+        // 文件分享现在限定每个文件一条；优先保留未过期的最早链接，全部过期时保留最早一条。
+        const duplicateShares = await this.run(`
+            DELETE FROM shares
+            WHERE token IN (
+                SELECT token FROM (
+                    SELECT token,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY user_id, item_id
+                               ORDER BY CASE WHEN expires_at IS NULL OR expires_at = 0 OR expires_at > ? THEN 0 ELSE 1 END,
+                                        created_at ASC, token ASC
+                           ) AS duplicate_rank
+                    FROM shares
+                    WHERE item_type = 'file'
+                ) ranked
+                WHERE duplicate_rank > 1
+            )`, [Date.now()]);
+        if (duplicateShares?.meta?.changes) {
+            log(`Migration: 已清理 ${duplicateShares.meta.changes} 条重复文件分享链接`);
+        }
+        // This index enforces a product invariant, so failure must abort schema initialization.
+        await this.run("CREATE UNIQUE INDEX IF NOT EXISTS idx_shares_single_file_per_user ON shares(user_id, item_id) WHERE item_type = 'file'");
 
         // ---------------------------------------------------------------------
         // 索引（此前 schema.js 中定义但从未执行；现在真正创建）

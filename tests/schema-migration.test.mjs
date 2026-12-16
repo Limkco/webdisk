@@ -50,7 +50,7 @@ test('旧 schema 标记不会阻止挂载别名迁移与旧 mount_shares 清理'
     await app.env.CONFIG_KV.put('schema_ready_v1', `v5:${Date.now()}`);
     assert.ok(!app.d1.query('PRAGMA table_info(folders)').some(column => column.name === 'mount_auto_created'));
 
-    // 任意一次请求都会走 ensureSchema；旧标记与当前 v12 不匹配，应当执行迁移。
+    // 任意一次请求都会走 ensureSchema；旧标记与当前 v13 不匹配，应当执行迁移。
     const response = await app.request('/api/admin/storages', { headers: { cookie: 'remember_me=test-token' } });
     assert.equal(response.status, 200, '不应因为旧 schema 结构而 500');
 
@@ -89,7 +89,51 @@ test('旧 schema 标记不会阻止挂载别名迁移与旧 mount_shares 清理'
     assert.equal(defaults.is_disabled, 0);
 
     const marker = await app.env.CONFIG_KV.get('schema_ready_v1');
-    assert.match(String(marker), /^v12:/, `标记应升级到 v12，实际是 ${marker}`);
+    assert.match(String(marker), /^v13:/, `标记应升级到 v13，实际是 ${marker}`);
+});
+
+test('v13 迁移清理重复文件分享并建立唯一索引，同时保留文件夹多分享', async (t) => {
+    const app = await createTestApp({ config: {} });
+    t.after(() => app.d1.close());
+
+    app.d1.exec('DROP INDEX IF EXISTS idx_shares_single_file_per_user');
+    const userId = app.accounts.tester.id;
+    const now = Date.now();
+    const insertShare = (token, itemType, itemId, expiresAt, createdAt) => app.db.run(
+        `INSERT INTO shares (token, item_type, item_id, user_id, expires_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [token, itemType, itemId, userId, expiresAt, createdAt]
+    );
+    await insertShare('expired-oldest', 'file', 'duplicate-file', now - 1000, now - 3000);
+    await insertShare('active-oldest', 'file', 'duplicate-file', null, now - 2000);
+    await insertShare('active-newer', 'file', 'duplicate-file', null, now - 1000);
+    await insertShare('zero-expiry-permanent', 'file', 'zero-expiry-file', 0, now - 3000);
+    await insertShare('zero-expiry-old', 'file', 'zero-expiry-file', now - 1000, now - 2000);
+    await insertShare('folder-share-a', 'folder', '77', null, now - 2000);
+    await insertShare('folder-share-b', 'folder', '77', null, now - 1000);
+
+    await app.db.initDB({ silent: true });
+
+    const fileShares = app.d1.query(
+        `SELECT token FROM shares WHERE item_type = 'file' AND user_id = ? AND item_id = ?`,
+        [userId, 'duplicate-file']
+    );
+    assert.deepEqual(fileShares, [{ token: 'active-oldest' }], '保留仍有效且最早创建的文件链接');
+    assert.deepEqual(app.d1.query(
+        `SELECT token FROM shares WHERE item_type = 'file' AND user_id = ? AND item_id = ?`,
+        [userId, 'zero-expiry-file']
+    ), [{ token: 'zero-expiry-permanent' }], 'expires_at=0 在当前分享逻辑中代表永久有效');
+    assert.equal(app.d1.query(
+        `SELECT COUNT(*) AS n FROM shares WHERE item_type = 'folder' AND user_id = ? AND item_id = '77'`,
+        [userId]
+    )[0].n, 2, '文件夹多链接不受文件唯一约束影响');
+    assert.ok(app.d1.query(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_shares_single_file_per_user'"
+    ).length);
+    assert.throws(() => app.d1.exec(`
+        INSERT INTO shares (token, item_type, item_id, user_id, created_at)
+        VALUES ('duplicate-again', 'file', 'duplicate-file', ${userId}, ${now})
+    `), /UNIQUE constraint failed/);
 });
 
 test('并发首次请求共享 schema 迁移，不污染全局 console', async (t) => {
@@ -132,7 +176,7 @@ test('v11 backup revision metadata upgrades with a changed-at column and timesta
     const columns = app.d1.query('PRAGMA table_info(system_backup_meta)').map(column => column.name);
     assert.ok(columns.includes('data_changed_at'));
     const marker = await app.env.CONFIG_KV.get('schema_ready_v1');
-    assert.match(String(marker), /^v12:/);
+    assert.match(String(marker), /^v13:/);
 
     const before = (await app.db.get('SELECT data_revision FROM system_backup_meta WHERE id = 1')).data_revision;
     await app.db.run('UPDATE users SET max_storage_bytes = max_storage_bytes + 1 WHERE username = ?', ['tester']);

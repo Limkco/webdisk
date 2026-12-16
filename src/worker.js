@@ -93,21 +93,48 @@ const versionAssetRefs = (html) => html
     .replace(/(<(?:script|link)\b[^>]*?\b(?:src|href)=")(\/[^"?#]+\.(?:js|css)(?:\?[^"#]*)?)(")/g,
         (match, pre, pathname, post) => `${pre}${versionedAsset(pathname)}${post}`);
 
+function ifNoneMatchMatches(header, etag) {
+    if (typeof header !== 'string' || !header.trim()) return false;
+    if (header.trim() === '*') return true;
+    const current = etag.replace(/^W\//, '');
+    return header.split(',').some(value => value.trim().replace(/^W\//, '') === current);
+}
+
 async function normalizeHtmlCache(c, url) {
     if (!c.env.ASSETS) return null;
-    const res = await c.env.ASSETS.fetch(new Request(url, c.req.raw));
+
+    // ASSETS validators describe the original HTML file, not our rewritten script/style URLs.
+    // Fetch unconditionally and create a validator for the actual response representation.
+    const requestHeaders = new Headers(c.req.raw.headers);
+    for (const header of ['if-none-match', 'if-modified-since', 'if-match', 'if-unmodified-since', 'if-range', 'range']) {
+        requestHeaders.delete(header);
+    }
+    const res = await c.env.ASSETS.fetch(new Request(url, { method: 'GET', headers: requestHeaders }));
     if (!res.ok) return null;
     const type = res.headers.get('content-type') || '';
     if (!type.includes('text/html')) return null;
 
-    const html = await res.text();
-    const out = new Response(versionAssetRefs(html), {
+    const html = versionAssetRefs(await res.text());
+    const bytes = new TextEncoder().encode(html);
+    const digest = await crypto.subtle.digest('SHA-256', bytes);
+    const etag = `W/"html-${Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')}"`;
+    const headers = new Headers(res.headers);
+    for (const header of ['etag', 'last-modified', 'content-length', 'content-encoding', 'content-md5', 'digest', 'content-digest']) {
+        headers.delete(header);
+    }
+    headers.set('ETag', etag);
+    headers.set('Content-Length', String(bytes.byteLength));
+    headers.set('Cache-Control', 'no-cache');
+
+    if (ifNoneMatchMatches(c.req.header('if-none-match'), etag)) {
+        headers.delete('Content-Length');
+        return new Response(null, { status: 304, headers });
+    }
+    return new Response(c.req.method === 'HEAD' ? null : html, {
         status: res.status,
         statusText: res.statusText,
-        headers: new Headers(res.headers)
+        headers
     });
-    out.headers.set('Cache-Control', 'no-cache');
-    return out;
 }
 
 // =================================================================================
@@ -224,7 +251,21 @@ function safeUploadFailureMessage(error, storageType, config = {}, env = {}) {
 // - 透传 Range 请求头，上游返回 206 时原样返回（音视频拖动、断点续传）
 // - 统一附带弱 ETag，命中 If-None-Match 时返回 304
 // =================================================================================
-const fileEtag = (file) => `W/"${file.message_id || ''}-${file.date || 0}-${file.size || 0}"`;
+async function fileEtag(file) {
+    // Opaque fingerprint includes both metadata version and storage-object identity without
+    // exposing internal file keys in the public ETag. Replacing an object with the same size
+    // and timestamp still invalidates cached share bodies.
+    const source = JSON.stringify([
+        file.message_id ?? '',
+        file.date ?? 0,
+        file.size ?? 0,
+        file.storage_id ?? '',
+        file.file_id ?? ''
+    ]);
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(source));
+    const fingerprint = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+    return `W/"${fingerprint}"`;
+}
 
 function storageForRow(c, row) {
     const fallback = c.get('storage') || null;
@@ -277,7 +318,7 @@ async function sendFile(c, file, options = {}) {
         safeSharePreview = false
     } = options;
 
-    const etag = fileEtag(file);
+    const etag = await fileEtag(file);
     const disposition = inline
         ? 'inline'
         : `attachment; filename*=UTF-8''${encodeURIComponent(downloadName || file.fileName || 'download')}`;
@@ -293,8 +334,7 @@ async function sendFile(c, file, options = {}) {
     });
     if (cacheControl) baseHeaders.set('Cache-Control', cacheControl);
 
-    const ifNoneMatch = c.req.header('if-none-match');
-    if (ifNoneMatch && (ifNoneMatch === '*' || ifNoneMatch.split(',').map(v => v.trim()).includes(etag))) {
+    if (ifNoneMatchMatches(c.req.header('if-none-match'), etag)) {
         return new Response(null, { status: 304, headers: baseHeaders });
     }
 
@@ -972,7 +1012,7 @@ const redirectToSetupIfUninstalled = async (c, next) => {
 //
 // 关键：缓存值必须带上结构版本号。以前只存一个时间戳，导致升级后再加了新列也
 // 永远不会补——老部署会直接报「no such column」。现在版本号一变就会重跑迁移。
-const SCHEMA_VERSION = '12';
+const SCHEMA_VERSION = '13';
 const schemaInitByBinding = new WeakMap();
 async function ensureSchema(c, db) {
     const binding = c.env && c.env.DB;
@@ -1132,6 +1172,10 @@ app.use('*', async (c, next) => {
 
 app.use('*', initMiddleware);
 
+// Share bodies may be stored by the user's private cache, but every reuse must revalidate.
+// sendFile's ETag is derived from the current file metadata and changes on save/overwrite.
+const SHARE_REVALIDATE_CACHE_CONTROL = 'private, no-cache, must-revalidate';
+
 // Public share pages still require initialized storage/database context, but not a signed-in user.
 app.get('/share/view/:type/:token', async (c) => {
     if (c.req.param('type') === 'file') {
@@ -1145,6 +1189,7 @@ app.get('/share/view/:type/:token', async (c) => {
                     return await sendFile(c, file, {
                         inline: true,
                         contentType: 'text/plain; charset=utf-8',
+                        cacheControl: SHARE_REVALIDATE_CACHE_CONTROL,
                         userId: item.user_id
                     });
                 }
@@ -1156,7 +1201,9 @@ app.get('/share/view/:type/:token', async (c) => {
     }
     return servePage(c, 'share.html');
 });
-app.get('/share/view/:token', (c) => servePage(c, 'share.html'));
+app.get('/share/view/:token', (c) => {
+    return servePage(c, 'share.html');
+});
 
 // =================================================================================
 // 4. 认证中间件
@@ -1533,7 +1580,7 @@ async function isItemLockedForRequest(c, db, itemId, itemType, userId = c.get('u
 }
 
 // =================================================================================
-// 6. 分享相关 API（多条链接、访问/下载统计、下载次数上限、子目录浏览）
+// 6. 分享相关 API（单文件唯一链接、访问/下载统计、下载次数上限、子目录浏览）
 // =================================================================================
 
 const shareItemName = (item, type) => (type === 'file' ? item.fileName : item.name);
@@ -1599,6 +1646,8 @@ async function buildSharePath(db, root, folderId) {
 }
 
 app.get('/api/public/share/:token', async (c) => {
+    // Dynamic counters and password state require validation; keep responses private to this browser.
+    c.header('Cache-Control', SHARE_REVALIDATE_CACHE_CONTROL);
     const token = c.req.param('token');
     const resolved = await resolveShare(c, token);
     if (resolved.error) return resolved.error;
@@ -1652,6 +1701,7 @@ app.get('/api/public/share/:token', async (c) => {
 });
 
 app.post('/api/public/share/:token/auth', smallRequestBodyLimit(), async (c) => {
+    c.header('Cache-Control', 'no-store');
     const token = c.req.param('token');
     const db = c.get('db');
 
@@ -1717,6 +1767,7 @@ async function loadSharedFile(c, token, fileId) {
 const requireShareUnlocked = (c, share, token) => !share.password || isShareUnlocked(c, token);
 
 async function handleShareFile(c, { countDownload }) {
+    c.header('Cache-Control', SHARE_REVALIDATE_CACHE_CONTROL);
     const token = c.req.param('token');
     const loaded = await loadSharedFile(c, token, c.req.param('fileId'));
     if (loaded.error) return loaded.error;
@@ -1728,18 +1779,23 @@ async function handleShareFile(c, { countDownload }) {
         // 只在“完整下载”（非 Range 续传）时扣减次数，避免视频拖动进度把次数用光
         const range = c.req.header('range');
         const fullDownload = c.req.method === 'GET' && (!range || /^bytes=0-/.test(range));
-        if (fullDownload) {
-            if (!(await shares.consumeShareDownload(db, token))) {
-                return c.text('下载次数已达上限', 403);
-            }
-            recordUsage(c, item.user_id, 'share_download', Number(file.size) || 0);
+        if (fullDownload && !(await shares.consumeShareDownload(db, token))) {
+            return c.text('下载次数已达上限', 403);
         }
-        return await sendFile(c, file, { userId: item.user_id });
+        const response = await sendFile(c, file, {
+            userId: item.user_id,
+            cacheControl: SHARE_REVALIDATE_CACHE_CONTROL
+        });
+        if (fullDownload && (response.ok || response.status === 304)) {
+            // 304 表示浏览器复用已缓存正文：仍计一次成功下载，但不重复计入传输字节。
+            recordUsage(c, item.user_id, 'share_download', response.status === 304 ? 0 : (Number(file.size) || 0));
+        }
+        return response;
     }
     return await sendFile(c, file, {
         inline: true,
         userId: item.user_id,
-        cacheControl: 'private, max-age=300',
+        cacheControl: SHARE_REVALIDATE_CACHE_CONTROL,
         safeSharePreview: true
     });
 }
@@ -1753,6 +1809,7 @@ app.get('/share/download/:token', (c) => handleShareFile(c, { countDownload: tru
 app.get('/share/download/:token/:fileId', (c) => handleShareFile(c, { countDownload: true }));
 
 app.get('/share/download-folder/:token', async (c) => {
+    c.header('Cache-Control', 'no-store');
     const token = c.req.param('token');
     const resolved = await resolveShare(c, token);
     if (resolved.error) return resolved.error;
@@ -1785,7 +1842,8 @@ app.get('/share/download-folder/:token', async (c) => {
         return new Response(zipStream, {
             headers: {
                 'Content-Type': 'application/zip',
-                'Content-Disposition': `attachment; filename*=UTF-8''${encodedName}`
+                'Content-Disposition': `attachment; filename*=UTF-8''${encodedName}`,
+                'Cache-Control': 'no-store'
             }
         });
     } catch (e) {
@@ -3716,7 +3774,7 @@ app.get('/api/search', async (c) => {
     if (q.length > 100) return c.json({ success: false, message: '搜索关键词过长' }, 400);
     return c.json(await data.searchItems(c.get('db'), q, c.get('user').id, userFolderOptions(c)));
 });
-// ---- 分享链接管理（同一项目可创建多条链接，各自独立密码/有效期/下载上限） ----
+// ---- 分享链接管理（每个文件仅一条；文件夹可多条链接） ----
 app.get('/api/shares', async (c) => c.json(await shares.listShares(c.get('db'), c.get('user').id)));
 
 app.post('/api/share/create', async (c) => {
@@ -3767,7 +3825,7 @@ app.post('/api/share/create', async (c) => {
             customExpiresAt,
             maxDownloads
         });
-        if (!res.success) return c.json(res, 400);
+        if (!res.success) return c.json(res, res.code === 'FILE_SHARE_EXISTS' ? 409 : 400);
         audit(c, 'share_create', { userId: c.get('user').id, target: `${itemType}:${itemId}`, detail: `token=${res.token}` });
         return c.json({ success: true, token: res.token, link: `/share/view/${itemType}/${res.token}`, expiresAt: res.expiresAt, maxDownloads: res.maxDownloads });
     } catch (e) {
