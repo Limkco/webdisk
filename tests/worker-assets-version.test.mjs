@@ -10,29 +10,61 @@ const context = { waitUntil() {}, passThroughOnException() {} };
 
 test('HTML page responses preserve request query and fingerprint local script/style assets', async () => {
     const requests = [];
+    const assetHtml = '<script src="/manager.js"></script><script src="/theme.js?mode=dark"></script>' +
+        '<link href="/manager.css">';
+    const assets = {
+        async fetch(request) {
+            requests.push(request);
+            return new Response(assetHtml, {
+                headers: {
+                    'Content-Type': 'text/html; charset=utf-8',
+                    'Cache-Control': 'public, max-age=10',
+                    ETag: '"origin-html-etag"',
+                    'Last-Modified': 'Mon, 01 Jan 2024 00:00:00 GMT',
+                    'Content-Length': String(new TextEncoder().encode(assetHtml).byteLength)
+                }
+            });
+        }
+    };
     const response = await worker.fetch(new Request('https://webdisk.example/login?source=preview'), {
         SESSION_SECRET: 'worker-tests-secret-123',
-        ASSETS: {
-            async fetch(request) {
-                requests.push(new URL(request.url));
-                return new Response(
-                    '<script src="/manager.js"></script><script src="/theme.js?mode=dark"></script>' +
-                    '<link href="/manager.css">',
-                    { headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'public, max-age=10' } }
-                );
-            }
-        }
+        ASSETS: assets
     }, context);
 
     assert.equal(response.status, 200);
     assert.equal(requests.length, 1);
-    assert.equal(requests[0].pathname, '/login');
-    assert.equal(requests[0].search, '?source=preview');
+    assert.equal(new URL(requests[0].url).pathname, '/login');
+    assert.equal(new URL(requests[0].url).search, '?source=preview');
     const html = await response.text();
     assert.match(html, /manager\.js\?v=worker-version-test/);
     assert.match(html, /theme\.js\?mode=dark&v=worker-version-test/);
     assert.match(html, /manager\.css\?v=worker-version-test/);
     assert.equal(response.headers.get('cache-control'), 'no-cache');
+    const transformedEtag = response.headers.get('etag');
+    assert.match(transformedEtag || '', /^W\/"html-[0-9a-f]{64}"$/);
+    assert.notEqual(transformedEtag, '"origin-html-etag"', '重写后的 HTML 不能沿用静态源文件 ETag');
+    assert.equal(response.headers.get('last-modified'), null, '源文件时间戳不能验证改写后的 HTML');
+    assert.equal(Number(response.headers.get('content-length')), new TextEncoder().encode(html).byteLength);
+
+    const cached = await worker.fetch(new Request('https://webdisk.example/login?source=preview', {
+        headers: { 'If-None-Match': transformedEtag }
+    }), { SESSION_SECRET: 'worker-tests-secret-123', ASSETS: assets }, context);
+    assert.equal(cached.status, 304);
+    assert.equal(cached.headers.get('etag'), transformedEtag);
+    assert.equal(cached.headers.get('content-length'), null);
+    assert.equal(requests.length, 2);
+    assert.equal(requests[1].headers.get('if-none-match'), null,
+        '底层 ASSETS 不应拿原始 HTML ETag 抢先返回 304');
+
+    globalThis.__ASSET_VERSION__ = 'worker-version-test-next';
+    const { default: nextWorker } = await import('../src/worker.js?worker-assets-version-next');
+    delete globalThis.__ASSET_VERSION__;
+    const refreshed = await nextWorker.fetch(new Request('https://webdisk.example/login?source=preview', {
+        headers: { 'If-None-Match': transformedEtag }
+    }), { SESSION_SECRET: 'worker-tests-secret-123', ASSETS: assets }, context);
+    assert.equal(refreshed.status, 200, '部署新资源指纹后不能把旧 HTML 误判为未修改');
+    assert.match(await refreshed.text(), /manager\.js\?v=worker-version-test-next/);
+    assert.notEqual(refreshed.headers.get('etag'), transformedEtag);
 });
 
 test('static assets get safe caching defaults and a failed HTML normalization falls back to ASSETS', async () => {

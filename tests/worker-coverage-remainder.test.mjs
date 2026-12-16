@@ -92,7 +92,7 @@ test('empty legacy share metadata exercises file response defaults and null expi
 
     const download = await app.anonymous('/share/download/empty-legacy-share');
     assert.equal(download.status, 200);
-    assert.equal(download.headers.get('etag'), 'W/"-0-0"');
+    assert.match(download.headers.get('etag') || '', /^W\/"[0-9a-f]{64}"$/);
     assert.equal(download.headers.get('content-disposition'), "attachment; filename*=UTF-8''download");
     assert.equal(await download.text(), '');
 });

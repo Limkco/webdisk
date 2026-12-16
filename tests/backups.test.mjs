@@ -71,6 +71,43 @@ test('encrypted backup contains user/config metadata, rejects wrong passphrases,
     }
 });
 
+test('restore normalizes legacy backups with duplicate file shares but keeps folder shares', async (t) => {
+    const app = await createTestApp();
+    t.after(() => app.d1.close());
+    const payload = await createBackupPayload(app.db, { config: {} });
+    const table = payload.tables.shares;
+    const columnIndex = new Map(table.columns.map((column, index) => [column, index]));
+    const now = Date.now();
+    const row = (token, itemType, itemId, expiresAt, createdAt) => {
+        const values = Array(table.columns.length).fill(null);
+        values[columnIndex.get('token')] = token;
+        values[columnIndex.get('item_type')] = itemType;
+        values[columnIndex.get('item_id')] = itemId;
+        values[columnIndex.get('user_id')] = app.accounts.tester.id;
+        values[columnIndex.get('expires_at')] = expiresAt;
+        values[columnIndex.get('download_count')] = 0;
+        values[columnIndex.get('view_count')] = 0;
+        values[columnIndex.get('created_at')] = createdAt;
+        return values;
+    };
+    table.rows.push(
+        row('legacy-file-expired', 'file', 'legacy-file-id', now - 1, now - 3000),
+        row('legacy-file-active-oldest', 'file', 'legacy-file-id', null, now - 2000),
+        row('legacy-file-active-newer', 'file', 'legacy-file-id', null, now - 1000),
+        row('legacy-folder-a', 'folder', '77', null, now - 2000),
+        row('legacy-folder-b', 'folder', '77', null, now - 1000)
+    );
+
+    await restoreDatabase(app.db, payload);
+
+    assert.deepEqual(await app.db.all(
+        `SELECT token FROM shares WHERE item_type = 'file' AND item_id = 'legacy-file-id' ORDER BY token`
+    ), [{ token: 'legacy-file-active-oldest' }]);
+    assert.equal((await app.db.get(
+        `SELECT COUNT(*) AS count FROM shares WHERE item_type = 'folder' AND item_id = '77'`
+    )).count, 2, 'file share cleanup must not affect multiple folder shares');
+});
+
 test('failed D1 replacement rolls back every table and removes staging tables', async (t) => {
     t.mock.method(console, 'error', () => {});
     const app = await createTestApp();

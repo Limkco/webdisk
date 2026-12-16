@@ -29,11 +29,12 @@ test('build 生成内容指纹、_headers 与产物清单，且版本号已注�
     assert.ok(existsSync(path.join(PUBLIC, '_headers')), '应生成 Pages 的 _headers');
 });
 
-test('_headers 给带指纹的静态资源长缓存，HTML 与 API 不缓存', () => {
+test('_headers 给带指纹的静态资源长缓存，HTML/API 不缓存并重验证分享页', () => {
     const headers = readFileSync(path.join(PUBLIC, '_headers'), 'utf8');
     assert.match(headers, /(^|\n)\/\n\s+Cache-Control: no-cache/, 'HTML 应 no-cache');
     assert.match(headers, /(^|\n)\/vendor\/\*\n\s+Cache-Control: public, max-age=31536000, immutable/);
     assert.match(headers, /(^|\n)\/api\/\*\n\s+Cache-Control: no-store/);
+    assert.match(headers, /(^|\n)\/share\/\*\n\s+Cache-Control: no-cache/, '分享页壳应允许存储但每次重验证');
 });
 
 test('改动前端文件会改变指纹（保证发版后 URL 变化）', () => {

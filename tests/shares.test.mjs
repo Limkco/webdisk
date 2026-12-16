@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { DEFAULT_USER_PERMISSIONS } from '../src/permissions.js';
 import { createTestApp, startFakeWebDAV } from './helpers/test-app.mjs';
 
-// 第一梯队 ④：分享增强（多条链接、子目录浏览、访问/下载统计、下载次数上限、密码）
+// 第一梯队 ④：分享增强（单文件唯一链接、文件夹多链接、子目录浏览、统计与下载上限）
 
 async function setup(t) {
     const webdav = await startFakeWebDAV();
@@ -33,59 +33,138 @@ const createShare = async (app, body) => {
     return res.json();
 };
 
-test('同一文件可以创建多条分享链接，各自独立统计与撤销', async (t) => {
-    const { app, fileId } = await setup(t);
+test('同一文件仅允许一条分享链接，撤销后可重建', async (t) => {
+    const { app, fileId, subId } = await setup(t);
     const id = fileId('root.txt');
 
-    const a = await createShare(app, { itemType: 'file', itemId: id, expiresIn: '24h' });
-    const b = await createShare(app, { itemType: 'file', itemId: id, expiresIn: '7d', maxDownloads: 1 });
-    assert.notEqual(a.token, b.token);
+    const share = await createShare(app, { itemType: 'file', itemId: id, expiresIn: '7d', maxDownloads: 1 });
+    const duplicate = await app.json('/api/share/create', {
+        itemType: 'file', itemId: id, expiresIn: '24h'
+    });
+    assert.equal(duplicate.status, 409);
+    assert.equal((await duplicate.json()).code, 'FILE_SHARE_EXISTS');
 
     const list = await (await app.request('/api/shares')).json();
-    assert.equal(list.length, 2);
-    const entryB = list.find(s => s.token === b.token);
-    assert.equal(entryB.maxDownloads, 1);
-    assert.equal(entryB.hasPassword, false);
-    assert.equal(entryB.expired, false);
-    assert.equal(entryB.link, `/share/view/file/${b.token}`);
+    assert.equal(list.length, 1);
+    const entry = list[0];
+    assert.equal(entry.token, share.token);
+    assert.equal(entry.maxDownloads, 1);
+    assert.equal(entry.hasPassword, false);
+    assert.equal(entry.expired, false);
+    assert.equal(entry.link, `/share/view/file/${share.token}`);
+
+    // 并发创建也必须由数据库唯一约束兜底，只能有一个请求成功。
+    const childId = fileId('child.txt');
+    const concurrent = await Promise.all([
+        app.json('/api/share/create', { itemType: 'file', itemId: childId }),
+        app.json('/api/share/create', { itemType: 'file', itemId: childId })
+    ]);
+    assert.deepEqual(concurrent.map(response => response.status).sort(), [200, 409]);
+    assert.equal(app.d1.query(
+        `SELECT COUNT(*) AS n FROM shares WHERE item_type = 'file' AND item_id = ? AND user_id = ?`,
+        [childId, app.accounts.tester.id]
+    )[0].n, 1);
 
     // 访问计数（后台异步写入，读取前先等待）
-    const firstView = await (await app.anonymous(`/api/public/share/${a.token}`)).json();
+    const firstView = await (await app.anonymous(`/api/public/share/${share.token}`)).json();
     assert.equal(firstView.type, 'file');
     assert.equal(firstView.name, 'root.txt');
     await app.settle();
-    assert.equal(app.d1.query(`SELECT view_count FROM shares WHERE token = ?`, [a.token])[0].view_count, 1);
-    await app.anonymous(`/api/public/share/${a.token}`);
+    assert.equal(app.d1.query(`SELECT view_count FROM shares WHERE token = ?`, [share.token])[0].view_count, 1);
+    await app.anonymous(`/api/public/share/${share.token}`);
     await app.settle();
-    const infoA2 = await (await app.anonymous(`/api/public/share/${a.token}`)).json();
-    assert.equal(infoA2.viewCount, 2);
-    assert.equal(infoA2.downloadCount, 0);
-    assert.equal(infoA2.remaining, null);
+    const infoAfterViews = await (await app.anonymous(`/api/public/share/${share.token}`)).json();
+    assert.equal(infoAfterViews.viewCount, 2);
+    assert.equal(infoAfterViews.downloadCount, 0);
 
-    // 下载计数 + 上限
-    const downloadB = await app.anonymous(`/share/download/${b.token}`);
-    assert.equal(downloadB.status, 200);
-    assert.equal(await downloadB.text(), 'root-file');
-    const limited = await app.anonymous(`/share/download/${b.token}`);
+    const download = await app.anonymous(`/share/download/${share.token}`);
+    assert.equal(download.status, 200);
+    assert.equal(await download.text(), 'root-file');
+    assert.equal(download.headers.get('cache-control'), 'private, no-cache, must-revalidate');
+    const downloadEtag = download.headers.get('etag');
+    assert.ok(downloadEtag);
+    const limited = await app.anonymous(`/share/download/${share.token}`, {
+        headers: { 'If-None-Match': downloadEtag }
+    });
     assert.equal(limited.status, 403);
     assert.match(await limited.text(), /上限/);
 
-    // 预览不扣次数
-    const preview = await app.anonymous(`/share/preview/${b.token}`);
+    const preview = await app.anonymous(`/share/preview/${share.token}`);
     assert.equal(preview.status, 200);
     assert.equal(preview.headers.get('content-disposition'), 'inline');
 
-    // 撤销单条链接，另一条仍然有效
-    const revoked = await app.json('/api/share/cancel', { token: a.token });
+    const revoked = await app.json('/api/share/cancel', { token: share.token });
     assert.deepEqual(await revoked.json(), { success: true, removed: 1 });
-    assert.equal((await app.anonymous(`/api/public/share/${a.token}`)).status, 404);
-    assert.equal((await app.anonymous(`/api/public/share/${b.token}`)).status, 200);
+    assert.equal((await app.anonymous(`/api/public/share/${share.token}`)).status, 404);
 
-    // 按项目撤销剩余链接
-    const revokedAll = await app.json('/api/share/cancel', { itemType: 'file', itemId: id });
-    assert.deepEqual(await revokedAll.json(), { success: true, removed: 1 });
+    const recreated = await createShare(app, { itemType: 'file', itemId: id });
+    assert.notEqual(recreated.token, share.token);
+    const revokeByItem = await app.json('/api/share/cancel', { itemType: 'file', itemId: id });
+    assert.deepEqual(await revokeByItem.json(), { success: true, removed: 1 });
+
+    // 约束只针对单文件；文件夹仍可按不同受众创建多条独立链接。
+    const folderShareA = await createShare(app, { itemType: 'folder', itemId: subId });
+    const folderShareB = await createShare(app, { itemType: 'folder', itemId: subId, expiresIn: '7d' });
+    assert.notEqual(folderShareA.token, folderShareB.token);
     assert.equal((await app.request('/api/shares')).status, 200);
-    assert.deepEqual(await (await app.request('/api/shares')).json(), []);
+});
+
+test('文件分享使用私有 ETag 重验证且始终读取最新版本', async (t) => {
+    const { app, fileId } = await setup(t);
+    const id = fileId('root.txt');
+    const share = await createShare(app, { itemType: 'file', itemId: id });
+
+    const original = await app.anonymous(`/share/download/${share.token}`);
+    assert.equal(await original.text(), 'root-file');
+    const oldEtag = original.headers.get('etag');
+    assert.ok(oldEtag);
+    assert.equal(original.headers.get('cache-control'), 'private, no-cache, must-revalidate');
+
+    const save = await app.save(id, 'latest-version-content');
+    assert.equal(save.status, 200, await save.clone().text());
+
+    // 缓存携带旧版本验证器时必须取回新内容，而不是复用旧正文。
+    const download = await app.anonymous(`/share/download/${share.token}`, {
+        headers: { 'If-None-Match': oldEtag }
+    });
+    assert.equal(download.status, 200);
+    assert.equal(await download.text(), 'latest-version-content');
+    const latestEtag = download.headers.get('etag');
+    assert.ok(latestEtag);
+    assert.notEqual(latestEtag, oldEtag);
+    assert.equal(download.headers.get('cache-control'), 'private, no-cache, must-revalidate');
+
+    const preview = await app.anonymous(`/share/preview/${share.token}`, {
+        headers: { 'If-None-Match': oldEtag }
+    });
+    assert.equal(preview.status, 200);
+    assert.equal(await preview.text(), 'latest-version-content');
+    assert.equal(preview.headers.get('cache-control'), 'private, no-cache, must-revalidate');
+
+    const revalidated = await app.anonymous(`/share/preview/${share.token}`, {
+        headers: { 'If-None-Match': latestEtag }
+    });
+    assert.equal(revalidated.status, 304);
+    assert.equal(revalidated.headers.get('cache-control'), 'private, no-cache, must-revalidate');
+
+    const cachedDownload = await app.anonymous(`/share/download/${share.token}`, {
+        headers: { 'If-None-Match': latestEtag }
+    });
+    assert.equal(cachedDownload.status, 304);
+    await app.settle();
+    assert.equal(app.d1.query('SELECT download_count FROM shares WHERE token = ?', [share.token])[0].download_count, 3,
+        '重验证仍计为一次成功下载');
+    const metrics = await (await app.request('/api/user/metrics?days=1')).json();
+    assert.equal(metrics.series[0].shareDownload, 3);
+
+    const metadata = await app.anonymous(`/api/public/share/${share.token}`);
+    assert.equal(metadata.headers.get('cache-control'), 'private, no-cache, must-revalidate');
+    assert.equal((await metadata.json()).size, 'latest-version-content'.length);
+
+    const direct = await app.anonymous(`/share/view/file/${share.token}`);
+    assert.equal(await direct.text(), 'latest-version-content');
+    assert.equal(direct.headers.get('cache-control'), 'private, no-cache, must-revalidate');
+    assert.equal(direct.headers.get('etag'), latestEtag);
 });
 
 test('撤销存储源读取权限后，已有公开分享链接也停止提供文件', async (t) => {
@@ -124,7 +203,8 @@ test('过期链接、已删除内容、加密目录都不可访问', async (t) =
     const bad = await app.json('/api/share/create', { itemType: 'file', itemId: id, expiresIn: 'custom', customExpiresAt: Date.now() - 1 });
     assert.equal(bad.status, 400);
 
-    // 永久有效
+    // 过期分享记录仍需先撤销，之后才能为同一文件重建链接。
+    await app.json('/api/share/cancel', { token: share.token });
     const never = await createShare(app, { itemType: 'file', itemId: id, expiresIn: '0' });
     assert.equal(never.expiresAt, null);
 
@@ -163,6 +243,7 @@ test('密码保护：未解锁只返回名称，解锁后凭签名 Cookie 访问
         body: JSON.stringify({ password: 'pw123' })
     });
     assert.equal(ok.status, 200);
+    assert.equal(ok.headers.get('cache-control'), 'no-store', '密码认证响应不应进入缓存');
     const cookie = (ok.headers.get('set-cookie') || '').split(';')[0];
     assert.match(cookie, /^share_auth_/);
 
@@ -211,6 +292,7 @@ test('文件夹分享：子目录浏览、面包屑、范围校验与打包下�
     const zip = await app.anonymous(`/share/download-folder/${share.token}?folder=${innerId}`);
     assert.equal(zip.status, 200);
     assert.equal(zip.headers.get('content-type'), 'application/zip');
+    assert.equal(zip.headers.get('cache-control'), 'no-store', '动态 ZIP 未实现验证器，仍不缓存');
     const bytes = Buffer.from(await zip.arrayBuffer());
     assert.equal(bytes.readUInt32LE(0), 0x04034b50);
     assert.ok(bytes.includes(Buffer.from('deep.txt')));
@@ -271,6 +353,7 @@ test('纯文本文件分享链接直接返回原文（便于订阅客户端等�
     const image = await createShare(app, { itemType: 'file', itemId: fileId('pic.png') });
     const imageRes = await app.anonymous(`/share/view/file/${image.token}`);
     assert.match(imageRes.headers.get('content-type') || '', /text\/html/);
+    assert.equal(imageRes.headers.get('cache-control'), 'no-cache', '静态分享页壳可存储，但每次须重验证');
 
     // 文本类型也强制 text/plain，避免分享的 .html 在本站执行脚本
     const html = await createShare(app, { itemType: 'file', itemId: fileId('page.html') });
@@ -278,7 +361,8 @@ test('纯文本文件分享链接直接返回原文（便于订阅客户端等�
     assert.match(htmlRes.headers.get('content-type') || '', /^text\/plain/);
     assert.equal(await htmlRes.text(), '<script>alert(1)</script>');
 
-    // 带密码的链接：未解锁时显示解锁页，解锁后直出原文
+    // 带密码的链接：先撤销当前文件链接，再创建密码保护链接。
+    await app.json('/api/share/cancel', { token: share.token });
     const locked = await createShare(app, { itemType: 'file', itemId: fileId('root.txt'), password: 'pw123' });
     const lockedRes = await app.anonymous(`/share/view/file/${locked.token}`);
     assert.match(lockedRes.headers.get('content-type') || '', /text\/html/);

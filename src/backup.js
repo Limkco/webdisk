@@ -250,6 +250,25 @@ export async function restoreDatabase(db, payload) {
             if (insertStatements.length) await db.runBatch(insertStatements);
         }
 
+        // Older backups may predate the one-link-per-file constraint. Normalize their staging
+        // rows before replacing live tables so legacy archives remain restorable after v13.
+        const stagedShares = `backup_stage_${stageSuffix}_shares`;
+        await db.run(`
+            DELETE FROM ${stagedShares}
+            WHERE token IN (
+                SELECT token FROM (
+                    SELECT token,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY user_id, item_id
+                               ORDER BY CASE WHEN expires_at IS NULL OR expires_at = 0 OR expires_at > ? THEN 0 ELSE 1 END,
+                                        created_at ASC, token ASC
+                           ) AS duplicate_rank
+                    FROM ${stagedShares}
+                    WHERE item_type = 'file'
+                ) ranked
+                WHERE duplicate_rank > 1
+            )`, [Date.now()]);
+
         // D1 batch 在单次 batch 内事务化提交；先完整写入 staging，再原子替换业务表。
         const replacement = [{ sql: 'DELETE FROM auth_tokens' }];
         for (const table of [...BACKUP_TABLES].reverse()) replacement.push({ sql: `DELETE FROM ${table}` });

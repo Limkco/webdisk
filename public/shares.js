@@ -1,4 +1,4 @@
-// public/shares.js - 分享链接管理（同一项目可有多条链接，独立统计与撤销）
+// public/shares.js - 分享链接管理（文件单链接、文件夹多链接，独立统计与撤销）
 
 // 点击链接输入框时全选：事件委托代替内联 onclick（配合 CSP script-src 'self'）
 document.addEventListener('click', (e) => {

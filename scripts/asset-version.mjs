@@ -69,12 +69,13 @@ const headers = `# 由 scripts/asset-version.mjs 生成，请勿手改（npm run
 /*.css
   Cache-Control: public, max-age=31536000, immutable
 
-# 接口与分享内容由 worker 自己控制缓存头
+# API 默认不缓存；worker 可针对安全的公开分享接口覆盖为私有重验证缓存
 /api/*
   Cache-Control: no-store
 
+# 分享页壳每次重验证；文件正文由 worker 通过私有 ETag 单独控制
 /share/*
-  Cache-Control: no-store
+  Cache-Control: no-cache
 `;
 
 writeFileSync(path.join(PUBLIC, '_headers'), headers);

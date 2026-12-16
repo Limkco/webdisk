@@ -45,7 +45,7 @@ test('file delivery uses upstream MIME when metadata is absent and handles HEAD,
         assert.equal(downloaded.status, 200, 'a missing/zero adapter status falls back to 200');
         assert.equal(downloaded.headers.get('content-type'), 'application/x-upstream');
         assert.equal(downloaded.headers.get('content-disposition'), "attachment; filename*=UTF-8''unknown.bin");
-        assert.equal(downloaded.headers.get('etag'), 'W/"no-mime-0-0"');
+        assert.match(downloaded.headers.get('etag') || '', /^W\/"[0-9a-f]{64}"$/);
         assert.equal(downloaded.headers.get('accept-ranges'), 'bytes');
         assert.equal(await downloaded.text(), 'upstream bytes');
         assert.equal(calls[0].userId, app.accounts.tester.id);
@@ -53,7 +53,12 @@ test('file delivery uses upstream MIME when metadata is absent and handles HEAD,
         const countBeforeConditional = calls.length;
         const conditional = await app.request('/download/proxy/no-mime', { headers: { 'If-None-Match': '*' } });
         assert.equal(conditional.status, 304);
-        assert.equal(calls.length, countBeforeConditional, 'a matching validator avoids storage I/O');
+        const strongEquivalent = downloaded.headers.get('etag').replace(/^W\//, '');
+        const weakComparison = await app.request('/download/proxy/no-mime', {
+            headers: { 'If-None-Match': ` ${strongEquivalent} ` }
+        });
+        assert.equal(weakComparison.status, 304, 'GET If-None-Match uses weak comparison for a weak ETag');
+        assert.equal(calls.length, countBeforeConditional, 'matching validators avoid storage I/O');
 
         const head = await app.request('/download/proxy/no-mime', { method: 'HEAD' });
         assert.equal(head.status, 200);

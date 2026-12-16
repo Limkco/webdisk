@@ -8,14 +8,23 @@ async function setup(t) {
     t.after(() => remote.server.close());
     const app = await createTestApp({ config: { storageMode: 'webdav', webdav: { endpoint: remote.endpoint } } });
     t.after(() => app.d1.close());
-    const uploaded = await app.upload([{ name: 'shared.txt', content: 'shared body' }]);
+    const uploaded = await app.upload([
+        { name: 'shared.txt', content: 'shared body' },
+        { name: 'protected.txt', content: 'protected body' }
+    ]);
     assert.equal(uploaded.status, 200);
     const file = await app.db.get('SELECT CAST(message_id AS TEXT) AS message_id FROM files WHERE fileName = ?', ['shared.txt']);
+    const protectedFile = await app.db.get('SELECT CAST(message_id AS TEXT) AS message_id FROM files WHERE fileName = ?', ['protected.txt']);
     const folderResponse = await app.json('/api/folder/create', {
         name: 'shared-folder', parentId: app.encryptId(app.accounts.tester.rootId)
     });
     assert.equal(folderResponse.status, 200);
-    return { app, fileId: file.message_id, folderId: (await folderResponse.json()).folder.id };
+    return {
+        app,
+        fileId: file.message_id,
+        protectedFileId: protectedFile.message_id,
+        folderId: (await folderResponse.json()).folder.id
+    };
 }
 
 async function createShare(app, body) {
@@ -31,7 +40,7 @@ async function auth(app, token, body = '{}') {
 }
 
 test('share routes reject mismatched object IDs, wrong share types, and owners without read permission', async t => {
-    const { app, fileId, folderId } = await setup(t);
+    const { app, fileId, protectedFileId, folderId } = await setup(t);
     const fileShare = await createShare(app, { itemType: 'file', itemId: fileId });
     const folderShare = await createShare(app, { itemType: 'folder', itemId: folderId });
 
@@ -50,7 +59,7 @@ test('share routes reject mismatched object IDs, wrong share types, and owners w
     assert.equal(noPassword.status, 400);
     assert.equal((await noPassword.json()).message, '该分享无需密码');
 
-    const protectedShare = await createShare(app, { itemType: 'file', itemId: fileId, password: 'secret' });
+    const protectedShare = await createShare(app, { itemType: 'file', itemId: protectedFileId, password: 'secret' });
     await app.db.run('UPDATE users SET is_admin = 0, permissions = ? WHERE id = ?', [
         JSON.stringify({ ...DEFAULT_USER_PERMISSIONS, storageManage: true, storageRead: false }),
         app.accounts.tester.id

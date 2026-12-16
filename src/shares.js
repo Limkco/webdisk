@@ -1,4 +1,4 @@
-// 分享链接（多条链接、独立密码/过期时间/下载次数上限、访问与下载统计）
+// 分享链接（每个文件最多一条；文件夹可多条；支持独立密码/过期时间/下载次数上限与统计）
 // 旧实现把 share_token 直接写在 files/folders 行上，一个项目只能有一条链接，
 // 且无法统计访问与下载。这里改为独立的 shares 表。
 
@@ -62,11 +62,19 @@ export async function createShare(db, { itemType, itemId, userId, password = nul
     const hashedPassword = password ? await bcrypt.hash(String(password), 10) : null;
     const token = randomToken();
 
-    await db.run(
+    const inserted = await db.run(
         `INSERT INTO shares (token, item_type, item_id, user_id, password, expires_at, max_downloads, download_count, view_count, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?)
+         ON CONFLICT(user_id, item_id) WHERE item_type = 'file' DO NOTHING`,
         [token, itemType, String(id), userId, hashedPassword, expiresAt, limit, Date.now()]
     );
+    if (itemType === 'file' && Number(inserted?.meta?.changes) === 0) {
+        return {
+            success: false,
+            code: 'FILE_SHARE_EXISTS',
+            message: '该文件已有分享链接，请先撤销现有链接后再创建'
+        };
+    }
     return { success: true, token, expiresAt, maxDownloads: limit };
 }
 

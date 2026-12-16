@@ -226,7 +226,10 @@ CF_PAGES_URL=https://你的项目.pages.dev npm run bind
 | --- | --- | --- |
 | `/`、`*.html` | `no-cache` | 页面必须回源，才能拿到新的版本号 |
 | `/vendor/*`、`*.js`、`*.css` | `public, max-age=31536000, immutable` | URL 带指纹，内容变了 URL 就变 |
-| `/api/*`、`/share/*` | `no-store` | 由 worker 自行控制 |
+| `/api/*` | `no-store` | API 默认禁用缓存；公开分享元数据由 worker 设为私有重验证 |
+| `/share/*` | `no-cache` | 分享页壳须重验证；文件正文由 worker 用私有 ETag 控制 |
+
+分享文件正文使用 `private, no-cache, must-revalidate` 和 ETag：浏览器可以保留私有副本，但每次复用前都会向 worker 验证；文件更新后返回新正文，未变化则返回 `304`。密码认证响应与动态 ZIP 仍使用 `no-store`。
 
 副作用是好的：发版后用户只要刷新一次 HTML，就会自动拿到全新的 JS/CSS，不会出现新旧混用。
 
@@ -280,7 +283,7 @@ UPDATE folders SET password = NULL WHERE id = 文件夹ID
 * 在线预览：代码高亮（highlight.js）、Markdown（marked + DOMPurify）、图片、音视频、PDF；文本编辑器支持 `Ctrl+S` 保存并保留历史版本。
 
 **分享**
-* 同一文件 / 文件夹可创建多条分享链接，每条可单独设置密码、有效期、下载次数上限，并生成二维码。
+* 同一文件仅能创建一条分享链接（撤销后可重新创建）；文件夹可创建多条链接。链接可单独设置密码、有效期、下载次数上限，并生成二维码。
 * 公开分享页支持文件夹浏览、预览与打包下载；管理入口：`/shares`。
 * 纯文本文件（`text/*`）的分享链接 `/share/view/file/<token>` 直接返回原文（`text/plain`），可直接当作订阅链接拉取；带密码的链接需先在页面上解锁。
 
