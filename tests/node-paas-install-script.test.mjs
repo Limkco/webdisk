@@ -241,7 +241,7 @@ test('rootless PaaS installer updates existing source from main and preserves da
     ].join('\n') + '\n');
 
     const baseEnv = { ...process.env };
-    for (const name of ['HOST', 'PORT', 'INSTALL_DIR', 'NODE_DATA_DIR', 'NODE_DB_PATH', 'NODE_STORAGE_ROOT', 'NODE_ASSETS_DIR', 'NODE_INSTALL_ROOT']) {
+    for (const name of ['HOST', 'PORT', 'INSTALL_DIR', 'NODE_DATA_DIR', 'NODE_DB_PATH', 'NODE_STORAGE_ROOT', 'NODE_ASSETS_DIR', 'NODE_INSTALL_ROOT', 'INSTALL_OVERWRITE']) {
         delete baseEnv[name];
     }
     const installation = spawnSync('bash', [fixtureInstaller], {
@@ -251,6 +251,7 @@ test('rootless PaaS installer updates existing source from main and preserves da
             HOME: homeDirectory,
             PATH: `${fakeBin}:${process.env.PATH}`,
             INSTALL_DIR: installDirectory,
+            INSTALL_OVERWRITE: 'true',
             FAKE_SOURCE_ARCHIVE: archivePath,
             REAL_TAR: realTar.stdout.trim()
         }
@@ -269,6 +270,14 @@ test('rootless PaaS installer updates existing source from main and preserves da
     ]) {
         assert.ok(installation.stdout.includes(`覆盖：${replacedPath}`), `更新日志应列出被覆盖文件：${replacedPath}`);
     }
+    for (const installedPath of [
+        join(installDirectory, 'public', 'updated.css'),
+        join(assetsDirectory, 'updated.css')
+    ]) {
+        assert.ok(installation.stdout.includes(`安装：${installedPath}`), `更新日志应列出新增文件：${installedPath}`);
+    }
+    assert.match(installation.stdout, /已通过 INSTALL_OVERWRITE=true 明确确认/);
+    assert.match(installation.stdout, /完整文件安装\/覆盖计划/);
     for (const preservedOrNewPath of [
         join(installDirectory, '.gitignore'),
         join(installDirectory, 'custom-user-file.txt'),
@@ -346,7 +355,7 @@ test('rootless PaaS installer defaults to the current directory for both app and
     await makeExecutable(join(fakeBin, 'curl'), '#!/bin/sh\nexit 99\n');
 
     const baseEnv = { ...process.env };
-    for (const name of ['HOST', 'PORT', 'INSTALL_DIR', 'NODE_DATA_DIR', 'DATA_DIR', 'NODE_DB_PATH', 'NODE_STORAGE_ROOT', 'NODE_ASSETS_DIR', 'NODE_INSTALL_ROOT', 'INSTALL_DIR_ALLOW_NONEMPTY']) {
+    for (const name of ['HOST', 'PORT', 'INSTALL_DIR', 'NODE_DATA_DIR', 'DATA_DIR', 'NODE_DB_PATH', 'NODE_STORAGE_ROOT', 'NODE_ASSETS_DIR', 'NODE_INSTALL_ROOT', 'INSTALL_DIR_ALLOW_NONEMPTY', 'INSTALL_OVERWRITE']) {
         delete baseEnv[name];
     }
     const installEnv = {
@@ -386,9 +395,41 @@ test('rootless PaaS installer defaults to the current directory for both app and
         env: { ...installEnv, PWD: conflictingDirectory }
     });
     assert.notEqual(conflict.status, 0, conflict.stdout);
-    assert.match(conflict.stderr, /已有同名文件/);
+    assert.ok(conflict.stdout.includes(`覆盖：${join(conflictingDirectory, 'package.json')}`), conflict.stdout);
+    assert.ok(conflict.stdout.includes(`安装：${join(conflictingDirectory, 'src', 'node', 'server.js')}`), conflict.stdout);
+    assert.match(conflict.stderr, /当前没有交互终端/);
+    assert.match(conflict.stderr, /INSTALL_OVERWRITE=true/);
     assert.equal(await readFile(join(conflictingDirectory, 'package.json'), 'utf8'), 'keep this package\n');
     await assert.rejects(readFile(join(conflictingDirectory, 'start-webdisk.sh')));
+
+    const scriptCommand = spawnSync('bash', ['-c', 'command -v script'], { encoding: 'utf8' });
+    let confirmed;
+    let confirmedInteractively = false;
+    if (scriptCommand.status === 0) {
+        const quotedInstaller = `'${fixtureInstaller.replaceAll("'", "'\\''")}'`;
+        confirmed = spawnSync(scriptCommand.stdout.trim(), ['-q', '-e', '-c', `bash ${quotedInstaller}`, '/dev/null'], {
+            encoding: 'utf8',
+            input: 'yes\n',
+            cwd: conflictingDirectory,
+            env: { ...installEnv, PWD: conflictingDirectory }
+        });
+        confirmedInteractively = true;
+    } else {
+        confirmed = spawnSync('bash', [fixtureInstaller], {
+            encoding: 'utf8',
+            cwd: conflictingDirectory,
+            env: { ...installEnv, PWD: conflictingDirectory, INSTALL_OVERWRITE: 'true' }
+        });
+    }
+    assert.equal(confirmed.status, 0, confirmed.stderr || confirmed.stdout);
+    if (confirmedInteractively) {
+        assert.match(confirmed.stdout, /已在终端输入 yes/);
+    } else {
+        assert.match(confirmed.stdout, /已通过 INSTALL_OVERWRITE=true 明确确认/);
+    }
+    assert.equal(await readFile(join(conflictingDirectory, 'package.json'), 'utf8'), '{"name":"webdisk-test-fixture"}\n');
+    assert.equal(await readFile(join(conflictingDirectory, 'src', 'node', 'server.js'), 'utf8'), '// fixture\n');
+    assert.ok((await stat(join(conflictingDirectory, 'start-webdisk.sh'))).isFile());
 });
 
 test('rootless PaaS Node fallback only extracts runtime and npm and reports quota failures', async t => {
@@ -505,7 +546,7 @@ test('rootless PaaS Node fallback only extracts runtime and npm and reports quot
     ].join('\n') + '\n');
 
     const baseEnv = { ...process.env };
-    for (const name of ['HOST', 'PORT', 'INSTALL_DIR', 'NODE_DATA_DIR', 'DATA_DIR', 'NODE_DB_PATH', 'NODE_STORAGE_ROOT', 'NODE_ASSETS_DIR', 'NODE_INSTALL_ROOT', 'INSTALL_DIR_ALLOW_NONEMPTY']) {
+    for (const name of ['HOST', 'PORT', 'INSTALL_DIR', 'NODE_DATA_DIR', 'DATA_DIR', 'NODE_DB_PATH', 'NODE_STORAGE_ROOT', 'NODE_ASSETS_DIR', 'NODE_INSTALL_ROOT', 'INSTALL_DIR_ALLOW_NONEMPTY', 'INSTALL_OVERWRITE']) {
         delete baseEnv[name];
     }
     const commonEnv = {
@@ -513,6 +554,7 @@ test('rootless PaaS Node fallback only extracts runtime and npm and reports quot
         HOME: homeDirectory,
         PATH: `${fakeBin}:${process.env.PATH}`,
         PWD: homeDirectory,
+        INSTALL_OVERWRITE: 'true',
         REAL_TAR: realTar.stdout.trim(),
         FAKE_NODE_ARCHIVE_NAME: archiveName,
         FAKE_NODE_ARCHIVE_PATH: archivePath,
@@ -581,7 +623,7 @@ test('rootless PaaS installer explains how to proceed when Node is too old and x
     await writeFile(join(sourceDirectory, 'public', 'index.html'), '<h1>fixture</h1>\n');
     await writeFile(fixtureInstaller, await readFile(installerPath, 'utf8'));
 
-    for (const commandName of ['bash', 'mktemp', 'rm', 'realpath', 'dirname', 'tar', 'curl', 'sha256sum', 'awk']) {
+    for (const commandName of ['bash', 'mktemp', 'rm', 'realpath', 'dirname', 'find', 'tar', 'curl', 'sha256sum', 'awk']) {
         const located = spawnSync('bash', ['-c', `command -v ${commandName}`], { encoding: 'utf8' });
         assert.equal(located.status, 0, `host is missing required test command ${commandName}`);
         await symlink(located.stdout.trim(), join(fakeBin, commandName));
