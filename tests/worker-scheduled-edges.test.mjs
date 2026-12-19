@@ -19,7 +19,7 @@ async function runScheduled(app, t) {
         waitUntil(promise) { tasks.push(Promise.resolve(promise)); }
     });
     await Promise.all(tasks);
-    assert.equal(tasks.length, 4, 'Cron now also schedules the automatic-backup check');
+    assert.equal(tasks.length, 5, 'Cron schedules automatic-backup and WebDAV save-recovery work');
     return errors;
 }
 

@@ -296,6 +296,7 @@
                             ${s.id === defaultId || !s.enabled ? '' : `<button class="btn btn-sm" data-storage-default="${esc(s.id)}">设为默认</button>`}
                             <button class="btn btn-sm" data-storage-edit="${esc(s.id)}">编辑</button>
                             <button class="btn btn-sm" data-storage-test="${esc(s.id)}">测试</button>
+                            <button class="btn btn-sm" data-storage-verify="${esc(s.id)}">验证保存协议</button>
                             <button class="btn btn-sm" data-storage-toggle="${esc(s.id)}" data-enabled="${s.enabled ? '0' : '1'}">${s.enabled ? '停用' : '启用'}</button>
                             <button class="btn btn-sm danger-btn" data-storage-delete="${esc(s.id)}">删除</button>
                         </div>
@@ -589,6 +590,50 @@
         }
     }
 
+    async function verifyStorageSaveProtocol(id) {
+        const source = storageSources.find(item => item.id === id);
+        if (!source) return showMsg('存储源不存在，请刷新后重试。', 'error');
+        const telegram = source.type === 'telegram';
+        const warning = telegram
+            ? '这会向 Telegram 会话发送一条很小的临时测试消息，验证上传、读回与按消息 ID 删除；Telegram 不支持条件写入。如果上传响应丢失，消息 caption 会包含操作 ID，但 Bot API 无法自动搜索或清理该消息。'
+            : '这会在真实存储中创建一个使用唯一随机键的临时对象，测试条件创建、读回校验与删除。仅在内容仍与本次探测数据完全匹配时才会清理；无法安全确认的对象会保留并显示操作 ID / 对象键。';
+        if (!confirm(`${warning}\n\n继续验证「${source.name}」的保存协议吗？`)) return;
+
+        const resultBox = document.getElementById('storageProtocolTestResult');
+        if (resultBox) {
+            resultBox.style.color = '#555';
+            resultBox.textContent = `正在验证「${source.name}」… 请保持页面打开。`;
+        }
+        try {
+            const res = await axios.post('/api/admin/storage-test', { id, verifySaveProtocol: true });
+            const protocol = res.data.saveProtocol || {};
+            const label = (step) => step?.status === 'passed' || step?.status === 'unsupported'
+                ? `${step.status}${step.detail ? `：${step.detail}` : ''}`
+                : `${step?.status || 'unknown'}${step?.detail ? `：${step.detail}` : ''}`;
+            const lines = [
+                `连接：${res.data.message || '已连接'}（${res.data.latencyMs ?? '—'} ms）`,
+                `操作 ID：${protocol.operationId || '—'}`,
+                `条件写入：${label(protocol.conditionalWrite)}`,
+                `读回校验：${label(protocol.readBack)}`,
+                `删除 / 清理：${label(protocol.cleanup || protocol.delete)}`
+            ];
+            if (protocol.objectKey) lines.push(`临时对象键：${protocol.objectKey}`);
+            if (protocol.warning) lines.push(`提示：${protocol.warning}`);
+            if (resultBox) {
+                resultBox.style.color = protocol.passed ? '#26713a' : '#9a3412';
+                resultBox.textContent = lines.join('\n');
+            }
+            showMsg(protocol.passed ? '保存协议探测完成。' : '保存协议探测未完全通过，请检查详细结果。', protocol.passed ? 'success' : 'error');
+        } catch (e) {
+            const message = e.response?.data?.message || e.message;
+            if (resultBox) {
+                resultBox.style.color = '#dc3545';
+                resultBox.textContent = `协议验证失败：${message}`;
+            }
+            showMsg('协议验证失败: ' + message, 'error');
+        }
+    }
+
     function forceStorageWarning(operation, counts, sourceName = '该存储源') {
         const summary = sourceContentSummary(counts);
         if (operation === 'disable') {
@@ -694,13 +739,14 @@
     // 点击源列表里的操作按钮（表格是动态渲染的，用委托）
     document.addEventListener('click', (e) => {
         const target = e.target instanceof Element
-            ? e.target.closest('[data-storage-default],[data-storage-toggle],[data-storage-delete],[data-storage-edit],[data-storage-test],[data-mount-rename]')
+            ? e.target.closest('[data-storage-default],[data-storage-toggle],[data-storage-delete],[data-storage-edit],[data-storage-test],[data-storage-verify],[data-mount-rename]')
             : null;
         if (!target) return;
         if (target.dataset.mountRename) return renameMountedFolder(target.dataset.mountRename, target.dataset.mountName);
         if (target.dataset.storageDefault) return setDefaultStorageSource(target.dataset.storageDefault);
         if (target.dataset.storageEdit) return editStorageSource(target.dataset.storageEdit);
         if (target.dataset.storageTest) return testStorageSource(target.dataset.storageTest);
+        if (target.dataset.storageVerify) return verifyStorageSaveProtocol(target.dataset.storageVerify);
         if (target.dataset.storageToggle) return toggleStorageSource(target.dataset.storageToggle, target.dataset.enabled === '1');
         if (target.dataset.storageDelete) return deleteStorageSource(target.dataset.storageDelete);
     });
@@ -905,6 +951,61 @@
                 </tr>`).join('');
         } catch (e) {
             tbody.innerHTML = `<tr><td colspan="6" style="color:#dc3545;">加载失败: ${esc(e.response?.data?.message || e.message)}</td></tr>`;
+        }
+    }
+
+    const FILE_SAVE_STATE_LABELS = {
+        preparing: '准备中', uploading: '上传中', staged: '校验中', archiving: '归档中',
+        archived: '替换前已归档', replacing: '替换中', replaced: '提交索引中',
+        rollback_pending: '恢复待重试', uncertain: '不确定（需人工核查）'
+    };
+
+    async function loadFileSaveOperations() {
+        const tbody = document.querySelector('#fileSaveOperationsTable tbody');
+        const summary = document.getElementById('fileSaveOperationSummary');
+        if (!tbody || !summary) return;
+        tbody.innerHTML = '<tr><td colspan="6" style="color:#999;">正在加载…</td></tr>';
+        try {
+            const res = await axios.get('/api/admin/file-save-operations?limit=100');
+            const operations = res.data.operations || [];
+            summary.textContent = operations.length
+                ? `当前显示 ${operations.length} 项；${res.data.uncertainRetention || ''}`
+                : '暂无待恢复或待核查的保存操作。';
+            if (!operations.length) {
+                tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:#999;">暂无记录</td></tr>';
+                return;
+            }
+            tbody.innerHTML = operations.map(operation => {
+                const time = operation.updatedAt ? new Date(operation.updatedAt).toLocaleString() : '—';
+                const source = `${storageTypeLabel(operation.storageType)}${operation.storageId ? ` · ${operation.storageId}` : ''}`;
+                const state = FILE_SAVE_STATE_LABELS[operation.state] || operation.state;
+                const error = operation.lastError || '—';
+                const action = operation.canAcknowledge
+                    ? `<button type="button" class="btn btn-sm warning-btn" data-action="acknowledgeUncertainSaveOperation" data-arg="${esc(operation.operationId)}">标记已核查</button><small style="display:block;color:#856404;margin-top:4px;">仅关闭追踪，不会删除远端消息</small>`
+                    : (operation.leaseUntil > Date.now() ? `<small>租约到期：${new Date(operation.leaseUntil).toLocaleString()}</small>` : '自动恢复将重试');
+                return `<tr>
+                    <td style="min-width:130px;">${esc(time)}</td>
+                    <td style="min-width:160px;"><b>${esc(operation.username)}</b><br>${esc(operation.fileName)}<br><small>文件记录 ${esc(operation.messageId)}</small></td>
+                    <td>${esc(source)}</td>
+                    <td style="color:${operation.state === 'uncertain' ? '#b45309' : '#dc3545'};">${esc(state)}</td>
+                    <td style="min-width:210px;"><code>${esc(operation.operationId)}</code></td>
+                    <td style="min-width:220px;max-width:360px;word-break:break-word;">${esc(error)}<br>${action}</td>
+                </tr>`;
+            }).join('');
+        } catch (e) {
+            summary.textContent = '读取失败';
+            tbody.innerHTML = `<tr><td colspan="6" style="color:#dc3545;">加载失败：${esc(e.response?.data?.message || e.message)}</td></tr>`;
+        }
+    }
+
+    async function acknowledgeUncertainSaveOperation(operationId) {
+        if (!confirm(`确认已人工检查 Telegram 中的操作 ID ${operationId}？系统不会自动删除任何可能的远端孤立消息；标记后 30 天清理该日志。`)) return;
+        try {
+            await axios.post(`/api/admin/file-save-operations/${encodeURIComponent(operationId)}/acknowledge`, { confirm: true });
+            showMsg('已标记人工核查完成；远端消息未被删除。');
+            await loadFileSaveOperations();
+        } catch (e) {
+            showMsg('标记失败：' + (e.response?.data?.message || e.message), 'error');
         }
     }
 

@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { createTestApp, startFakeWebDAV, FileCtor } from './helpers/test-app.mjs';
 import { getSingleSourceUsage } from '../src/data.js';
 import Database from '../src/database.js';
+import { WebDAVStorage } from '../src/storage/webdav.js';
 
 async function setup(t) {
     const webdav = await startFakeWebDAV();
@@ -151,7 +152,7 @@ test('普通用户可加密全局挂载根目录和远端子目录，且只影�
     assert.equal(aliceRoot.status, 200, 'Bob 加密自己的全局挂载别名，不应影响 Alice 的访问');
 });
 
-test('挂载 WebDAV 在线保存检测到成功响应但内容被截断时恢复原对象并保留版本', async t => {
+test('挂载 WebDAV 在线保存检测到暂存内容截断时不覆盖原对象', async t => {
     const { app, webdav, requestAs, jsonAs, mount } = await setup(t);
     const listing = await requestAs('admin', folderUrl(app, mount.id));
     assert.equal(listing.status, 200, await listing.clone().text());
@@ -171,19 +172,49 @@ test('挂载 WebDAV 在线保存检测到成功响应但内容被截断时恢复
     assert.equal(current.file_id, 'seed.txt');
     assert.equal(current.size, 4);
     const version = await app.db.get('SELECT file_id, size FROM file_versions WHERE message_id = ?', [seed.message_id]);
-    assert.ok(version, '覆盖前必须先登记可恢复的版本');
-    assert.equal(version.size, 4);
-    assert.equal(webdav.objects.get(`/${version.file_id}`).toString(), 'seed');
+    assert.equal(version, null, '截断发生在暂存对象校验阶段，尚未覆盖远端原件，因此不应产生伪造的历史版本');
 });
 
-test('挂载 WebDAV PUT 返回错误时仍从已归档副本恢复原对象', async t => {
+test('没有可归档原件时 MOVE 使用 no-overwrite，并保留竞态中出现的远端对象', async t => {
+    const { app, webdav, jsonAs, mount, sourceId } = await setup(t);
+    const messageId = `new-mounted-${crypto.randomUUID()}`;
+    await app.db.run(
+        `INSERT INTO files (message_id, fileName, mimetype, file_id, date, size, folder_id, user_id, storage_type, storage_id)
+         VALUES (?, 'new-file.txt', 'text/plain', '', ?, 0, ?, ?, 'webdav', ?)`,
+        [messageId, Date.now(), mount.id, app.accounts.admin.id, sourceId]
+    );
+
+    const originalMove = WebDAVStorage.prototype.moveObject;
+    WebDAVStorage.prototype.moveObject = async function (sourceKey, targetKey, options) {
+        assert.equal(options.overwrite, false, 'without a verified pre-image the transaction must not overwrite');
+        webdav.objects.set('/new-file.txt', Buffer.from('created by another writer'));
+        return await originalMove.call(this, sourceKey, targetKey, options);
+    };
+    let saved;
+    try {
+        saved = await jsonAs('admin', '/api/file/save', { id: messageId, content: 'my new file content' });
+    } finally {
+        WebDAVStorage.prototype.moveObject = originalMove;
+    }
+
+    assert.equal(saved.status, 409, await saved.clone().text());
+    assert.equal(webdav.objects.get('/new-file.txt').toString(), 'created by another writer');
+    const current = await app.db.get('SELECT file_id, size FROM files WHERE message_id = ?', [messageId]);
+    assert.equal(current.file_id, '');
+    assert.equal(current.size, 0);
+    assert.equal((await app.db.get('SELECT state, active_key FROM file_save_operations WHERE message_id = ?',
+        [messageId])).state, 'rolled_back');
+    assert.equal(webdav.objects.size, 2, 'the transaction removes its own staged object but keeps the external target');
+});
+
+test('挂载 WebDAV MOVE 失败时从已归档副本恢复原对象', async t => {
     const { app, webdav, requestAs, jsonAs, mount } = await setup(t);
     const listing = await requestAs('admin', folderUrl(app, mount.id));
     assert.equal(listing.status, 200, await listing.clone().text());
     const seed = (await listing.json()).contents.files.find(file => file.name === 'seed.txt');
     assert.ok(seed);
 
-    webdav.failNext('PUT', '/seed.txt', 500);
+    webdav.failNextMethod('MOVE', 500);
     const saved = await jsonAs('admin', '/api/file/save', { id: seed.message_id, content: 'replacement' });
     assert.equal(saved.status, 502, await saved.clone().text());
     assert.equal(webdav.objects.get('/seed.txt').toString(), 'seed');
@@ -192,6 +223,158 @@ test('挂载 WebDAV PUT 返回错误时仍从已归档副本恢复原对象', as
     const current = await app.db.get('SELECT file_id, size FROM files WHERE message_id = ?', [seed.message_id]);
     assert.equal(current.file_id, 'seed.txt');
     assert.equal(current.size, 4);
+});
+
+test('挂载远端替换成功但 D1 批次失败时恢复旧路径并保留回滚版本', async t => {
+    const { app, webdav, requestAs, jsonAs, mount } = await setup(t);
+    const listing = await requestAs('admin', folderUrl(app, mount.id));
+    const seed = (await listing.json()).contents.files.find(file => file.name === 'seed.txt');
+    assert.ok(seed);
+
+    const originalRunBatch = Database.prototype.runBatch;
+    let failedCommit = false;
+    Database.prototype.runBatch = async function (statements) {
+        if (!failedCommit && statements.some(statement => statement.sql.includes("SET state = 'committed'")
+            && statement.sql.includes('file_save_operations'))) {
+            failedCommit = true;
+            throw new Error('simulated mounted D1 batch failure');
+        }
+        return await originalRunBatch.call(this, statements);
+    };
+    let saved;
+    try {
+        saved = await jsonAs('admin', '/api/file/save', { id: seed.message_id, content: 'new mounted bytes' });
+    } finally {
+        Database.prototype.runBatch = originalRunBatch;
+    }
+
+    assert.equal(failedCommit, true);
+    assert.equal(saved.status, 502, await saved.clone().text());
+    assert.equal(webdav.objects.get('/seed.txt').toString(), 'seed');
+    const current = await app.db.get('SELECT file_id, size FROM files WHERE message_id = ?', [seed.message_id]);
+    assert.equal(current.file_id, 'seed.txt');
+    assert.equal(current.size, 4);
+    const version = await app.db.get('SELECT file_id, size FROM file_versions WHERE message_id = ?', [seed.message_id]);
+    assert.ok(version);
+    assert.equal(version.size, 4);
+    assert.equal(webdav.objects.get(`/${version.file_id}`).toString(), 'seed');
+    const operation = await app.db.get('SELECT state, active_key FROM file_save_operations WHERE message_id = ?',
+        [seed.message_id]);
+    assert.equal(operation.state, 'rolled_back');
+    assert.equal(operation.active_key, null);
+});
+
+test('挂载 MOVE 已在远端完成但响应丢失时保留事务日志，并由后续恢复请求回滚', async t => {
+    const { app, webdav, requestAs, jsonAs, mount } = await setup(t);
+    const listing = await requestAs('admin', folderUrl(app, mount.id));
+    assert.equal(listing.status, 200, await listing.clone().text());
+    const seed = (await listing.json()).contents.files.find(file => file.name === 'seed.txt');
+    assert.ok(seed);
+
+    webdav.dropNextResponse('MOVE', '*');
+    const originalCopy = WebDAVStorage.prototype.copy;
+    let copyCalls = 0;
+    WebDAVStorage.prototype.copy = async function (...args) {
+        copyCalls += 1;
+        if (copyCalls === 2) throw new Error('simulated temporary rollback outage');
+        return await originalCopy.apply(this, args);
+    };
+    let saved;
+    try {
+        saved = await jsonAs('admin', '/api/file/save', { id: seed.message_id, content: 'replacement after lost MOVE reply' });
+    } finally {
+        WebDAVStorage.prototype.copy = originalCopy;
+    }
+
+    assert.equal(saved.status, 503, await saved.clone().text());
+    assert.equal(webdav.objects.get('/seed.txt').toString(), 'replacement after lost MOVE reply',
+        'fake server applies MOVE before dropping the response, leaving an uncertain remote state');
+    const pending = await app.db.get(
+        'SELECT operation_id, state, needs_restore, active_key FROM file_save_operations WHERE message_id = ?',
+        [seed.message_id]
+    );
+    assert.equal(pending.state, 'rollback_pending');
+    assert.equal(pending.needs_restore, 1);
+    assert.ok(pending.active_key);
+
+    // Simulate the worker being unavailable until the lease expires; the next request's
+    // maintenance hook must claim the journal and restore the verified backup.
+    await app.settle();
+    await app.db.run('UPDATE file_save_operations SET lease_until = 0 WHERE operation_id = ?', [pending.operation_id]);
+    const trigger = await requestAs('admin', '/api/user/me');
+    assert.equal(trigger.status, 200);
+    await app.settle();
+
+    assert.equal(webdav.objects.get('/seed.txt').toString(), 'seed');
+    const restored = await app.db.get('SELECT file_id, size FROM files WHERE message_id = ?', [seed.message_id]);
+    assert.equal(restored.file_id, 'seed.txt');
+    assert.equal(restored.size, 4);
+    const completed = await app.db.get('SELECT state, active_key, needs_restore FROM file_save_operations WHERE operation_id = ?',
+        [pending.operation_id]);
+    assert.equal(completed.state, 'rolled_back');
+    assert.equal(completed.active_key, null);
+    assert.equal(completed.needs_restore, 0);
+});
+
+test('同一全局挂载路径的并发保存跨用户串行化', async t => {
+    const { app, webdav, requestAs, jsonAs, mount } = await setup(t);
+    const adminListing = await requestAs('admin', folderUrl(app, mount.id));
+    const adminSeed = (await adminListing.json()).contents.files.find(file => file.name === 'seed.txt');
+    const aliceAlias = aliasFor(app, app.accounts.alice.id, mount.id);
+    const aliceListing = await requestAs('alice', folderUrl(app, aliceAlias.id));
+    const aliceSeed = (await aliceListing.json()).contents.files.find(file => file.name === 'seed.txt');
+    assert.ok(adminSeed && aliceSeed);
+
+    const heldCopy = webdav.holdNext('COPY', '/seed.txt');
+    const firstSave = jsonAs('admin', '/api/file/save', { id: adminSeed.message_id, content: 'first writer' });
+    await heldCopy.started;
+    let competingSave;
+    try {
+        competingSave = await jsonAs('alice', '/api/file/save', { id: aliceSeed.message_id, content: 'second writer' });
+    } finally {
+        heldCopy.release();
+    }
+    const first = await firstSave;
+    assert.equal(first.status, 200, await first.clone().text());
+    assert.equal(competingSave.status, 409, await competingSave.clone().text());
+    assert.equal(webdav.objects.get('/seed.txt').toString(), 'first writer');
+    assert.equal((await app.db.get('SELECT COUNT(*) AS n FROM file_save_operations WHERE state = \'committed\'')).n, 1);
+});
+
+test('同一全局挂载路径的其他用户镜像在保存后更新 ETag，并拒绝旧编辑器覆盖', async t => {
+    const { app, webdav, requestAs, jsonAs, mount, sourceId } = await setup(t);
+    const adminListing = await requestAs('admin', folderUrl(app, mount.id));
+    assert.equal(adminListing.status, 200, await adminListing.clone().text());
+    const adminSeed = (await adminListing.json()).contents.files.find(file => file.name === 'seed.txt');
+    assert.ok(adminSeed);
+
+    const aliceAlias = aliasFor(app, app.accounts.alice.id, mount.id);
+    const aliceListing = await requestAs('alice', folderUrl(app, aliceAlias.id));
+    assert.equal(aliceListing.status, 200, await aliceListing.clone().text());
+    const aliceSeed = (await aliceListing.json()).contents.files.find(file => file.name === 'seed.txt');
+    assert.ok(aliceSeed);
+    const aliceInitial = await requestAs('alice', `/download/proxy/${aliceSeed.message_id}`);
+    const staleEtag = aliceInitial.headers.get('etag');
+    assert.ok(staleEtag);
+
+    const saved = await jsonAs('admin', '/api/file/save', {
+        id: adminSeed.message_id, content: 'updated by admin'
+    });
+    assert.equal(saved.status, 200, await saved.clone().text());
+    assert.equal(webdav.objects.get('/seed.txt').toString(), 'updated by admin');
+
+    const aliceCurrent = await requestAs('alice', `/download/proxy/${aliceSeed.message_id}`);
+    assert.equal(await aliceCurrent.text(), 'updated by admin');
+    assert.notEqual(aliceCurrent.headers.get('etag'), staleEtag,
+        'all local mirrors of a shared mounted path must advance their validator');
+    const staleSave = await jsonAs('alice', '/api/file/save', {
+        id: aliceSeed.message_id, content: 'stale overwrite', expectedEtag: staleEtag
+    });
+    assert.equal(staleSave.status, 409, await staleSave.clone().text());
+    assert.equal(webdav.objects.get('/seed.txt').toString(), 'updated by admin');
+    assert.equal((await app.db.get(
+        'SELECT COUNT(*) AS n FROM files WHERE file_id = ? AND storage_id = ?', ['seed.txt', sourceId]
+    )).n, 2);
 });
 
 test('挂载 WebDAV 无法登记旧版本时必须拒绝覆盖远端文件', async t => {
@@ -207,12 +390,12 @@ test('挂载 WebDAV 无法登记旧版本时必须拒绝覆盖远端文件', asy
         return await originalRun.call(this, sql, params);
     };
     try {
-        const putCount = webdav.requests.filter(request => request.method === 'PUT').length;
+        const moveCount = webdav.requests.filter(request => request.method === 'MOVE').length;
         const saved = await jsonAs('admin', '/api/file/save', { id: seed.message_id, content: 'replacement' });
-        assert.equal(saved.status, 500);
+        assert.equal(saved.status, 502);
         assert.equal(webdav.objects.get('/seed.txt').toString(), 'seed', '无法保存回滚版本时不能覆写源对象');
-        assert.equal(webdav.requests.filter(request => request.method === 'PUT').length, putCount,
-            '版本登记失败时不得向原路径发送 PUT');
+        assert.equal(webdav.requests.filter(request => request.method === 'MOVE').length, moveCount,
+            '版本登记失败时不得把暂存对象移动到原路径');
     } finally {
         Database.prototype.run = originalRun;
     }

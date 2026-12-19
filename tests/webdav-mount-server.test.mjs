@@ -187,6 +187,8 @@ test('WebDAV mount browse, sync, read, write, quota, MOVE/COPY, and remote DELET
     });
     assert.equal(blockedCopyInternal.status, 403);
     assert.equal(remote.objects.has('/.webdisk-trash'), false);
+    const blockedProbeNamespace = await dav(app, '/dav/Root/.webdisk-save-probes', { method: 'PUT', body: 'private' });
+    assert.equal(blockedProbeNamespace.status, 403, 'probe objects cannot be accessed through the application WebDAV namespace');
     assert.ok(alternate.id > 0 && hidden.id > 0 && disabled.id > 0 && rootMount.id > 0 && otherSource.id > 0);
     assert.ok(nonWebDAVSource.id > 0 && missingSource.id > 0);
 });

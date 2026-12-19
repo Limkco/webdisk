@@ -52,7 +52,11 @@ test('新建文本文件（0 字节）→ 在线编辑保存 → 清空保存 �
     // 3. 在线编辑保存：内容写入存储后端
     const saved = await app.save(file.message_id, 'hello world');
     assert.equal(saved.status, 200);
-    assert.deepEqual(await saved.json(), { success: true, size: 11 });
+    const savedBody = await saved.json();
+    assert.equal(savedBody.success, true);
+    assert.equal(savedBody.size, 11);
+    assert.match(savedBody.operationId, /^[0-9a-f-]{36}$/i);
+    assert.equal(savedBody.state, 'committed');
     assert.equal(webdav.objects.size, 1);
     rows = fileRows(app);
     assert.equal(rows[0].size, 11);
@@ -65,7 +69,11 @@ test('新建文本文件（0 字节）→ 在线编辑保存 → 清空保存 �
     // 4. 清空内容再次保存：不写存储后端；旧对象归档为版本（可恢复）
     const cleared = await app.save(file.message_id, '');
     assert.equal(cleared.status, 200);
-    assert.deepEqual(await cleared.json(), { success: true, size: 0 });
+    const clearedBody = await cleared.json();
+    assert.equal(clearedBody.success, true);
+    assert.equal(clearedBody.size, 0);
+    assert.match(clearedBody.operationId, /^[0-9a-f-]{36}$/i);
+    assert.equal(clearedBody.state, 'committed');
     rows = fileRows(app);
     assert.equal(rows[0].file_id, '');
     assert.equal(rows[0].size, 0);

@@ -29,7 +29,7 @@ const xmlEscape = (value) => String(value)
 
 function isInternalKey(key) {
     const safe = toSafeStorageKey(key || '');
-    return /^(?:\.webdisk-versions|\.webdisk-trash)(?:\/|$)/i.test(safe);
+    return /^(?:\.webdisk-versions|\.webdisk-trash|\.webdisk-save-probes)(?:\/|$)/i.test(safe);
 }
 
 function encodeHref(segments, isCollection) {

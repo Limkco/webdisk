@@ -177,6 +177,58 @@ export default class Database {
             );
         `);
 
+        // v16 generalized the journal name. Rename the v14/v15 table in place before CREATE so
+        // pending leases and uncertain Telegram operation IDs remain intact across upgrades.
+        const legacySaveJournal = await this.get(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'webdav_save_operations'"
+        );
+        const genericSaveJournal = await this.get(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'file_save_operations'"
+        );
+        if (legacySaveJournal && !genericSaveJournal) {
+            await this.run('ALTER TABLE webdav_save_operations RENAME TO file_save_operations');
+        }
+
+        await this.run(`
+            CREATE TABLE IF NOT EXISTS file_save_operations (
+                operation_id TEXT PRIMARY KEY,
+                active_key TEXT UNIQUE,
+                message_id TEXT NOT NULL,
+                user_id INTEGER NOT NULL,
+                file_row_id INTEGER NOT NULL,
+                storage_id TEXT,
+                storage_type TEXT NOT NULL DEFAULT 'webdav',
+                mode TEXT NOT NULL,
+                state TEXT NOT NULL,
+                needs_restore INTEGER NOT NULL DEFAULT 0,
+                upload_complete INTEGER NOT NULL DEFAULT 0,
+                old_file_id TEXT,
+                old_size INTEGER NOT NULL DEFAULT 0,
+                old_date INTEGER NOT NULL DEFAULT 0,
+                old_tg_message_id INTEGER,
+                old_thumb_file_id TEXT,
+                old_storage_id TEXT,
+                old_storage_type TEXT,
+                old_file_name TEXT,
+                old_folder_id INTEGER,
+                target_key TEXT NOT NULL,
+                staging_key TEXT NOT NULL,
+                backup_key TEXT,
+                new_file_id TEXT,
+                new_thumb_file_id TEXT,
+                new_tg_message_id INTEGER,
+                new_size INTEGER NOT NULL,
+                new_sha256 TEXT NOT NULL,
+                new_date INTEGER NOT NULL,
+                lease_token TEXT NOT NULL,
+                lease_until INTEGER NOT NULL,
+                last_error TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+        `);
+        await this.run('CREATE INDEX IF NOT EXISTS idx_file_save_recovery ON file_save_operations(state, lease_until)');
+
         await this.run(`
             CREATE TABLE IF NOT EXISTS shares (
                 token TEXT PRIMARY KEY,
@@ -351,6 +403,18 @@ export default class Database {
             ['folders', 'storage_id', 'TEXT'],
             ['folders', 'remote_sync_token', 'TEXT'],
             ['file_versions', 'storage_id', 'TEXT'],
+            // v15 journal fields are also applied after the v16 table rename for older databases.
+            ['file_save_operations', 'storage_type', "TEXT NOT NULL DEFAULT 'webdav'"],
+            ['file_save_operations', 'upload_complete', 'INTEGER NOT NULL DEFAULT 0'],
+            ['file_save_operations', 'old_tg_message_id', 'INTEGER'],
+            ['file_save_operations', 'old_thumb_file_id', 'TEXT'],
+            ['file_save_operations', 'old_storage_id', 'TEXT'],
+            ['file_save_operations', 'old_storage_type', 'TEXT'],
+            ['file_save_operations', 'old_file_name', 'TEXT'],
+            ['file_save_operations', 'old_folder_id', 'INTEGER'],
+            ['file_save_operations', 'new_file_id', 'TEXT'],
+            ['file_save_operations', 'new_thumb_file_id', 'TEXT'],
+            ['file_save_operations', 'new_tg_message_id', 'INTEGER'],
             // 挂载点：这个目录本身不在存储后端里，内容是某个源上某个路径的映射
             ['folders', 'mount_source_id', 'TEXT'],
             ['folders', 'mount_path', 'TEXT'],
@@ -379,6 +443,58 @@ export default class Database {
                 }
             }
         }
+
+        // A previous interrupted deployment may have created both names. Copy every legacy
+        // operation before dropping the old table; retain active leases and avoid a unique-key
+        // collision by assigning a temporary lease key only in that exceptional duplicate case.
+        const remainingLegacySaveJournal = await this.get(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'webdav_save_operations'"
+        );
+        if (remainingLegacySaveJournal) {
+            const sourceColumns = new Set((await this.all('PRAGMA table_info(webdav_save_operations)'))
+                .map(column => column.name));
+            const targetColumns = (await this.all('PRAGMA table_info(file_save_operations)'))
+                .map(column => column.name);
+            const fields = targetColumns.filter(column => sourceColumns.has(column));
+            const legacyRows = await this.all('SELECT * FROM webdav_save_operations');
+            for (const row of legacyRows) {
+                const existing = await this.get(
+                    'SELECT operation_id FROM file_save_operations WHERE operation_id = ?',
+                    [row.operation_id]
+                );
+                if (existing) continue;
+                const values = fields.map(field => row[field] ?? null);
+                const activeKeyIndex = fields.indexOf('active_key');
+                if (activeKeyIndex >= 0 && values[activeKeyIndex]) {
+                    const activeConflict = await this.get(
+                        'SELECT operation_id FROM file_save_operations WHERE active_key = ?',
+                        [values[activeKeyIndex]]
+                    );
+                    if (activeConflict) values[activeKeyIndex] = `${values[activeKeyIndex]}:legacy:${row.operation_id}`;
+                }
+                const placeholders = fields.map(() => '?').join(', ');
+                await this.run(
+                    `INSERT OR IGNORE INTO file_save_operations (${fields.join(', ')}) VALUES (${placeholders})`,
+                    values
+                );
+                const copied = await this.get(
+                    'SELECT operation_id FROM file_save_operations WHERE operation_id = ?',
+                    [row.operation_id]
+                );
+                if (!copied) throw new Error(`保存操作日志迁移未能保留 ${row.operation_id}`);
+            }
+            const unmerged = await this.get(
+                `SELECT COUNT(*) AS count FROM webdav_save_operations legacy
+                 WHERE NOT EXISTS (SELECT 1 FROM file_save_operations current
+                                   WHERE current.operation_id = legacy.operation_id)`
+            );
+            if (Number(unmerged?.count || 0) !== 0) {
+                throw new Error('保存操作日志迁移未完成，旧表保留以避免丢失恢复记录');
+            }
+            await this.run('DROP TABLE webdav_save_operations');
+        }
+        await this.run('DROP INDEX IF EXISTS idx_webdav_save_recovery');
+        await this.run('CREATE INDEX IF NOT EXISTS idx_file_save_recovery ON file_save_operations(state, lease_until)');
 
         // ---------------------------------------------------------------------
         // 旧挂载目录逐用户授权 → 全局挂载别名映射。

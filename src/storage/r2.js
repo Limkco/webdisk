@@ -5,17 +5,23 @@
 
 import { buildObjectKey } from './keys.js';
 
+const isSaveProtocolProbeKey = key => /^\.webdisk-save-probes(?:\/|$)/i.test(String(key || '').replace(/^\/+/, ''));
+
 export class R2Storage {
     constructor(bucket) {
         if (!bucket) throw new Error('R2 存储桶未绑定');
         this.bucket = bucket;
     }
 
-    async upload(file, fileName, contentType, userId, folderId) {
-        const key = buildObjectKey(userId, folderId, fileName);
-        await this.bucket.put(key, file, {
-            httpMetadata: { contentType: contentType || 'application/octet-stream' }
+    async upload(file, fileName, contentType, userId, folderId, options = {}) {
+        const key = options?.key || buildObjectKey(userId, folderId, fileName);
+        const result = await this.bucket.put(key, file, {
+            httpMetadata: { contentType: contentType || 'application/octet-stream' },
+            ...(options?.overwrite === false ? { onlyIf: { etagDoesNotMatch: '*' } } : {})
         });
+        if (options?.overwrite === false && !result) {
+            throw new Error('R2 operation-specific object key already exists');
+        }
         return { fileId: key, thumbId: null };
     }
 
@@ -101,6 +107,6 @@ export class R2Storage {
             page++;
         } while (cursor && page < 50);
         if (cursor) throw new Error('R2 列表超过 50 页安全上限，拒绝返回不完整结果');
-        return files;
+        return files.filter(file => !isSaveProtocolProbeKey(file.fileId));
     }
 }

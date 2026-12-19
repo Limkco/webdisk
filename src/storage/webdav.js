@@ -40,7 +40,7 @@ function compactHeaders(headers) {
 }
 
 function isInternalKey(key) {
-    return /^(?:\.webdisk-versions|\.webdisk-trash)(?:\/|$)/i.test(String(key || '').replace(/^\/+/, ''));
+    return /^(?:\.webdisk-versions|\.webdisk-trash|\.webdisk-save-probes)(?:\/|$)/i.test(String(key || '').replace(/^\/+/, ''));
 }
 
 export class WebDAVStorage {
@@ -190,25 +190,30 @@ export class WebDAVStorage {
         return { path: target };
     }
 
-    async upload(file, fileName, contentType, userId, folderId) {
-        const dirPath = `${userId}/${folderId}`;
-        await this.ensureDir(dirPath);
-
-        const key = buildObjectKey(userId, folderId, fileName);
-        const res = await fetch(this.urlFor(key), {
-            method: 'PUT',
-            headers: this.authHeaders({ 'Content-Type': contentType || 'application/octet-stream' }),
-            body: file
-        });
-
-        if (!res.ok) {
-            throw new Error(`WebDAV Upload Failed: ${res.status} ${res.statusText}`);
+    async upload(file, fileName, contentType, userId, folderId, options = {}) {
+        const key = options?.key
+            ? toSafeStorageKey(options.key)
+            : buildObjectKey(userId, folderId, fileName);
+        const expectedPrefix = `${userId}/${folderId}/`;
+        if (!key || !key.startsWith(expectedPrefix)) {
+            throw new Error('WebDAV 上传对象路径与目标目录不匹配');
         }
-
-        return {
-            fileId: key,
-            thumbId: null
-        };
+        try {
+            await this.putObject(key, file, contentType || 'application/octet-stream', {
+                overwrite: options?.overwrite !== false
+            });
+        } catch (error) {
+            // Preserve the adapter's historical upload error contract. putObject exposes a
+            // special duplicate-name message for conditional writes; ordinary upload callers
+            // have always received the HTTP status for a rejected PUT.
+            if (error?.message === '远端已存在同名项目') {
+                throw new Error('WebDAV Upload Failed: 412 Precondition Failed', { cause: error });
+            }
+            const failure = String(error?.message || '').match(/^WebDAV 上传失败:\s*(.+)$/);
+            if (failure) throw new Error(`WebDAV Upload Failed: ${failure[1]}`, { cause: error });
+            throw error;
+        }
+        return { fileId: key, thumbId: null };
     }
 
     async download(fileId, userId, options = {}) {

@@ -174,7 +174,7 @@ test('file delivery falls back safely when the file source configuration becomes
     assert.ok(warnings.some(args => args[0] === '解析存储后端失败:'));
 });
 
-test('failed version archival falls back to recycling old file and thumbnail objects', async t => {
+test('failed WebDAV version indexing refuses commit and retries uncertain staging cleanup', async t => {
     const dav = await startFakeWebDAV();
     t.after(() => dav.server.close());
     const app = await createTestApp({ config: { storageMode: 'webdav', webdav: { endpoint: dav.endpoint } } });
@@ -191,23 +191,33 @@ test('failed version archival falls back to recycling old file and thumbnail obj
         return originalPrepare(sql);
     };
     const originalFetch = globalThis.fetch;
-    const originalWarn = console.warn;
-    const warnings = [];
     globalThis.fetch = async (url, options = {}) => {
         if (options.method === 'DELETE') return new Response('delete failed', { status: 503 });
         return originalFetch(url, options);
     };
-    console.warn = (...args) => warnings.push(args);
+    let saved;
     try {
-        const saved = await app.save(file.message_id, 'after');
-        assert.equal(saved.status, 200);
-        await app.settle();
+        saved = await app.save(file.message_id, 'after');
     } finally {
         app.env.DB.prepare = originalPrepare;
         globalThis.fetch = originalFetch;
-        console.warn = originalWarn;
     }
 
-    assert.ok(warnings.some(args => args[0] === '归档版本失败，改为直接回收旧对象:'));
-    assert.ok(warnings.some(args => args[0] === '回收存储对象失败:'));
+    assert.equal(saved.status, 503, 'do not move the D1 pointer if its prior version cannot be recorded');
+    const current = await app.db.get('SELECT file_id, thumb_file_id, size FROM files WHERE message_id = ?', [file.message_id]);
+    assert.equal(current.file_id, file.file_id);
+    assert.equal(current.thumb_file_id, file.thumb_file_id);
+    assert.equal(current.size, Buffer.byteLength('before'));
+    assert.equal(dav.objects.get(`/${file.file_id}`).toString(), 'before');
+    const pending = await app.db.get('SELECT operation_id, state FROM file_save_operations WHERE message_id = ?',
+        [file.message_id]);
+    assert.equal(pending.state, 'rollback_pending');
+
+    await app.settle();
+    await app.db.run('UPDATE file_save_operations SET lease_until = 0 WHERE operation_id = ?', [pending.operation_id]);
+    await app.request('/api/user/me');
+    await app.settle();
+    assert.equal((await app.db.get('SELECT state FROM file_save_operations WHERE operation_id = ?',
+        [pending.operation_id])).state, 'rolled_back');
+    assert.equal(dav.objects.size, 2, 'only the known-good file and thumbnail remain after cleanup retry');
 });

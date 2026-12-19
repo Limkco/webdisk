@@ -5,6 +5,8 @@ import http from 'node:http';
 export function startFakeS3({ cors = false } = {}) {
     const objects = new Map();
     const requests = [];
+    let nextPutTruncation = null;
+    let dropNextPutResponse = false;
     const corsHeaders = (req) => {
         if (!cors || !req.headers.origin) return {};
         const allowOrigin = typeof cors === 'object' && cors.allowOrigin
@@ -50,7 +52,21 @@ export function startFakeS3({ cors = false } = {}) {
 
             const key = decodeURIComponent(url.pathname.replace(/^\/[^/]+\//, ''));
             if (req.method === 'PUT') {
-                objects.set(key, { body, type: req.headers['content-type'] || 'application/octet-stream' });
+                if (req.headers['if-none-match'] === '*' && objects.has(key)) {
+                    res.writeHead(412);
+                    res.end();
+                    return;
+                }
+                const storedBody = nextPutTruncation === null
+                    ? body
+                    : body.subarray(0, Math.min(body.length, nextPutTruncation));
+                nextPutTruncation = null;
+                objects.set(key, { body: storedBody, type: req.headers['content-type'] || 'application/octet-stream' });
+                if (dropNextPutResponse) {
+                    dropNextPutResponse = false;
+                    res.destroy();
+                    return;
+                }
                 res.writeHead(200, { ETag: '"fake-etag"', ...corsHeaders(req) });
                 res.end();
                 return;
@@ -95,7 +111,17 @@ export function startFakeS3({ cors = false } = {}) {
 
     return new Promise((resolve) => {
         server.listen(0, '127.0.0.1', () => {
-            resolve({ server, objects, requests, endpoint: `http://127.0.0.1:${server.address().port}` });
+            resolve({
+                server,
+                objects,
+                requests,
+                endpoint: `http://127.0.0.1:${server.address().port}`,
+                truncateNextPut(byteLength) {
+                    if (!Number.isSafeInteger(byteLength) || byteLength < 0) throw new TypeError('invalid truncation length');
+                    nextPutTruncation = byteLength;
+                },
+                dropNextPutResponse() { dropNextPutResponse = true; }
+            });
         });
     });
 }

@@ -48,6 +48,7 @@ test('mounted path utility functions normalize names, reject traversal, and resp
 
     assert.equal(isReservedWebDAVPath('.webdisk-trash'), true);
     assert.equal(isReservedWebDAVPath('/.webdisk-versions/old/file'), true);
+    assert.equal(isReservedWebDAVPath('/.webdisk-save-probes/run-1'), true);
     assert.equal(isReservedWebDAVPath('/library/.webdisk-trash'), false);
     assert.equal(isReservedWebDAVPath(null), false);
 
