@@ -31,6 +31,9 @@ CUSTOM_STORAGE_ROOT="${NODE_STORAGE_ROOT:-}"
 INSTALL_DIR_ALLOW_NONEMPTY="${INSTALL_DIR_ALLOW_NONEMPTY:-true}"
 [[ "$INSTALL_DIR_ALLOW_NONEMPTY" == true || "$INSTALL_DIR_ALLOW_NONEMPTY" == false ]] \
     || die 'INSTALL_DIR_ALLOW_NONEMPTY 只能设为 true 或 false。'
+INSTALL_OVERWRITE="${INSTALL_OVERWRITE:-prompt}"
+[[ "$INSTALL_OVERWRITE" == prompt || "$INSTALL_OVERWRITE" == true || "$INSTALL_OVERWRITE" == false ]] \
+    || die 'INSTALL_OVERWRITE 只能设为 prompt、true 或 false。'
 CURRENT_DIR="$(pwd -P)" || die '无法读取当前工作目录。'
 INSTALL_DIR="$(normalize_path "${INSTALL_DIR:-$CURRENT_DIR}" "$HOME")"
 RUNNER_PATH="$INSTALL_DIR/start-webdisk.sh"
@@ -124,7 +127,7 @@ if [[ -e "$INSTALL_DIR" ]]; then
             log "复用已有 Webdisk 源码：$INSTALL_DIR"
         elif [[ "$INSTALL_DIR_ALLOW_NONEMPTY" == true ]]; then
             INSTALL_DIR_OVERLAY=true
-            log "将在非空目录中安全合并 Webdisk 文件（不会覆盖现有文件）：$INSTALL_DIR"
+            log "将在非空目录中安全合并 Webdisk 文件；完整列出新增与同名文件，覆盖前需确认：$INSTALL_DIR"
         else
             die "$INSTALL_DIR 非空且不是 Webdisk 源码；若确认要保留现有内容并合并安装，请显式设置 INSTALL_DIR_ALLOW_NONEMPTY=true。"
         fi
@@ -252,6 +255,246 @@ fi
 [[ -f "$SOURCE_DIR/package.json" && -f "$SOURCE_DIR/src/node/server.js" && -d "$SOURCE_DIR/public" ]] \
     || die '源码不完整，缺少 Node.js 自托管服务或静态资源。'
 
+PLAN_INSTALL_COUNT=0
+PLAN_OVERWRITE_COUNT=0
+PLAN_MANAGED_OVERWRITE_COUNT=0
+PLAN_CONFIRMATION_REQUIRED=false
+PLAN_UNSAFE_CONFLICT=false
+command -v find >/dev/null 2>&1 || die '生成完整安装清单需要 find；请联系平台安装 find 或改用提供 find 的运行环境。'
+
+find_source_entries() {
+    local source_root="$1" scope="$2"
+    if [[ "$scope" == assets ]]; then
+        find "$source_root" -mindepth 1 \( -type d -o -type f -o -type l \) -print0
+    else
+        find "$source_root" \
+            \( -name .git -o -name node_modules -o -name data -o -name .wrangler \
+                -o -name coverage -o -name dist -o -name out -o -name tests \
+                -o -name logs -o -name start-webdisk.sh \) -prune -o \
+            -mindepth 1 \( -type d -o -type f -o -type l \) -print0
+    fi
+}
+
+print_file_plan() {
+    local source_root="$1" destination_root="$2" scope="$3" heading="$4"
+    local source_entry relative destination parent invalid_parent quoted_path manifest
+    local new_count=0 overwrite_count=0 new_dir_count=0 kept_dir_count=0 kept_file_count=0
+
+    log "$heading"
+    if [[ -L "$destination_root" || ( -e "$destination_root" && ! -d "$destination_root" ) ]]; then
+        printf -v quoted_path '%q' "$destination_root"
+        log "  冲突（目标根路径不是普通目录）：$quoted_path"
+        PLAN_UNSAFE_CONFLICT=true
+        return
+    fi
+    manifest="$(mktemp "$TMP_DIR/file-plan.XXXXXX")" || die "无法创建安装清单：$TMP_DIR"
+    if ! find_source_entries "$source_root" "$scope" > "$manifest"; then
+        die "无法完整扫描源码目录以生成安装清单：$source_root"
+    fi
+
+    while IFS= read -r -d '' source_entry; do
+        relative="${source_entry#"$source_root"/}"
+        destination="$destination_root/$relative"
+
+        parent="$(dirname -- "$destination")"
+        invalid_parent=false
+        while [[ "$parent" != "$destination_root" ]]; do
+            if [[ "$parent" != "$destination_root/"* \
+                || -L "$parent" || ( -e "$parent" && ! -d "$parent" ) ]]; then
+                printf -v quoted_path '%q' "$parent"
+                log "  冲突（父路径不是实际目录）：$quoted_path"
+                PLAN_UNSAFE_CONFLICT=true
+                invalid_parent=true
+                break
+            fi
+            parent="$(dirname -- "$parent")"
+        done
+        [[ "$invalid_parent" == false ]] || continue
+
+        if [[ -d "$source_entry" && ! -L "$source_entry" ]]; then
+            if [[ -L "$destination" || ( -e "$destination" && ! -d "$destination" ) ]]; then
+                printf -v quoted_path '%q' "$destination"
+                log "  冲突（源码需要目录，但目标不是目录）：$quoted_path"
+                PLAN_UNSAFE_CONFLICT=true
+            elif [[ -e "$destination" ]]; then
+                kept_dir_count=$((kept_dir_count + 1))
+            else
+                printf -v quoted_path '%q' "$destination"
+                log "  新建目录：$quoted_path"
+                new_dir_count=$((new_dir_count + 1))
+            fi
+            continue
+        fi
+
+        if [[ "$scope" == application && "$relative" == .gitignore \
+            && ( -e "$destination" || -L "$destination" ) ]]; then
+            if [[ -f "$destination" || -L "$destination" ]]; then
+                printf -v quoted_path '%q' "$destination"
+                log "  保留：$quoted_path（已有 .gitignore）"
+                kept_file_count=$((kept_file_count + 1))
+            else
+                printf -v quoted_path '%q' "$destination"
+                log "  冲突（已有 .gitignore 路径不是文件）：$quoted_path"
+                PLAN_UNSAFE_CONFLICT=true
+            fi
+            continue
+        fi
+
+        if [[ -e "$destination" || -L "$destination" ]]; then
+            if [[ -f "$destination" || -L "$destination" ]]; then
+                printf -v quoted_path '%q' "$destination"
+                log "  覆盖：$quoted_path"
+                overwrite_count=$((overwrite_count + 1))
+            else
+                printf -v quoted_path '%q' "$destination"
+                log "  冲突（源码文件与目标目录不兼容，拒绝删除目录）：$quoted_path"
+                PLAN_UNSAFE_CONFLICT=true
+            fi
+        else
+            printf -v quoted_path '%q' "$destination"
+            log "  安装：$quoted_path"
+            new_count=$((new_count + 1))
+        fi
+    done < "$manifest"
+    rm -f -- "$manifest"
+
+    log "  小计：新增 $new_count 个文件，覆盖 $overwrite_count 个已有文件；新建 $new_dir_count 个目录，合并 $kept_dir_count 个已有目录。"
+    PLAN_INSTALL_COUNT=$((PLAN_INSTALL_COUNT + new_count))
+    PLAN_OVERWRITE_COUNT=$((PLAN_OVERWRITE_COUNT + overwrite_count))
+    if (( overwrite_count > 0 )); then PLAN_CONFIRMATION_REQUIRED=true; fi
+    if (( kept_file_count > 0 )); then
+        log "  保留的已有 .gitignore：$kept_file_count 个。"
+    fi
+}
+
+plan_generated_runner() {
+    local quoted_path
+    if [[ "$INSTALL_DIR_HAS_APP" == true && -f "$RUNNER_PATH" && ! -L "$RUNNER_PATH" ]]; then
+        printf -v quoted_path '%q' "$RUNNER_PATH"
+        log "  保留启动脚本内容并规范可执行权限：$quoted_path"
+        return
+    fi
+    if [[ -e "$RUNNER_PATH" || -L "$RUNNER_PATH" ]]; then
+        if [[ -f "$RUNNER_PATH" || -L "$RUNNER_PATH" ]]; then
+            printf -v quoted_path '%q' "$RUNNER_PATH"
+            log "  覆盖（生成启动脚本）：$quoted_path"
+            PLAN_OVERWRITE_COUNT=$((PLAN_OVERWRITE_COUNT + 1))
+            PLAN_CONFIRMATION_REQUIRED=true
+        else
+            printf -v quoted_path '%q' "$RUNNER_PATH"
+            log "  冲突（启动脚本目标不是普通文件）：$quoted_path"
+            PLAN_UNSAFE_CONFLICT=true
+        fi
+    else
+        printf -v quoted_path '%q' "$RUNNER_PATH"
+        log "  安装（生成启动脚本）：$quoted_path"
+        PLAN_INSTALL_COUNT=$((PLAN_INSTALL_COUNT + 1))
+    fi
+}
+
+plan_npm_changes() {
+    local node_modules_path="$INSTALL_DIR/node_modules"
+    local package_lock_path="$INSTALL_DIR/package-lock.json"
+    local shrinkwrap_path="$INSTALL_DIR/npm-shrinkwrap.json"
+    local quoted_path
+
+    log 'npm 依赖处理范围（npm 将管理包内文件，并在执行时输出其日志）：'
+    printf -v quoted_path '%q' "$node_modules_path"
+    log "  npm install --omit=dev 将创建或更新依赖目录：$quoted_path/"
+    printf -v quoted_path '%q' "$package_lock_path"
+    log "  npm 可能创建或更新锁文件：$quoted_path"
+    log '  逐文件清单覆盖源码、静态资源与启动脚本；node_modules 内部文件由 npm 批量管理，不在源码归档清单中逐项展开。'
+
+    if [[ -e "$node_modules_path" || -L "$node_modules_path" ]]; then
+        if [[ -L "$node_modules_path" || ! -d "$node_modules_path" ]]; then
+            printf -v quoted_path '%q' "$node_modules_path"
+            log "  冲突（node_modules 必须是普通目录，拒绝跟随符号链接或覆盖文件）：$quoted_path"
+            PLAN_UNSAFE_CONFLICT=true
+        else
+            printf -v quoted_path '%q' "$node_modules_path"
+            log "  npm 将调整已有依赖目录及其中的文件：$quoted_path/"
+            PLAN_MANAGED_OVERWRITE_COUNT=$((PLAN_MANAGED_OVERWRITE_COUNT + 1))
+            PLAN_CONFIRMATION_REQUIRED=true
+        fi
+    fi
+
+    if [[ ( -e "$package_lock_path" || -L "$package_lock_path" ) \
+        && ( "$SOURCE_DIR" == "$INSTALL_DIR" \
+            || ( ! -e "$SOURCE_DIR/package-lock.json" && ! -L "$SOURCE_DIR/package-lock.json" ) ) ]]; then
+        printf -v quoted_path '%q' "$package_lock_path"
+        log "  npm 可能更新已有锁文件：$quoted_path"
+        PLAN_MANAGED_OVERWRITE_COUNT=$((PLAN_MANAGED_OVERWRITE_COUNT + 1))
+        PLAN_CONFIRMATION_REQUIRED=true
+    fi
+
+    if [[ -e "$shrinkwrap_path" || -L "$shrinkwrap_path" ]]; then
+        if [[ -L "$shrinkwrap_path" || ! -f "$shrinkwrap_path" ]]; then
+            printf -v quoted_path '%q' "$shrinkwrap_path"
+            log "  冲突（npm-shrinkwrap.json 必须是普通文件）：$quoted_path"
+            PLAN_UNSAFE_CONFLICT=true
+        else
+            printf -v quoted_path '%q' "$shrinkwrap_path"
+            log "  npm 可能读取或更新已有依赖锁文件：$quoted_path"
+            PLAN_MANAGED_OVERWRITE_COUNT=$((PLAN_MANAGED_OVERWRITE_COUNT + 1))
+            PLAN_CONFIRMATION_REQUIRED=true
+        fi
+    fi
+}
+
+confirm_file_plan() {
+    local answer=''
+    log "安装计划统计：新增/生成 $PLAN_INSTALL_COUNT 个文件，源码/启动文件覆盖 $PLAN_OVERWRITE_COUNT 个已有文件，npm 管理路径可能变更 $PLAN_MANAGED_OVERWRITE_COUNT 项。"
+    [[ "$PLAN_UNSAFE_CONFLICT" == false ]] \
+        || die '清单发现文件/目录类型不兼容或不安全路径；未写入安装目录。请改用独立目录或先自行处理这些路径。'
+
+    if [[ "$PLAN_CONFIRMATION_REQUIRED" != true ]]; then
+        log '没有现存文件需要覆盖；继续安装。'
+        return
+    fi
+    if [[ "$INSTALL_OVERWRITE" == true ]]; then
+        log '已通过 INSTALL_OVERWRITE=true 明确确认以上覆盖计划。'
+        return
+    fi
+    if [[ "$INSTALL_OVERWRITE" == false ]]; then
+        die '安装清单包含覆盖操作，INSTALL_OVERWRITE=false 已拒绝；目标目录尚未修改。'
+    fi
+    if ! { exec 3<>/dev/tty; } 2>/dev/null; then
+        die '安装清单包含覆盖操作，但当前没有交互终端；目标目录尚未修改。确认清单后可显式设置 INSTALL_OVERWRITE=true 再运行。'
+    fi
+    printf '\n安装清单包含覆盖操作。确认已备份并继续请输入 yes（其他输入均取消）： ' >&3
+    IFS= read -r -t 300 answer <&3 || answer=''
+    exec 3>&-
+    [[ "$answer" == yes ]] || die '未收到 yes 确认，已取消；目标目录尚未修改。'
+    log '已在终端输入 yes，开始执行安装计划。'
+}
+
+log 'Webdisk 完整文件安装/覆盖计划：'
+if [[ "$INSTALL_DIR_HAS_APP" == true ]]; then
+    if [[ "$SOURCE_DIR" == "$INSTALL_DIR" ]]; then
+        log '  源码目录与安装目录相同，跳过源码文件复制。'
+    else
+        print_file_plan "$SOURCE_DIR" "$INSTALL_DIR" application \
+            '以下现有程序文件将被源码更新覆盖；新增文件也会完整列出：'
+    fi
+    if [[ "$ASSETS_DIR" != "$INSTALL_DIR/public" ]]; then
+        print_file_plan "$SOURCE_DIR/public" "$ASSETS_DIR" assets \
+            '以下外置静态资源文件将被更新覆盖；新增文件也会完整列出：'
+    fi
+elif [[ "$INSTALL_DIR_OVERLAY" == true ]]; then
+    print_file_plan "$SOURCE_DIR" "$INSTALL_DIR" application \
+        '非空目录安全合并：以下文件将新增或在确认后覆盖：'
+else
+    print_file_plan "$SOURCE_DIR" "$INSTALL_DIR" application \
+        '首次安装：以下文件将被安装：'
+fi
+if [[ "$INSTALL_DIR_HAS_APP" == false && "$ASSETS_DIR" != "$INSTALL_DIR/public" ]]; then
+    print_file_plan "$SOURCE_DIR/public" "$ASSETS_DIR" assets \
+        '以下外置静态资源文件将被安装或在确认后覆盖：'
+fi
+plan_generated_runner
+plan_npm_changes
+confirm_file_plan
+
 node_version_supported() {
     "$1" -e 'const [major, minor] = process.versions.node.split(".").map(Number); process.exit(major > 22 || (major === 22 && minor >= 13) ? 0 : 1)' \
         >/dev/null 2>&1
@@ -355,75 +598,10 @@ else
     [[ "$("$NODE_BIN" -p 'process.versions.node')" == "$NODE_VERSION" ]] || die 'Node.js 版本校验失败。'
 fi
 
-check_overlay_conflicts() {
-    command -v find >/dev/null 2>&1 || die '合并安装到非空目录需要 find；请改用空目录或联系平台安装 find。'
-    local reserved_path
-    for reserved_path in node_modules package-lock.json npm-shrinkwrap.json start-webdisk.sh; do
-        [[ ! -e "$INSTALL_DIR/$reserved_path" && ! -L "$INSTALL_DIR/$reserved_path" ]] \
-            || die "目标目录已有安装器需要管理的路径；为保护现有内容，已停止且不会覆盖：$INSTALL_DIR/$reserved_path"
-    done
-    local source_file relative destination parent
-    while IFS= read -r -d '' source_file; do
-        relative="${source_file#"$SOURCE_DIR"/}"
-        destination="$INSTALL_DIR/$relative"
-        if [[ "$relative" == .gitignore && ( -f "$destination" || -L "$destination" ) ]]; then
-            continue
-        fi
-        [[ ! -e "$destination" && ! -L "$destination" ]] \
-            || die "目标目录已有同名文件；为保护现有内容，已停止且不会覆盖：$destination"
-        parent="$(dirname -- "$destination")"
-        while [[ "$parent" != "$INSTALL_DIR" ]]; do
-            [[ "$parent" == "$INSTALL_DIR/"* ]] || break
-            [[ ! -e "$parent" || -d "$parent" ]] \
-                || die "目标路径的父级不是目录；为保护现有内容，已停止：$parent"
-            parent="$(dirname -- "$parent")"
-        done
-    done < <(
-        find "$SOURCE_DIR" \
-            \( -name .git -o -name node_modules -o -name data -o -name .wrangler \
-                -o -name coverage -o -name dist -o -name out -o -name tests \
-                -o -name start-webdisk.sh \) -prune -o \
-            \( -type f -o -type l \) -print0
-    )
-}
-
-list_existing_overwrites() {
-    local source_root="$1" destination_root="$2" scope="$3"
-    local source_file relative destination quoted_path count=0
-
-    while IFS= read -r -d '' source_file; do
-        relative="${source_file#"$source_root"/}"
-        if [[ "$scope" == application ]] && [[ -e "$INSTALL_DIR/.gitignore" || -L "$INSTALL_DIR/.gitignore" ]]; then
-            [[ "${relative##*/}" != .gitignore ]] || continue
-        fi
-        destination="$destination_root/$relative"
-        [[ -e "$destination" || -L "$destination" ]] || continue
-        printf -v quoted_path '%q' "$destination"
-        log "  覆盖：$quoted_path"
-        count=$((count + 1))
-    done < <(
-        if [[ "$scope" == application ]]; then
-            find "$source_root" \( -name .git -o -name node_modules -o -name data -o -name .wrangler -o -name coverage -o -name dist -o -name out -o -name tests -o -name logs -o -name start-webdisk.sh \) -prune -o \( -type f -o -type l \) -print0
-        else
-            find "$source_root" \( -type f -o -type l \) -print0
-        fi
-    )
-
-    if (( count == 0 )); then
-        log '  （没有已存在的同名文件）'
-    fi
-    log "  共 $count 个已存在路径将被覆盖。"
-}
-
-if [[ "$INSTALL_DIR_HAS_APP" == false && "$INSTALL_DIR_OVERLAY" == true ]]; then
-    check_overlay_conflicts
-fi
 mkdir -p "$INSTALL_DIR" "$DATA_DIR" "$STORAGE_ROOT" "$DB_PARENT"
 if [[ "$INSTALL_DIR_HAS_APP" == true ]]; then
     log '正在更新已有 Webdisk 源码（保留数据、日志及无冲突的其他文件）…'
     if [[ "$SOURCE_DIR" != "$INSTALL_DIR" ]]; then
-        log '以下现有程序文件将被源码更新覆盖（新增文件不列出）：'
-        list_existing_overwrites "$SOURCE_DIR" "$INSTALL_DIR" application
         update_excludes=(
             --exclude='.git' --exclude='node_modules' --exclude='data' --exclude='.wrangler'
             --exclude='coverage' --exclude='dist' --exclude='out' --exclude='tests'
@@ -439,29 +617,31 @@ if [[ "$INSTALL_DIR_HAS_APP" == true ]]; then
         log '源码目录与安装目录相同，跳过程序文件覆盖。'
     fi
     if [[ "$ASSETS_DIR" != "$INSTALL_DIR/public" ]]; then
-        log '以下外置静态资源文件将被更新覆盖（新增文件不列出）：'
-        list_existing_overwrites "$SOURCE_DIR/public" "$ASSETS_DIR" assets
         mkdir -p "$ASSETS_DIR"
         tar -C "$SOURCE_DIR/public" -cf - . | tar --overwrite --touch -C "$ASSETS_DIR" -xf -
     fi
-    log '以上清单列出源码/静态资源复制阶段会替换的已有路径；后续 npm install 还会更新 node_modules 依赖。'
+    log 'npm install 还会更新 node_modules 依赖；安装计划已列出 npm 管理的目录/锁文件，依赖包内部文件由 npm 批量管理且不逐项展开。'
 elif [[ "$INSTALL_DIR_OVERLAY" == true ]]; then
     overlay_excludes=(
         --exclude='.git' --exclude='node_modules' --exclude='data' --exclude='.wrangler'
         --exclude='coverage' --exclude='dist' --exclude='out' --exclude='tests'
-        --exclude='start-webdisk.sh'
+        --exclude='logs' --exclude='start-webdisk.sh'
     )
     if [[ -e "$INSTALL_DIR/.gitignore" || -L "$INSTALL_DIR/.gitignore" ]]; then
         overlay_excludes+=(--exclude='.gitignore')
     fi
     tar -C "$SOURCE_DIR" "${overlay_excludes[@]}" -cf - . \
-        | tar --keep-old-files -C "$INSTALL_DIR" -xf -
+        | tar --overwrite --touch -C "$INSTALL_DIR" -xf -
 else
     tar -C "$SOURCE_DIR" \
         --exclude='.git' --exclude='node_modules' --exclude='data' --exclude='.wrangler' \
         --exclude='coverage' --exclude='dist' --exclude='out' --exclude='tests' \
-        --exclude='start-webdisk.sh' -cf - . \
+        --exclude='logs' --exclude='start-webdisk.sh' -cf - . \
         | tar -C "$INSTALL_DIR" -xf -
+fi
+if [[ "$INSTALL_DIR_HAS_APP" == false && "$ASSETS_DIR" != "$INSTALL_DIR/public" ]]; then
+    mkdir -p "$ASSETS_DIR"
+    tar -C "$SOURCE_DIR/public" -cf - . | tar --overwrite --touch -C "$ASSETS_DIR" -xf -
 fi
 [[ -d "$ASSETS_DIR" ]] || die "静态资源目录不存在：$ASSETS_DIR"
 

@@ -12,9 +12,9 @@ bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/Limkco/webdisk
 
 程序会直接安装在当前目录，不新建 `webdisk` 子目录。数据库和文件数据放在程序目录的 `data/` 下：`data/webdisk.sqlite` 和 `data/storage/`。每次安装前会清理旧 npm 缓存和安装临时文件，不会删除 `data/`、应用日志或其他业务文件。安装完成后，把安装器打印的启动命令复制到 PaaS 面板即可；首次启动后访问 `/setup` 创建管理员。
 
-**更新代码：**先在 PaaS 面板停止应用，再回到原安装目录重复运行同一条一键命令；脚本会从 GitHub `main` 下载并更新 Webdisk 源码，再安装生产依赖。覆盖前，安装器会逐条列出源码和外置静态资源中将被替换的已有文件路径；新增文件不会列在覆盖清单中。数据库、文件数据、日志、已有 `.gitignore`、现有启动脚本中的路径/端口配置，以及不与新源码同名的自定义文件都会保留；`node_modules` 会由 npm 按新版本依赖重新核对（依赖文件不逐项列出）。与 Webdisk 源码同名的文件会更新，因此请先备份自行修改过的程序代码。脚本完成后，在 PaaS 面板重新启动应用以加载新代码。
+**更新代码：**先在 PaaS 面板停止应用，再回到原安装目录重复运行同一条一键命令；脚本会从 GitHub `main` 下载并更新 Webdisk 源码。写入前，安装器会完整逐项显示程序文件和外置静态资源的目标路径，并标明“安装”或“覆盖”；若会覆盖已有文件，必须在交互终端输入 `yes` 才会继续。没有交互终端时，先检查输出清单，再用 `INSTALL_OVERWRITE=true bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/Limkco/webdisk/main/scripts/install-paas.sh | bash'` 这条单次命令显式确认覆盖。数据库、文件数据、日志、已有 `.gitignore`、现有 Webdisk 启动脚本中的路径/端口配置，以及不与新源码同名的自定义文件会保留；`node_modules` 和依赖锁文件由 `npm install` 管理，清单会显示这些受影响路径。依赖目录内部由 npm 批量管理，不会逐个展开所有包内文件；npm 会输出依赖安装统计。与 Webdisk 源码同名的文件会更新，因此请先备份自行修改过的程序代码。脚本完成后，在 PaaS 面板重新启动应用以加载新代码。
 
-当前目录需可写且持久化；否则平台重建时数据可能丢失。安装到非空的其他应用目录时，安装器会安全合并：已有 `.gitignore` 不会被覆盖，其他同名文件冲突会停止。PaaS 建议提供 Node.js 22.13+ 和 npm 7+；不满足时脚本会尝试安装用户级 Node.js。仅支持 glibc Linux。旧版默认数据目录 `$HOME/.local/share/webdisk` 不会自动迁移，升级前请先备份旧数据。
+当前目录需可写且持久化；否则平台重建时数据可能丢失。安装到非空的其他应用目录时，安装器会逐项列出将新增、覆盖的文件，确认后才覆盖；已有 `.gitignore`、数据目录、日志会按保留规则处理。PaaS 建议提供 Node.js 22.13+ 和 npm 7+；不满足时脚本会尝试安装用户级 Node.js。仅支持 glibc Linux。旧版默认数据目录 `$HOME/.local/share/webdisk` 不会自动迁移，升级前请先备份旧数据。
 
 ### Linux systemd 一键安装（需要 root）
 
