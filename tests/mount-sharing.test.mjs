@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import { createTestApp, startFakeWebDAV, FileCtor } from './helpers/test-app.mjs';
 import { getSingleSourceUsage } from '../src/data.js';
+import Database from '../src/database.js';
 
 async function setup(t) {
     const webdav = await startFakeWebDAV();
@@ -148,6 +149,73 @@ test('普通用户可加密全局挂载根目录和远端子目录，且只影�
 
     const aliceRoot = await requestAs('alice', folderUrl(app, aliceAlias.id));
     assert.equal(aliceRoot.status, 200, 'Bob 加密自己的全局挂载别名，不应影响 Alice 的访问');
+});
+
+test('挂载 WebDAV 在线保存检测到成功响应但内容被截断时恢复原对象并保留版本', async t => {
+    const { app, webdav, requestAs, jsonAs, mount } = await setup(t);
+    const listing = await requestAs('admin', folderUrl(app, mount.id));
+    assert.equal(listing.status, 200, await listing.clone().text());
+    const seed = (await listing.json()).contents.files.find(file => file.name === 'seed.txt');
+    assert.ok(seed);
+
+    webdav.truncateNextPut(2);
+    const saved = await jsonAs('admin', '/api/file/save', {
+        id: seed.message_id,
+        content: 'replacement text that must be complete'
+    });
+    assert.equal(saved.status, 502, await saved.clone().text());
+    assert.match((await saved.json()).message, /校验未通过/);
+    assert.equal(webdav.objects.get('/seed.txt').toString(), 'seed', '原位写入失败后必须从归档副本恢复');
+
+    const current = await app.db.get('SELECT file_id, size FROM files WHERE message_id = ?', [seed.message_id]);
+    assert.equal(current.file_id, 'seed.txt');
+    assert.equal(current.size, 4);
+    const version = await app.db.get('SELECT file_id, size FROM file_versions WHERE message_id = ?', [seed.message_id]);
+    assert.ok(version, '覆盖前必须先登记可恢复的版本');
+    assert.equal(version.size, 4);
+    assert.equal(webdav.objects.get(`/${version.file_id}`).toString(), 'seed');
+});
+
+test('挂载 WebDAV PUT 返回错误时仍从已归档副本恢复原对象', async t => {
+    const { app, webdav, requestAs, jsonAs, mount } = await setup(t);
+    const listing = await requestAs('admin', folderUrl(app, mount.id));
+    assert.equal(listing.status, 200, await listing.clone().text());
+    const seed = (await listing.json()).contents.files.find(file => file.name === 'seed.txt');
+    assert.ok(seed);
+
+    webdav.failNext('PUT', '/seed.txt', 500);
+    const saved = await jsonAs('admin', '/api/file/save', { id: seed.message_id, content: 'replacement' });
+    assert.equal(saved.status, 502, await saved.clone().text());
+    assert.equal(webdav.objects.get('/seed.txt').toString(), 'seed');
+    assert.ok(webdav.requests.some(request => request.method === 'COPY' && request.url.includes('/seed.txt')),
+        'uncertain failed writes must explicitly restore the archived pre-image');
+    const current = await app.db.get('SELECT file_id, size FROM files WHERE message_id = ?', [seed.message_id]);
+    assert.equal(current.file_id, 'seed.txt');
+    assert.equal(current.size, 4);
+});
+
+test('挂载 WebDAV 无法登记旧版本时必须拒绝覆盖远端文件', async t => {
+    const { app, webdav, requestAs, jsonAs, mount } = await setup(t);
+    const listing = await requestAs('admin', folderUrl(app, mount.id));
+    assert.equal(listing.status, 200, await listing.clone().text());
+    const seed = (await listing.json()).contents.files.find(file => file.name === 'seed.txt');
+    assert.ok(seed);
+
+    const originalRun = Database.prototype.run;
+    Database.prototype.run = async function (sql, params) {
+        if (String(sql).includes('INSERT INTO file_versions')) throw new Error('simulated version index failure');
+        return await originalRun.call(this, sql, params);
+    };
+    try {
+        const putCount = webdav.requests.filter(request => request.method === 'PUT').length;
+        const saved = await jsonAs('admin', '/api/file/save', { id: seed.message_id, content: 'replacement' });
+        assert.equal(saved.status, 500);
+        assert.equal(webdav.objects.get('/seed.txt').toString(), 'seed', '无法保存回滚版本时不能覆写源对象');
+        assert.equal(webdav.requests.filter(request => request.method === 'PUT').length, putCount,
+            '版本登记失败时不得向原路径发送 PUT');
+    } finally {
+        Database.prototype.run = originalRun;
+    }
 });
 
 test('全局挂载默认向所有用户开放完整读写，并保留公开分享与远端删除清理', async (t) => {
