@@ -538,15 +538,71 @@ async function archiveOrRecycle(c, db, oldFile, userId) {
 
 // 挂载文件使用远端原路径作 file_id。覆盖前先 COPY 到隐藏的版本区，防止覆盖掉旧内容。
 async function archiveMountedFile(c, db, oldFile, userId, storage, sourceId) {
-    if (!oldFile || !oldFile.file_id) return;
+    if (!oldFile || !oldFile.file_id) return null;
     const versionKey = `.webdisk-versions/${userId}/${oldFile.message_id}/${crypto.randomUUID()}`;
     await storage.copy(oldFile.file_id, versionKey);
-    await archiveOrRecycle(c, db, {
-        ...oldFile,
-        file_id: versionKey,
-        storage_type: 'webdav',
-        storage_id: sourceId
-    }, userId);
+    // A mounted file is overwritten in place. Never proceed unless the copied pre-image
+    // is indexed as a version; archiveOrRecycle intentionally swallows indexing errors for
+    // ordinary replacement objects, which is unsafe when this copy is the only rollback.
+    await versions.addVersion(db, {
+        messageId: oldFile.message_id,
+        userId,
+        fileId: versionKey,
+        tgMessageId: oldFile.tg_message_id ?? null,
+        thumbFileId: oldFile.thumb_file_id ?? null,
+        storageType: 'webdav',
+        storageId: sourceId,
+        size: Number(oldFile.size) || 0
+    });
+    try {
+        const evicted = await versions.pruneVersions(db, oldFile.message_id, userId);
+        if (evicted.length > 0) recycleObjects(c, evicted, userId);
+    } catch (error) {
+        // Retaining extra history is safe; deleting the rollback copy is not.
+        console.warn('清理过期挂载文件版本失败，保留额外历史版本:', error.message);
+    }
+    return versionKey;
+}
+
+async function verifyWebDAVWrite(storage, fileId, userId, expectedBytes) {
+    const downloaded = await storage.download(fileId, userId);
+    if (!downloaded || (downloaded.status !== undefined && downloaded.status !== 200)) {
+        throw new Error(`unexpected read-back status: ${downloaded?.status ?? 'missing'}`);
+    }
+
+    const stream = downloaded.stream;
+    if (!stream) {
+        if (expectedBytes.byteLength === 0) return;
+        throw new Error('read-back returned no body');
+    }
+
+    const reader = stream.getReader();
+    let offset = 0;
+    try {
+        while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+            if (offset + chunk.byteLength > expectedBytes.byteLength) {
+                throw new Error('read-back body is longer than submitted content');
+            }
+            for (let index = 0; index < chunk.byteLength; index++) {
+                if (chunk[index] !== expectedBytes[offset + index]) {
+                    throw new Error('read-back bytes differ from submitted content');
+                }
+            }
+            offset += chunk.byteLength;
+        }
+    } catch (error) {
+        await reader.cancel().catch(() => {});
+        throw error;
+    } finally {
+        reader.releaseLock();
+    }
+
+    if (offset !== expectedBytes.byteLength) {
+        throw new Error(`read-back length ${offset} does not match submitted length ${expectedBytes.byteLength}`);
+    }
 }
 
 function resolveStoredSourceId(file, config, multiSource) {
@@ -2621,7 +2677,8 @@ app.post('/api/file/save', async (c) => {
         }
 
         const MAX_EDIT_BYTES = 5 * 1024 * 1024;
-        const contentBytes = new TextEncoder().encode(content).length;
+        const encodedContent = new TextEncoder().encode(content);
+        const contentBytes = encodedContent.byteLength;
         if (contentBytes > MAX_EDIT_BYTES) {
             return c.json({ success: false, message: '在线编辑内容不能超过 5 MB' }, 413);
         }
@@ -2662,6 +2719,9 @@ app.post('/api/file/save', async (c) => {
             }
         }
         if (!storage) return c.json({ success: false, message: '存储服务未配置' }, 500);
+        const targetStorageType = findStorage(config, targetStorageId)?.type
+            || fileInfo.storage_type || config.storageMode || null;
+        const verifyWebDAV = !!mountContext || targetStorageType === 'webdav';
 
         // 用户配额按当前用户可访问的文件记录统计，挂载内容也计入个人配额。
         const delta = contentBytes - (Number(fileInfo.size) || 0);
@@ -2676,7 +2736,7 @@ app.post('/api/file/save', async (c) => {
             if (sourceQuotaMsg) return c.json({ success: false, message: sourceQuotaMsg }, 413);
         }
 
-        const blob = new Blob([content], { type: 'text/plain; charset=utf-8' });
+        const blob = new Blob([encodedContent], { type: 'text/plain; charset=utf-8' });
         const mountedKey = mountContext
             ? toSafeStorageKey(fileInfo.file_id || joinMountedPath(mountContext.path, fileInfo.fileName))
             : null;
@@ -2694,14 +2754,64 @@ app.post('/api/file/save', async (c) => {
         };
 
         let up;
+        let mountedVersionKey = null;
+        if (mountContext && oldFile.file_id) {
+            // Do not enter the overwrite/rollback path unless the pre-image was archived and indexed.
+            mountedVersionKey = await archiveMountedFile(c, db, oldFile, user.id, storage, mountStorageId);
+        }
+
+        const rejectUnverifiedWebDAVWrite = async error => {
+            console.error('WebDAV save write/read-back verification failed:', error);
+            // Ordinary WebDAV saves write a new random object, so the database still points
+            // at the untouched old object even if cleanup of the rejected upload fails.
+            let originalPreserved = !mountContext;
+            if (mountContext) {
+                try {
+                    if (mountedVersionKey) await storage.copy(mountedVersionKey, mountedKey);
+                    else await storage.deleteObject(mountedKey);
+                    originalPreserved = true;
+                } catch (restoreError) {
+                    console.error('WebDAV save rollback failed; original content remains in version history when available:', restoreError);
+                }
+            } else if (up?.fileId) {
+                try {
+                    await storage.remove([{ file_id: up.fileId }], [], user.id);
+                } catch (cleanupError) {
+                    console.error('Failed to remove unverified WebDAV replacement object:', cleanupError);
+                }
+            }
+            return c.json({
+                success: false,
+                message: originalPreserved
+                    ? 'WebDAV 保存完整性校验未通过，本次修改已取消，原文件内容已保留。'
+                    : 'WebDAV 保存完整性校验未通过，自动恢复失败。请立即从版本历史恢复原内容。'
+            }, 502);
+        };
+
         if (mountContext) {
-            if (oldFile.file_id) await archiveMountedFile(c, db, oldFile, user.id, storage, mountStorageId);
-            up = await storage.putObject(mountedKey, blob, 'text/plain; charset=utf-8');
+            // A PUT may modify the remote object and still fail or lose its response. Treat
+            // both an adapter error and a mismatching read-back as uncertain writes to rollback.
+            try {
+                up = await storage.putObject(mountedKey, blob, 'text/plain; charset=utf-8');
+                await verifyWebDAVWrite(storage, mountedKey, user.id, encodedContent);
+            } catch (error) {
+                return await rejectUnverifiedWebDAVWrite(error);
+            }
         } else {
             // Telegram 等后端不接受 0 字节对象，仍按既有方式只在数据库登记空文件。
             up = contentBytes === 0
                 ? { fileId: '', thumbId: null, tgMessageId: null }
                 : await storage.upload(blob, fileInfo.fileName, 'text/plain; charset=utf-8', user.id, fileInfo.folder_id);
+
+            if (verifyWebDAV && up.fileId) {
+                try {
+                    // HTTP PUT success is not proof that the WebDAV server persisted every byte.
+                    // Read the object back before changing the database pointer or reporting success.
+                    await verifyWebDAVWrite(storage, up.fileId, user.id, encodedContent);
+                } catch (error) {
+                    return await rejectUnverifiedWebDAVWrite(error);
+                }
+            }
         }
 
         await data.updateFile(db, id, {

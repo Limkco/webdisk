@@ -110,6 +110,26 @@ test('file save writes replacements to the file’s explicit non-default storage
     assert.equal((await app.db.get('SELECT storage_id FROM file_versions WHERE message_id = ?', [file.message_id])).storage_id, 'source-a');
 });
 
+test('WebDAV file save verifies stored bytes and keeps the previous object when the server truncates a PUT', async t => {
+    const { app, remote } = await webdavApp(t);
+    const file = await fileRow(app, 'truncated-edit.txt', app.accounts.tester.rootId, 'original complete text');
+    const originalKey = file.file_id;
+
+    // Simulate a WebDAV server that returns 201 but persists only a prefix of the request body.
+    remote.truncateNextPut(6);
+    const saved = await app.save(file.message_id, 'replacement content that must not be truncated');
+    assert.equal(saved.status, 502, await saved.clone().text());
+    assert.match((await saved.json()).message, /校验未通过/);
+
+    const current = await app.db.get('SELECT file_id, size FROM files WHERE message_id = ?', [file.message_id]);
+    assert.equal(current.file_id, originalKey, 'the database pointer must remain on the known-good object');
+    assert.equal(current.size, Buffer.byteLength('original complete text'));
+    assert.equal(remote.objects.get(`/${originalKey}`).toString(), 'original complete text');
+    assert.equal(remote.objects.size, 1, 'the unverified replacement should be removed');
+    assert.equal((await app.db.get('SELECT COUNT(*) AS n FROM file_versions WHERE message_id = ?', [file.message_id])).n, 0,
+        'failed saves must not archive or replace the known-good current version');
+});
+
 test('file save handles missing storage, empty contents, archival, and adapter failures safely', async t => {
     const appNoStorage = await createTestApp({ config: {} });
     t.after(() => appNoStorage.d1.close());

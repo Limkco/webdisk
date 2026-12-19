@@ -25,6 +25,7 @@ export function startFakeWebDAV() {
     const requests = [];
     const failures = new Map();
     const holds = new Map();
+    let nextPutTruncation = null;
 
     const normalizePath = (value) => {
         const pathname = String(value || '/').split('?')[0].replace(/\/+$/, '') || '/';
@@ -33,6 +34,10 @@ export function startFakeWebDAV() {
     const failNext = (method, path, status = 503, body = '') => {
         const key = `${String(method).toUpperCase()} ${normalizePath(path)}`;
         failures.set(key, [...(failures.get(key) || []), { status, body }]);
+    };
+    const truncateNextPut = byteLength => {
+        if (!Number.isSafeInteger(byteLength) || byteLength < 0) throw new TypeError('byteLength must be a non-negative integer');
+        nextPutTruncation = byteLength;
     };
     const holdNext = (method, path) => {
         const key = `${String(method).toUpperCase()} ${normalizePath(path)}`;
@@ -145,7 +150,11 @@ export function startFakeWebDAV() {
                 case 'PUT': {
                     if (req.headers['if-none-match'] === '*' && objects.has(path)) { res.writeHead(412); res.end(); break; }
                     ensureParents(path);
-                    objects.set(path, body);
+                    const storedBody = nextPutTruncation === null
+                        ? body
+                        : body.subarray(0, Math.min(body.length, nextPutTruncation));
+                    nextPutTruncation = null;
+                    objects.set(path, storedBody);
                     objectTypes.set(path, req.headers['content-type'] || 'application/octet-stream');
                     res.writeHead(201);
                     res.end();
@@ -248,7 +257,7 @@ export function startFakeWebDAV() {
     return new Promise((resolve) => {
         server.listen(0, '127.0.0.1', () => {
             const { port } = server.address();
-            resolve({ server, objects, directories, requests, failNext, holdNext, endpoint: `http://127.0.0.1:${port}` });
+            resolve({ server, objects, directories, requests, failNext, holdNext, truncateNextPut, endpoint: `http://127.0.0.1:${port}` });
         });
     });
 }
