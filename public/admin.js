@@ -57,6 +57,7 @@
             loadInvites();
             loadMetrics();
             loadAudit();
+            if (typeof loadFileSaveOperations === 'function') loadFileSaveOperations();
 
         } catch (e) {
             console.error(e);

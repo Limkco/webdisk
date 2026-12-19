@@ -19,6 +19,8 @@ function safeKeyWithTrailingSlash(key, { allowRoot = false } = {}) {
     return safeKey && /[\\/]\s*$/.test(key) ? `${safeKey}/` : safeKey;
 }
 
+const isSaveProtocolProbeKey = key => /^\.webdisk-save-probes(?:\/|$)/i.test(String(key || '').replace(/^\/+/, ''));
+
 function decodeXmlEntities(value) {
     return String(value)
         .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
@@ -61,11 +63,15 @@ export class S3Storage {
         return `${this.endpoint}/${encodeURIComponent(this.bucketName)}/${encodeKey(safeKey)}`;
     }
 
-    async upload(file, fileName, contentType, userId, folderId) {
-        const key = buildObjectKey(userId, folderId, fileName);
+    async upload(file, fileName, contentType, userId, folderId, options = {}) {
+        const key = options?.key ? safeKeyWithTrailingSlash(options.key) : buildObjectKey(userId, folderId, fileName);
+        const headers = { 'Content-Type': contentType || 'application/octet-stream' };
+        // Save transactions use an operation-specific random key. Conditional creation prevents
+        // an unexpected collision from replacing an object that belongs to another writer.
+        if (options?.overwrite === false) headers['If-None-Match'] = '*';
         const res = await this.client.fetch(this.objectUrl(key), {
             method: 'PUT',
-            headers: { 'Content-Type': contentType || 'application/octet-stream' },
+            headers,
             body: file
         });
 
@@ -279,6 +285,6 @@ export class S3Storage {
         if (continuationToken) {
             throw new Error('S3 List Error: listing exceeded the 50-page safety limit');
         }
-        return files;
+        return files.filter(file => !isSaveProtocolProbeKey(file.fileId));
     }
 }

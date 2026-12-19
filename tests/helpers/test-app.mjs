@@ -24,6 +24,7 @@ export function startFakeWebDAV() {
     const objectTypes = new Map();
     const requests = [];
     const failures = new Map();
+    const droppedResponses = new Map();
     const holds = new Map();
     let nextPutTruncation = null;
 
@@ -34,6 +35,15 @@ export function startFakeWebDAV() {
     const failNext = (method, path, status = 503, body = '') => {
         const key = `${String(method).toUpperCase()} ${normalizePath(path)}`;
         failures.set(key, [...(failures.get(key) || []), { status, body }]);
+    };
+    const failNextMethod = (method, status = 503, body = '') => {
+        const key = `${String(method).toUpperCase()} *`;
+        failures.set(key, [...(failures.get(key) || []), { status, body }]);
+    };
+    const dropNextResponse = (method, path = '*') => {
+        const normalizedPath = path === '*' ? '*' : normalizePath(path);
+        const key = `${String(method).toUpperCase()} ${normalizedPath}`;
+        droppedResponses.set(key, (droppedResponses.get(key) || 0) + 1);
     };
     const truncateNextPut = byteLength => {
         if (!Number.isSafeInteger(byteLength) || byteLength < 0) throw new TypeError('byteLength must be a non-negative integer');
@@ -104,14 +114,28 @@ export function startFakeWebDAV() {
                 hold.signalStarted();
                 await hold.gate;
             }
-            const pendingFailures = failures.get(failureKey) || [];
+            const methodFailureKey = `${req.method} *`;
+            const matchedFailureKey = failures.has(failureKey) ? failureKey : methodFailureKey;
+            const pendingFailures = failures.get(matchedFailureKey) || [];
             if (pendingFailures.length) {
                 const failure = pendingFailures.shift();
-                if (pendingFailures.length) failures.set(failureKey, pendingFailures);
-                else failures.delete(failureKey);
+                if (pendingFailures.length) failures.set(matchedFailureKey, pendingFailures);
+                else failures.delete(matchedFailureKey);
                 res.writeHead(failure.status, failure.body ? { 'Content-Type': 'application/xml; charset=utf-8' } : {});
                 res.end(failure.body);
                 return;
+            }
+
+            const exactDropKey = `${req.method} ${path}`;
+            const wildcardDropKey = `${req.method} *`;
+            const matchedDropKey = droppedResponses.has(exactDropKey) ? exactDropKey
+                : (droppedResponses.has(wildcardDropKey) ? wildcardDropKey : null);
+            let dropResponse = false;
+            if (matchedDropKey) {
+                const remaining = droppedResponses.get(matchedDropKey) - 1;
+                dropResponse = true;
+                if (remaining > 0) droppedResponses.set(matchedDropKey, remaining);
+                else droppedResponses.delete(matchedDropKey);
             }
 
             switch (req.method) {
@@ -156,6 +180,7 @@ export function startFakeWebDAV() {
                     nextPutTruncation = null;
                     objects.set(path, storedBody);
                     objectTypes.set(path, req.headers['content-type'] || 'application/octet-stream');
+                    if (dropResponse) { res.destroy(); break; }
                     res.writeHead(201);
                     res.end();
                     break;
@@ -243,6 +268,7 @@ export function startFakeWebDAV() {
                         objectTypes.delete(path);
                         ensureParents(target);
                     }
+                    if (dropResponse) { res.destroy(); break; }
                     res.writeHead(targetExists ? 204 : 201);
                     res.end();
                     break;
@@ -257,7 +283,7 @@ export function startFakeWebDAV() {
     return new Promise((resolve) => {
         server.listen(0, '127.0.0.1', () => {
             const { port } = server.address();
-            resolve({ server, objects, directories, requests, failNext, holdNext, truncateNextPut, endpoint: `http://127.0.0.1:${port}` });
+            resolve({ server, objects, directories, requests, failNext, failNextMethod, dropNextResponse, holdNext, truncateNextPut, endpoint: `http://127.0.0.1:${port}` });
         });
     });
 }
@@ -382,7 +408,9 @@ export async function createTestApp({ config = {}, env = {}, users = null } = {}
         return request(`/upload?folderId=${target}&conflictMode=${conflictMode}`, { method: 'POST', body: form });
     };
 
-    const save = (id, content) => json('/api/file/save', { id, content });
+    const save = (id, content, operationId = null) => json('/api/file/save', {
+        id, content, ...(operationId ? { operationId } : {})
+    });
 
     const settle = () => Promise.allSettled(pending);
     const closeDatabase = d1.close.bind(d1);

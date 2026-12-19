@@ -25,7 +25,7 @@ const MIME_TYPES = new Map([
     ['.wav', 'audio/wav'], ['.webm', 'video/webm'], ['.webp', 'image/webp'], ['.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'],
     ['.zip', 'application/zip']
 ]);
-const isInternalKey = key => /^(?:\.webdisk-versions|\.webdisk-trash)(?:\/|$)/i.test(String(key || ''));
+const isInternalKey = key => /^(?:\.webdisk-versions|\.webdisk-trash|\.webdisk-save-probes)(?:\/|$)/i.test(String(key || ''));
 const isTemporaryName = name => /^\.webdisk-(?:upload|copy)-[a-f\d-]+\.tmp$/i.test(String(name || ''));
 const hasTemporarySegment = key => String(key || '').split('/').some(isTemporaryName);
 
@@ -222,9 +222,9 @@ export class LocalStorage {
         }
     }
 
-    async upload(file, fileName, contentType, userId, folderId) {
-        const key = buildObjectKey(userId, folderId, fileName);
-        return await this.putObject(key, file, contentType);
+    async upload(file, fileName, contentType, userId, folderId, options = {}) {
+        const key = options?.key || buildObjectKey(userId, folderId, fileName);
+        return await this.putObject(key, file, contentType, { overwrite: options?.overwrite !== false });
     }
 
     async download(fileId, userId, options = {}) {

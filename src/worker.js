@@ -283,6 +283,17 @@ function storageForRow(c, row) {
     }
 }
 
+function storageIdForFileRow(row, config = {}) {
+    if (row?.storage_id) return String(row.storage_id);
+    const fallbackId = defaultStorageId(config);
+    const mode = row?.storage_type;
+    if (!mode || mode === 'imported') return fallbackId;
+    const sameType = listStorages(config).filter(source => source.type === mode);
+    if (!sameType.length) return fallbackId;
+    const preferred = sameType.find(source => source.id === fallbackId) || sameType[0];
+    return preferred?.enabled === false ? fallbackId : (preferred?.id || fallbackId);
+}
+
 function resolveStorageForCleanup(row, config = {}, env = {}, fallback = null, sourceIdHint = null) {
     const sourceId = row?.storage_id || row?.mount_source_id || sourceIdHint;
     const resolvedRow = sourceId && !row?.storage_id ? { ...row, storage_id: sourceId } : row;
@@ -536,11 +547,89 @@ async function archiveOrRecycle(c, db, oldFile, userId) {
     }
 }
 
-// 挂载文件使用远端原路径作 file_id。覆盖前先 COPY 到隐藏的版本区，防止覆盖掉旧内容。
-async function archiveMountedFile(c, db, oldFile, userId, storage, sourceId) {
+async function assertWebDAVObjectsEqual(storage, leftKey, rightKey, userId, expectedLength = null) {
+    const [left, right] = await Promise.all([
+        storage.download(leftKey, userId),
+        storage.download(rightKey, userId)
+    ]);
+    for (const result of [left, right]) {
+        if (!result || (result.status !== undefined && result.status !== 200)) {
+            throw new Error(`WebDAV archive verification returned status ${result?.status ?? 'missing'}`);
+        }
+    }
+
+    for (const result of [left, right]) {
+        if (!result.stream) {
+            const headers = result.headers || {};
+            const lengthHeader = headers['Content-Length'] ?? headers['content-length'];
+            if ((expectedLength !== null && expectedLength > 0)
+                || lengthHeader === undefined || Number(lengthHeader) !== 0) {
+                throw new Error('WebDAV archive verification returned no body for an object with unknown or nonzero length');
+            }
+        }
+    }
+    const states = [left, right].map(result => ({
+        reader: result.stream?.getReader() || null,
+        chunk: new Uint8Array(0),
+        offset: 0,
+        done: !result.stream
+    }));
+    const pull = async state => {
+        while (state.reader && !state.done && state.offset >= state.chunk.byteLength) {
+            const next = await state.reader.read();
+            state.done = next.done;
+            state.chunk = next.value
+                ? (next.value instanceof Uint8Array ? next.value : new Uint8Array(next.value))
+                : new Uint8Array(0);
+            state.offset = 0;
+        }
+    };
+
+    let comparedTotal = 0;
+    try {
+        while (true) {
+            await Promise.all(states.map(pull));
+            const [a, b] = states;
+            const availableA = a.chunk.byteLength - a.offset;
+            const availableB = b.chunk.byteLength - b.offset;
+            const endedA = a.done && availableA === 0;
+            const endedB = b.done && availableB === 0;
+            if (endedA || endedB) {
+                if (endedA && endedB) {
+                    if (expectedLength !== null && expectedLength >= 0 && comparedTotal !== expectedLength) {
+                        throw new Error('WebDAV archived object length does not match the recorded original size');
+                    }
+                    return;
+                }
+                throw new Error('WebDAV archived object length differs from the original');
+            }
+            if (availableA === 0 || availableB === 0) continue;
+
+            const compared = Math.min(availableA, availableB);
+            for (let index = 0; index < compared; index++) {
+                if (a.chunk[a.offset + index] !== b.chunk[b.offset + index]) {
+                    throw new Error('WebDAV archived object bytes differ from the original');
+                }
+            }
+            a.offset += compared;
+            b.offset += compared;
+            comparedTotal += compared;
+        }
+    } catch (error) {
+        await Promise.all(states.map(state => state.reader?.cancel().catch(() => {})));
+        throw error;
+    } finally {
+        for (const state of states) state.reader?.releaseLock();
+    }
+}
+
+// 挂载文件使用远端原路径作 file_id。覆盖前先 COPY 到隐藏的版本区，并核对副本字节。
+async function archiveMountedFile(c, db, oldFile, userId, storage, sourceId, requestedVersionKey = null, { prune = true } = {}) {
     if (!oldFile || !oldFile.file_id) return null;
-    const versionKey = `.webdisk-versions/${userId}/${oldFile.message_id}/${crypto.randomUUID()}`;
+    const versionKey = requestedVersionKey || `.webdisk-versions/${userId}/${oldFile.message_id}/${crypto.randomUUID()}`;
     await storage.copy(oldFile.file_id, versionKey);
+    await assertWebDAVObjectsEqual(storage, oldFile.file_id, versionKey, userId,
+        Number.isSafeInteger(Number(oldFile.size)) && Number(oldFile.size) > 0 ? Number(oldFile.size) : null);
     // A mounted file is overwritten in place. Never proceed unless the copied pre-image
     // is indexed as a version; archiveOrRecycle intentionally swallows indexing errors for
     // ordinary replacement objects, which is unsafe when this copy is the only rollback.
@@ -554,12 +643,14 @@ async function archiveMountedFile(c, db, oldFile, userId, storage, sourceId) {
         storageId: sourceId,
         size: Number(oldFile.size) || 0
     });
-    try {
-        const evicted = await versions.pruneVersions(db, oldFile.message_id, userId);
-        if (evicted.length > 0) recycleObjects(c, evicted, userId);
-    } catch (error) {
-        // Retaining extra history is safe; deleting the rollback copy is not.
-        console.warn('清理过期挂载文件版本失败，保留额外历史版本:', error.message);
+    if (prune) {
+        try {
+            const evicted = await versions.pruneVersions(db, oldFile.message_id, userId);
+            if (evicted.length > 0) recycleObjects(c, evicted, userId);
+        } catch (error) {
+            // Retaining extra history is safe; deleting the rollback copy is not.
+            console.warn('清理过期挂载文件版本失败，保留额外历史版本:', error.message);
+        }
     }
     return versionKey;
 }
@@ -603,6 +694,1193 @@ async function verifyWebDAVWrite(storage, fileId, userId, expectedBytes) {
     if (offset !== expectedBytes.byteLength) {
         throw new Error(`read-back length ${offset} does not match submitted length ${expectedBytes.byteLength}`);
     }
+}
+
+async function sha256Hex(bytes) {
+    const digest = await crypto.subtle.digest('SHA-256', bytes);
+    return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+async function webDAVObjectMatchesDigest(storage, fileId, userId, expectedLength, expectedDigest, metadata = null) {
+    if (metadata && Number(metadata.size) !== expectedLength) return false;
+    const downloaded = await storage.download(fileId, userId);
+    if (!downloaded || (downloaded.status !== undefined && downloaded.status !== 200)) {
+        throw new Error(`WebDAV object identity check returned status ${downloaded?.status ?? 'missing'}`);
+    }
+    if (!downloaded.stream) {
+        const lengthHeader = downloaded.headers?.['Content-Length'] ?? downloaded.headers?.['content-length'];
+        if (expectedLength !== 0 || lengthHeader === undefined || Number(lengthHeader) !== 0) return false;
+        return expectedDigest === await sha256Hex(new Uint8Array(0));
+    }
+
+    const reader = downloaded.stream.getReader();
+    const chunks = [];
+    let length = 0;
+    try {
+        while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+            length += chunk.byteLength;
+            if (length > expectedLength) {
+                await reader.cancel().catch(() => {});
+                return false;
+            }
+            chunks.push(chunk);
+        }
+    } catch (error) {
+        await reader.cancel().catch(() => {});
+        throw error;
+    } finally {
+        reader.releaseLock();
+    }
+
+    if (length !== expectedLength) return false;
+    const bytes = new Uint8Array(length);
+    let offset = 0;
+    for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.byteLength;
+    }
+    return await sha256Hex(bytes) === expectedDigest;
+}
+
+const FILE_SAVE_LEASE_MS = 5 * 60 * 1000;
+
+function fileSaveError(message, status = 502, cause = null, operationId = null) {
+    const error = new Error(message, cause ? { cause } : undefined);
+    error.status = status;
+    const relatedOperationId = operationId || cause?.operationId;
+    if (typeof relatedOperationId === 'string' && relatedOperationId) error.operationId = relatedOperationId;
+    return error;
+}
+
+const isValidFileSaveOperationId = value => typeof value === 'string'
+    && /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(value);
+
+function fileSaveOperationMatchesCurrent(operation, file) {
+    if (!file) return false;
+    const expectedFileId = operation.new_file_id
+        ?? (operation.mode === 'mounted' ? operation.target_key : operation.staging_key);
+    return String(file.file_id || '') === String(expectedFileId || '')
+        && Number(file.size || 0) === Number(operation.new_size || 0)
+        && Number(file.date || 0) === Number(operation.new_date || 0)
+        && String(file.storage_type || '') === String(operation.storage_type || 'webdav')
+        && String(file.storage_id || '') === String(operation.storage_id || '')
+        && String(file.tg_message_id ?? '') === String(operation.new_tg_message_id ?? '')
+        && Number(file.is_deleted || 0) === 0 && file.deleted_at == null;
+}
+
+function saveOperationMatchesOriginal(operation, file) {
+    if (!file) return false;
+    return Number(file.id) === Number(operation.file_row_id)
+        && String(file.message_id || '') === String(operation.message_id || '')
+        && String(file.file_id || '') === String(operation.old_file_id || '')
+        && Number(file.size || 0) === Number(operation.old_size || 0)
+        && Number(file.date || 0) === Number(operation.old_date || 0)
+        && Number(file.folder_id ?? 0) === Number(operation.old_folder_id ?? 0)
+        && String(file.fileName || '') === String(operation.old_file_name || '')
+        && String(file.storage_id || '') === String(operation.old_storage_id || '')
+        && String(file.storage_type || '') === String(operation.old_storage_type || '')
+        && Number(file.is_deleted || 0) === 0 && file.deleted_at == null;
+}
+
+async function insertFileSaveOperation(db, operation) {
+    const now = Date.now();
+    try {
+        const inserted = await db.run(
+            `INSERT OR IGNORE INTO file_save_operations
+             (operation_id, active_key, message_id, user_id, file_row_id, storage_id, storage_type, mode, state,
+              needs_restore, old_file_id, old_size, old_date, old_tg_message_id, old_thumb_file_id,
+              old_storage_id, old_storage_type, old_file_name, old_folder_id, target_key, staging_key,
+              backup_key, new_file_id, new_thumb_file_id, new_tg_message_id, new_size, new_sha256,
+              new_date, lease_token, lease_until, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'preparing', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [operation.operation_id, operation.active_key, operation.message_id, operation.user_id,
+                operation.file_row_id, operation.storage_id, operation.storage_type || 'webdav', operation.mode,
+                operation.old_file_id, operation.old_size, operation.old_date,
+                operation.old_tg_message_id ?? null, operation.old_thumb_file_id ?? null,
+                operation.old_storage_id ?? null, operation.old_storage_type ?? null,
+                operation.old_file_name ?? null, operation.old_folder_id ?? null,
+                operation.target_key, operation.staging_key, operation.backup_key,
+                operation.new_file_id ?? null, operation.new_thumb_file_id ?? null,
+                operation.new_tg_message_id ?? null, operation.new_size, operation.new_sha256,
+                operation.new_date, operation.lease_token, now + FILE_SAVE_LEASE_MS, now, now]
+        );
+        if (Number(inserted?.meta?.changes || 0) !== 1) {
+            const active = await db.get(
+                'SELECT operation_id FROM file_save_operations WHERE active_key = ?',
+                [operation.active_key]
+            );
+            if (active) throw fileSaveError('该文件已有保存操作正在进行，请稍后重试。', 409, null, active.operation_id);
+            const duplicate = await db.get(
+                'SELECT operation_id FROM file_save_operations WHERE operation_id = ?',
+                [operation.operation_id]
+            );
+            if (duplicate) throw fileSaveError('保存操作 ID 已使用，请刷新状态后重试。', 409, null, duplicate.operation_id);
+            throw new Error('保存操作日志未插入');
+        }
+        operation.state = 'preparing';
+        operation.needs_restore = 0;
+        operation.lease_until = now + FILE_SAVE_LEASE_MS;
+        operation.updated_at = now;
+    } catch (error) {
+        if (/unique constraint/i.test(error.message || '')) {
+            const active = await db.get(
+                'SELECT operation_id FROM file_save_operations WHERE active_key = ?',
+                [operation.active_key]
+            ).catch(() => null);
+            if (active) throw fileSaveError('该文件已有保存操作正在进行，请稍后重试。', 409, error, active.operation_id);
+            const duplicate = await db.get(
+                'SELECT operation_id FROM file_save_operations WHERE operation_id = ?',
+                [operation.operation_id]
+            ).catch(() => null);
+            throw fileSaveError('保存操作 ID 已使用，请刷新状态后重试。', 409, error, duplicate?.operation_id || null);
+        }
+        throw error;
+    }
+}
+
+async function updateFileSaveOperation(db, operation, state, {
+    needsRestore = operation.needs_restore,
+    lastError = null,
+    leaseMs = FILE_SAVE_LEASE_MS
+} = {}) {
+    const now = Date.now();
+    let result = null;
+    let writeError = null;
+    try {
+        result = await db.run(
+            `UPDATE file_save_operations
+             SET state = ?, needs_restore = ?, upload_complete = ?, lease_until = ?, last_error = ?, updated_at = ?,
+                 target_key = ?, new_file_id = ?, new_thumb_file_id = ?, new_tg_message_id = ?
+             WHERE operation_id = ? AND lease_token = ? AND state NOT IN ('committed', 'rolled_back', 'uncertain')`,
+            [state, needsRestore ? 1 : 0, operation.upload_complete ? 1 : 0,
+                now + leaseMs, lastError ? String(lastError).slice(0, 1000) : null,
+                now, operation.target_key || '', operation.new_file_id ?? null,
+                operation.new_thumb_file_id ?? null, operation.new_tg_message_id ?? null,
+                operation.operation_id, operation.lease_token]
+        );
+    } catch (error) {
+        writeError = error;
+    }
+    if (writeError || (result?.meta?.changes || 0) !== 1) {
+        const current = await db.get(
+            `SELECT state, lease_token, target_key, new_file_id, new_thumb_file_id, new_tg_message_id, upload_complete
+             FROM file_save_operations WHERE operation_id = ?`,
+            [operation.operation_id]
+        );
+        const matches = current?.lease_token === operation.lease_token
+            && current.state === state
+            && String(current.target_key || '') === String(operation.target_key || '')
+            && (current.new_file_id ?? null) === (operation.new_file_id ?? null)
+            && (current.new_thumb_file_id ?? null) === (operation.new_thumb_file_id ?? null)
+            && (current.new_tg_message_id ?? null) === (operation.new_tg_message_id ?? null)
+            && Number(current.upload_complete || 0) === (operation.upload_complete ? 1 : 0);
+        if (!matches) {
+            if (writeError) throw writeError;
+            throw new Error('保存事务日志已被其他请求接管或状态已变化');
+        }
+    }
+    operation.state = state;
+    operation.needs_restore = needsRestore ? 1 : 0;
+    operation.lease_until = now + leaseMs;
+    operation.updated_at = now;
+    operation.last_error = lastError ? String(lastError).slice(0, 1000) : null;
+}
+
+async function markFileSaveOperationTerminal(db, operation, state, error = null) {
+    const now = Date.now();
+    const result = await db.run(
+        `UPDATE file_save_operations
+         SET state = ?, active_key = NULL, needs_restore = 0, lease_until = 0,
+             last_error = ?, updated_at = ?
+         WHERE operation_id = ? AND lease_token = ? AND state NOT IN ('committed', 'rolled_back')`,
+        [state, error ? String(error).slice(0, 1000) : null, now,
+            operation.operation_id, operation.lease_token]
+    );
+    if ((result?.meta?.changes || 0) !== 1) {
+        const current = await db.get('SELECT state FROM file_save_operations WHERE operation_id = ?', [operation.operation_id]);
+        if (current?.state !== state) throw new Error('无法完成保存事务日志');
+    }
+    operation.state = state;
+    operation.active_key = null;
+    operation.needs_restore = 0;
+    operation.lease_until = 0;
+    operation.updated_at = now;
+}
+
+async function readFileSaveOperationState(db, operation) {
+    const [journal, file] = await Promise.all([
+        db.get('SELECT * FROM file_save_operations WHERE operation_id = ?', [operation.operation_id]),
+        db.get(`SELECT id, message_id, fileName, file_id, size, date, folder_id, tg_message_id,
+                       thumb_file_id, storage_type, storage_id, is_deleted, deleted_at
+                FROM files WHERE id = ? AND user_id = ?`,
+            [operation.file_row_id, operation.user_id])
+    ]);
+    return {
+        journal,
+        file,
+        committed: journal?.state === 'committed' || fileSaveOperationMatchesCurrent(operation, file)
+    };
+}
+
+async function markDetectedFileSaveCommitted(db, operation) {
+    const now = Date.now();
+    await db.run(
+        `UPDATE file_save_operations
+         SET state = 'committed', active_key = NULL, needs_restore = 0, lease_until = 0,
+             last_error = NULL, updated_at = ?
+         WHERE operation_id = ? AND state NOT IN ('committed', 'rolled_back')`,
+        [now, operation.operation_id]
+    );
+    operation.state = 'committed';
+    operation.active_key = null;
+    operation.needs_restore = 0;
+    operation.lease_until = 0;
+}
+
+async function deleteWebDAVObjectIfKey(storage, key) {
+    if (!key) return;
+    await storage.deleteObject(key);
+}
+
+async function deletePendingSaveObject(storage, operation, fileId = operation.new_file_id) {
+    const storageType = operation.storage_type || 'webdav';
+    if (storageType === 'telegram') {
+        if (operation.new_tg_message_id == null) {
+            throw new Error('Telegram 消息 ID 未知，无法安全删除不确定的上传结果');
+        }
+        await storage.remove([{
+            file_id: fileId || '',
+            tg_message_id: operation.new_tg_message_id,
+            thumb_file_id: operation.new_thumb_file_id ?? null
+        }], [], operation.user_id);
+        return;
+    }
+    if (!fileId) return;
+    if (typeof storage.deleteObject === 'function') {
+        await storage.deleteObject(fileId);
+        return;
+    }
+    if (typeof storage.remove === 'function') {
+        await storage.remove([{ file_id: fileId }], [], operation.user_id);
+        return;
+    }
+    throw new Error(`${storageType} adapter cannot remove an uncommitted save object`);
+}
+
+async function recoverNonWebDAVSaveOperation(db, operation, storage) {
+    const { journal, file, committed } = await readFileSaveOperationState(db, operation);
+    if (committed) {
+        if (journal?.state !== 'committed') await markDetectedFileSaveCommitted(db, operation);
+        return;
+    }
+
+    const storageType = operation.storage_type || 'webdav';
+    if (storageType === 'telegram' && operation.new_tg_message_id == null) {
+        // sendDocument has no idempotency key and Telegram exposes no Bot API to search the
+        // bot's outgoing chat history. A lost response therefore cannot be resolved safely.
+        await markFileSaveOperationTerminal(db, operation, 'uncertain',
+            'Telegram 上传响应丢失且没有消息 ID；原文件仍有效，远端可能有孤立消息，需人工检查。');
+        return;
+    }
+
+    if (!saveOperationMatchesOriginal(operation, file)) {
+        if (Number(operation.upload_complete) === 1) {
+            await deletePendingSaveObject(storage, operation);
+        }
+        await markFileSaveOperationTerminal(db, operation, 'rolled_back',
+            '文件元数据在恢复期间发生变化；未提交本次保存。');
+        return;
+    }
+
+    const newFileId = operation.new_file_id ?? operation.target_key ?? '';
+    const emptySave = Number(operation.new_size) === 0 && !newFileId;
+    let objectExists = false;
+    let matches = emptySave;
+    if (newFileId) {
+        const metadata = storageType === 'telegram' ? null : await storage.head(newFileId);
+        objectExists = storageType === 'telegram' || !!metadata;
+        if (objectExists) {
+            matches = await webDAVObjectMatchesDigest(
+                storage, newFileId, operation.user_id,
+                Number(operation.new_size), operation.new_sha256, metadata
+            );
+        }
+    }
+
+    if (matches) {
+        operation.new_file_id = newFileId;
+        operation.upload_complete = 1;
+        if (!['staged', 'replaced'].includes(operation.state)) {
+            await updateFileSaveOperation(db, operation, 'replaced', { needsRestore: false });
+        }
+        await commitFileSaveOperation(db, operation);
+        return;
+    }
+
+    if (objectExists && Number(operation.upload_complete) === 1) {
+        await deletePendingSaveObject(storage, operation, newFileId);
+    }
+    const reason = objectExists
+        ? '远端保存对象与操作日志中的长度或 SHA-256 不符；未提交该对象。'
+        : '远端保存对象不存在；原文件保持不变。';
+    await markFileSaveOperationTerminal(db, operation, 'rolled_back', reason);
+}
+
+// The SQL table keeps its v14 WebDAV name for upgrade compatibility, but recovery handles
+// immutable-object saves for every backend plus the mounted-WebDAV replacement protocol.
+async function recoverPendingFileSaveOperations(c, db, onlyActiveKey = null) {
+    const now = Date.now();
+    const params = [now];
+    let activeFilter = '';
+    if (onlyActiveKey) {
+        activeFilter = ' AND active_key = ?';
+        params.push(onlyActiveKey);
+    }
+    const pending = await db.all(
+        `SELECT * FROM file_save_operations
+         WHERE active_key IS NOT NULL AND state NOT IN ('committed', 'rolled_back') AND lease_until <= ?${activeFilter}
+         ORDER BY created_at ASC LIMIT 20`,
+        params
+    );
+
+    for (const operation of pending) {
+        const recoveryToken = crypto.randomUUID();
+        const claimed = await db.run(
+            `UPDATE file_save_operations
+             SET lease_token = ?, lease_until = ?, updated_at = ?
+             WHERE operation_id = ? AND active_key IS NOT NULL AND lease_until <= ?
+               AND state NOT IN ('committed', 'rolled_back')`,
+            [recoveryToken, now + FILE_SAVE_LEASE_MS, now, operation.operation_id, now]
+        );
+        if ((claimed?.meta?.changes || 0) !== 1) continue;
+        operation.lease_token = recoveryToken;
+        operation.lease_until = now + FILE_SAVE_LEASE_MS;
+
+        const storageType = operation.storage_type || 'webdav';
+        const storage = storageForRow(c, { storage_id: operation.storage_id, storage_type: storageType });
+        if (storageType !== 'webdav') {
+            const hasRemoteObject = Boolean(operation.new_file_id || operation.target_key || operation.new_tg_message_id);
+            if (hasRemoteObject && (!storage || typeof storage.download !== 'function'
+                || (storageType !== 'telegram' && typeof storage.head !== 'function')
+                || (storageType === 'telegram' && typeof storage.remove !== 'function')
+                || (storageType !== 'telegram' && typeof storage.remove !== 'function' && typeof storage.deleteObject !== 'function'))) {
+                try {
+                    await updateFileSaveOperation(db, operation, 'rollback_pending', {
+                        needsRestore: false,
+                        lastError: `${storageType} 存储源不可用，等待保存恢复重试。`
+                    });
+                } catch (error) {
+                    console.error('无法延期文件保存事务恢复:', error);
+                }
+                continue;
+            }
+            try {
+                await recoverNonWebDAVSaveOperation(db, operation, storage);
+            } catch (error) {
+                console.error(`${storageType} 保存事务自动恢复失败:`, error);
+                try {
+                    await updateFileSaveOperation(db, operation, 'rollback_pending', {
+                        needsRestore: false,
+                        lastError: error.message
+                    });
+                } catch (journalError) {
+                    console.error('无法记录文件保存恢复状态:', journalError);
+                }
+            }
+            continue;
+        }
+
+        if (!storage || typeof storage.copy !== 'function' || typeof storage.deleteObject !== 'function'
+            || typeof storage.head !== 'function' || typeof storage.download !== 'function') {
+            try {
+                await updateFileSaveOperation(db, operation, 'rollback_pending', {
+                    needsRestore: !!operation.needs_restore,
+                    lastError: 'WebDAV 存储源不可用，等待恢复重试。'
+                });
+            } catch (error) {
+                console.error('无法延期保存事务恢复:', error);
+            }
+            continue;
+        }
+
+        try {
+            const { journal, file, committed } = await readFileSaveOperationState(db, operation);
+            if (committed) {
+                if (journal?.state !== 'committed') await markDetectedFileSaveCommitted(db, operation);
+                continue;
+            }
+
+            if (operation.mode === 'mounted' && Number(operation.needs_restore) === 1) {
+                if (operation.backup_key) {
+                    await storage.copy(operation.backup_key, operation.target_key);
+                    await assertWebDAVObjectsEqual(storage, operation.backup_key, operation.target_key, operation.user_id,
+                        Number(operation.old_size) > 0 ? Number(operation.old_size) : null);
+                } else {
+                    const targetMetadata = await storage.head(operation.target_key);
+                    if (targetMetadata) {
+                        const isThisOperation = await webDAVObjectMatchesDigest(
+                            storage, operation.target_key, operation.user_id,
+                            Number(operation.new_size), operation.new_sha256, targetMetadata
+                        );
+                        const stagingMetadata = await storage.head(operation.staging_key);
+                        if (isThisOperation && !stagingMetadata) await storage.deleteObject(operation.target_key);
+                        else operation.restore_conflict = true;
+                    }
+                }
+            }
+
+            await deleteWebDAVObjectIfKey(storage, operation.staging_key);
+            if (operation.backup_key) {
+                const indexedBackup = await db.get(
+                    `SELECT id FROM file_versions
+                     WHERE message_id = ? AND user_id = ? AND file_id = ? LIMIT 1`,
+                    [operation.message_id, operation.user_id, operation.backup_key]
+                );
+                if (!indexedBackup) await storage.deleteObject(operation.backup_key);
+            }
+            await markFileSaveOperationTerminal(db, operation, 'rolled_back', operation.restore_conflict
+                ? '保留了与本次保存内容不同的远端对象；需要重新同步挂载目录。'
+                : null);
+        } catch (error) {
+            console.error('WebDAV 保存事务自动恢复失败:', error);
+            try {
+                await updateFileSaveOperation(db, operation, 'rollback_pending', {
+                    needsRestore: !!operation.needs_restore,
+                    lastError: error.message
+                });
+            } catch (journalError) {
+                console.error('无法记录 WebDAV 保存恢复状态:', journalError);
+            }
+        }
+    }
+}
+
+async function commitFileSaveOperation(db, operation, oldFile = null, sourceId = operation.storage_id) {
+    const storageType = operation.storage_type || 'webdav';
+    const resolvedSourceId = operation.storage_id ?? sourceId ?? null;
+    const newFileId = operation.new_file_id
+        ?? (operation.mode === 'mounted' ? operation.target_key : (operation.staging_key || ''));
+    const newThumbId = operation.new_thumb_file_id ?? null;
+    const newTelegramMessageId = operation.new_tg_message_id ?? null;
+    const oldFileId = String(operation.old_file_id || '');
+    const oldSize = Number(operation.old_size) || 0;
+    const oldDate = Number(operation.old_date) || 0;
+    const oldFileName = operation.old_file_name ?? oldFile?.fileName ?? null;
+    const oldFolderId = operation.old_folder_id ?? oldFile?.folder_id ?? null;
+    const oldStorageId = operation.old_storage_id ?? oldFile?.storage_id ?? null;
+    const oldStorageType = operation.old_storage_type ?? oldFile?.storage_type ?? null;
+    const oldTelegramMessageId = operation.old_tg_message_id ?? oldFile?.tg_message_id ?? null;
+    const oldThumbId = operation.old_thumb_file_id ?? oldFile?.thumb_file_id ?? null;
+    const updatedAt = Date.now();
+    const newStateSql = `EXISTS (
+        SELECT 1 FROM file_save_operations
+        WHERE operation_id = ? AND lease_token = ? AND state IN ('staged', 'replaced')
+    )`;
+    const statements = [{
+        sql: `UPDATE files
+              SET file_id = ?, size = ?, date = ?, thumb_file_id = ?, tg_message_id = ?,
+                  storage_type = ?, storage_id = ?, is_deleted = 0, deleted_at = NULL
+              WHERE id = ? AND user_id = ? AND message_id = ?
+                AND COALESCE(file_id, '') = ? AND COALESCE(size, 0) = ? AND COALESCE(date, 0) = ?
+                AND folder_id IS ? AND fileName IS ?
+                AND storage_id IS ? AND storage_type IS ?
+                AND is_deleted = 0 AND deleted_at IS NULL
+                AND ${newStateSql}`,
+        params: [newFileId, operation.new_size, operation.new_date, newThumbId, newTelegramMessageId,
+            storageType, resolvedSourceId, operation.file_row_id, operation.user_id, operation.message_id,
+            oldFileId, oldSize, oldDate, oldFolderId, oldFileName, oldStorageId, oldStorageType,
+            operation.operation_id, operation.lease_token]
+    }];
+
+    if (operation.mode === 'mounted') {
+        // A global mount stores one local mirror per user/alias; advance every mirror for the
+        // exact source path in the same D1 transaction so stale editors cannot overwrite it.
+        statements.push({
+            sql: `UPDATE files
+                  SET size = ?, date = ?, thumb_file_id = NULL, tg_message_id = NULL,
+                      storage_type = 'webdav', storage_id = ?
+                  WHERE id != ? AND file_id = ? AND storage_id IS ? AND storage_type = 'webdav'
+                    AND is_deleted = 0 AND deleted_at IS NULL`,
+            params: [operation.new_size, operation.new_date, resolvedSourceId,
+                operation.file_row_id, operation.target_key, resolvedSourceId]
+        });
+    }
+
+    if (operation.mode === 'ordinary' && oldFileId) {
+        statements.push({
+            sql: `INSERT INTO file_versions
+                  (message_id, user_id, file_id, tg_message_id, thumb_file_id, storage_type, storage_id, size, created_at)
+                  SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
+                  WHERE EXISTS (
+                      SELECT 1 FROM files
+                      WHERE id = ? AND user_id = ? AND message_id = ? AND file_id = ?
+                        AND size = ? AND date = ? AND storage_type = ? AND storage_id IS ?
+                  )
+                    AND ${newStateSql}`,
+            params: [operation.message_id, operation.user_id, oldFileId,
+                oldTelegramMessageId, oldThumbId,
+                (oldStorageType && oldStorageType !== 'imported') ? oldStorageType : storageType,
+                oldStorageId ?? resolvedSourceId, oldSize, updatedAt,
+                operation.file_row_id, operation.user_id, operation.message_id, newFileId,
+                operation.new_size, operation.new_date, storageType, resolvedSourceId,
+                operation.operation_id, operation.lease_token]
+        });
+    }
+
+    statements.push({
+        sql: `UPDATE file_save_operations
+              SET state = 'committed', active_key = NULL, needs_restore = 0,
+                  lease_until = 0, last_error = NULL, updated_at = ?
+              WHERE operation_id = ? AND lease_token = ? AND state IN ('staged', 'replaced')
+                AND EXISTS (
+                    SELECT 1 FROM files
+                    WHERE id = ? AND user_id = ? AND message_id = ? AND file_id = ?
+                      AND size = ? AND date = ? AND storage_type = ? AND storage_id IS ?
+                )`,
+        params: [updatedAt, operation.operation_id, operation.lease_token,
+            operation.file_row_id, operation.user_id, operation.message_id, newFileId,
+            operation.new_size, operation.new_date, storageType, resolvedSourceId]
+    });
+
+    const results = await db.runBatch(statements);
+    const fileChanges = Number(results?.[0]?.meta?.changes || 0);
+    const versionChanges = operation.mode === 'ordinary' && oldFileId
+        ? Number(results?.[1]?.meta?.changes || 0)
+        : null;
+    const operationChanges = Number(results?.[results.length - 1]?.meta?.changes || 0);
+    if (fileChanges !== 1 || operationChanges !== 1
+        || (versionChanges !== null && versionChanges !== 1)) {
+        throw fileSaveError('文件在保存期间发生变化，请重新加载后再保存。', 409);
+    }
+    operation.new_file_id = newFileId;
+    operation.new_thumb_file_id = newThumbId;
+    operation.new_tg_message_id = newTelegramMessageId;
+    operation.state = 'committed';
+    operation.active_key = null;
+    operation.needs_restore = 0;
+    operation.lease_until = 0;
+}
+
+async function rollbackWebDAVSaveOperation(db, storage, operation, error) {
+    const { journal, committed } = await readFileSaveOperationState(db, operation);
+    if (committed) {
+        if (journal?.state !== 'committed') await markDetectedFileSaveCommitted(db, operation);
+        return true;
+    }
+
+    if (operation.mode === 'mounted' && Number(operation.needs_restore) === 1) {
+        if (operation.backup_key) {
+            await storage.copy(operation.backup_key, operation.target_key);
+            await assertWebDAVObjectsEqual(storage, operation.backup_key, operation.target_key, operation.user_id,
+                Number(operation.old_size) > 0 ? Number(operation.old_size) : null);
+        } else {
+            const targetMetadata = await storage.head(operation.target_key);
+            if (targetMetadata) {
+                const isThisOperation = await webDAVObjectMatchesDigest(
+                    storage, operation.target_key, operation.user_id,
+                    Number(operation.new_size), operation.new_sha256, targetMetadata
+                );
+                const stagingMetadata = await storage.head(operation.staging_key);
+                if (isThisOperation && !stagingMetadata) await storage.deleteObject(operation.target_key);
+                else operation.restore_conflict = true;
+            }
+        }
+    }
+
+    await deleteWebDAVObjectIfKey(storage, operation.staging_key);
+    if (operation.backup_key) {
+        const indexedBackup = await db.get(
+            `SELECT id FROM file_versions
+             WHERE message_id = ? AND user_id = ? AND file_id = ? LIMIT 1`,
+            [operation.message_id, operation.user_id, operation.backup_key]
+        );
+        if (!indexedBackup) await storage.deleteObject(operation.backup_key);
+    }
+    await markFileSaveOperationTerminal(db, operation, 'rolled_back', operation.restore_conflict
+        ? '保留了与本次保存内容不同的远端对象；需要重新同步挂载目录。'
+        : (error?.message || null));
+    return false;
+}
+
+// WebDAV and D1 do not share a transaction coordinator. This protocol writes a durable intent,
+// stages/validates remote bytes, then commits the file pointer + history + journal in one D1 batch.
+// A lease-based compensating recovery handles uncertain remote/database outcomes; this is
+// recoverable, not an absolute cross-service atomic commit.
+async function saveWebDAVFileTransaction(c, {
+    db, storage, fileInfo, oldFile, user, sourceId, mountContext, mountedKey,
+    blob, encodedContent, contentBytes, operationId: requestedOperationId,
+    contentSha256: suppliedContentSha256
+}) {
+    const mode = mountContext ? 'mounted' : 'ordinary';
+    const fileRow = await db.get(
+        `SELECT id, message_id, fileName, file_id, size, date, folder_id, tg_message_id, thumb_file_id, storage_type, storage_id
+         FROM files
+         WHERE message_id = ? AND user_id = ? AND is_deleted = 0 AND deleted_at IS NULL
+         ORDER BY id LIMIT 1`,
+        [fileInfo.message_id, user.id]
+    );
+    if (!fileRow) throw fileSaveError('文件不存在或已被删除，请刷新后重试。', 409);
+
+    const activeKey = mode === 'mounted'
+        ? `webdav:${sourceId || 'default'}:mounted:${mountedKey}`
+        : `webdav:${sourceId || 'default'}:file:${user.id}:${fileRow.id}`;
+    await recoverPendingFileSaveOperations(c, db, activeKey);
+    const latestFile = await db.get(
+        `SELECT id, message_id, fileName, file_id, size, date, folder_id, tg_message_id, thumb_file_id, storage_type, storage_id
+         FROM files WHERE id = ? AND user_id = ? AND is_deleted = 0 AND deleted_at IS NULL`,
+        [fileRow.id, user.id]
+    );
+    if (!latestFile) throw fileSaveError('文件已被删除，请刷新后重试。', 409);
+
+    const previousFileId = String(oldFile.file_id || '');
+    if (String(latestFile.file_id || '') !== previousFileId
+        || Number(latestFile.size || 0) !== Number(oldFile.size || 0)
+        || Number(latestFile.date || 0) !== Number(oldFile.date || 0)
+        || Number(latestFile.folder_id) !== Number(fileInfo.folder_id)
+        || String(latestFile.fileName || '') !== String(fileInfo.fileName || '')
+        || String(latestFile.storage_id || '') !== String(oldFile.storage_id || '')
+        || String(latestFile.storage_type || '') !== String(oldFile.storage_type || '')) {
+        throw fileSaveError('文件已被其他操作修改，请重新加载后再保存。', 409);
+    }
+
+    const operationId = requestedOperationId || crypto.randomUUID();
+    const newDate = Math.max(Date.now(), (Number(latestFile.date) || 0) + 1);
+    const targetKey = mode === 'mounted'
+        ? mountedKey
+        : (contentBytes === 0 ? '' : buildObjectKey(user.id, latestFile.folder_id || fileInfo.folder_id, fileInfo.fileName));
+    const stagingKey = mode === 'mounted'
+        ? `.webdisk-versions/.staging/${operationId}`
+        : targetKey;
+
+    let archivedFile = null;
+    if (mode === 'mounted') {
+        if (latestFile.file_id) {
+            archivedFile = { ...latestFile, file_id: latestFile.file_id };
+        } else {
+            // A stale mirror may have no object key even though the remote path exists. Fail
+            // closed on HEAD errors; only treat a confirmed 404 as a new, unbacked path.
+            const metadata = await storage.head(targetKey);
+            if (metadata) archivedFile = { ...latestFile, file_id: targetKey, size: metadata.size };
+        }
+    }
+    const backupKey = archivedFile
+        ? `.webdisk-versions/${user.id}/${latestFile.message_id}/${operationId}`
+        : null;
+    const contentSha256 = suppliedContentSha256 || await sha256Hex(encodedContent);
+    const operation = {
+        operation_id: operationId,
+        active_key: activeKey,
+        message_id: latestFile.message_id,
+        user_id: user.id,
+        file_row_id: latestFile.id,
+        storage_id: sourceId,
+        storage_type: 'webdav',
+        mode,
+        old_file_id: latestFile.file_id || '',
+        old_size: Number(latestFile.size) || 0,
+        old_date: Number(latestFile.date) || 0,
+        old_tg_message_id: latestFile.tg_message_id ?? null,
+        old_thumb_file_id: latestFile.thumb_file_id ?? null,
+        old_storage_id: latestFile.storage_id ?? null,
+        old_storage_type: latestFile.storage_type ?? null,
+        old_file_name: latestFile.fileName,
+        old_folder_id: latestFile.folder_id,
+        target_key: targetKey,
+        staging_key: stagingKey,
+        backup_key: backupKey,
+        new_file_id: targetKey,
+        new_thumb_file_id: null,
+        new_tg_message_id: null,
+        new_size: contentBytes,
+        new_sha256: contentSha256,
+        new_date: newDate,
+        lease_token: crypto.randomUUID(),
+        state: 'preparing',
+        needs_restore: 0,
+        upload_complete: 0
+    };
+    const responseEtag = await fileEtag({
+        ...latestFile,
+        file_id: targetKey,
+        size: contentBytes,
+        date: newDate,
+        storage_type: 'webdav',
+        storage_id: sourceId
+    });
+    try {
+        await insertFileSaveOperation(db, operation);
+    } catch (error) {
+        if (error.status) throw error;
+        try {
+            const journal = await db.get(
+                'SELECT state, lease_token FROM file_save_operations WHERE operation_id = ?',
+                [operation.operation_id]
+            );
+            if (journal?.lease_token === operation.lease_token) {
+                operation.state = journal.state;
+                await markFileSaveOperationTerminal(db, operation, 'rolled_back', error.message);
+            }
+        } catch (statusError) {
+            throw fileSaveError('保存事务日志结果暂时无法确认；文件内容尚未写入，请稍后重试。', 503, statusError);
+        }
+        throw fileSaveError('无法创建保存事务日志；文件内容尚未写入，请稍后重试。', 503, error);
+    }
+
+    const up = { fileId: targetKey, thumbId: null, tgMessageId: null, date: newDate, etag: responseEtag, operationId };
+    let commitAttempted = false;
+    try {
+        if (mode === 'mounted') {
+            await storage.putObject(stagingKey, blob, 'text/plain; charset=utf-8', { overwrite: false });
+            operation.upload_complete = 1;
+            await verifyWebDAVWrite(storage, stagingKey, user.id, encodedContent);
+            await updateFileSaveOperation(db, operation, 'staged');
+
+            if (archivedFile) {
+                await updateFileSaveOperation(db, operation, 'archiving');
+                await archiveMountedFile(c, db, archivedFile, user.id, storage, sourceId, backupKey, { prune: false });
+            }
+            await updateFileSaveOperation(db, operation, 'archived');
+
+            // Record intent before MOVE. If the worker dies after a remote replacement, the
+            // durable journal tells a later request to restore the verified pre-image.
+            operation.needs_restore = 1;
+            await updateFileSaveOperation(db, operation, 'replacing', { needsRestore: true });
+            // A destination without a verified pre-image must never be replaced on a race.
+            await storage.moveObject(stagingKey, targetKey, { overwrite: !!backupKey });
+            await verifyWebDAVWrite(storage, targetKey, user.id, encodedContent);
+            await updateFileSaveOperation(db, operation, 'replaced', { needsRestore: true });
+        } else {
+            if (contentBytes > 0) {
+                const uploaded = await storage.upload(
+                    blob, fileInfo.fileName, 'text/plain; charset=utf-8', user.id,
+                    latestFile.folder_id || fileInfo.folder_id, { key: targetKey, overwrite: false }
+                );
+                if (uploaded.fileId !== targetKey) throw new Error('WebDAV adapter returned an unexpected object key');
+                operation.upload_complete = 1;
+                await verifyWebDAVWrite(storage, targetKey, user.id, encodedContent);
+            } else {
+                operation.upload_complete = 1;
+            }
+            await updateFileSaveOperation(db, operation, 'replaced');
+        }
+
+        commitAttempted = true;
+        await commitFileSaveOperation(db, operation, latestFile, sourceId);
+    } catch (error) {
+        if (error && typeof error === 'object' && !error.operationId) error.operationId = operation.operation_id;
+        if (commitAttempted) {
+            try {
+                const result = await readFileSaveOperationState(db, operation);
+                if (result.committed) {
+                    if (result.journal?.state !== 'committed') await markDetectedFileSaveCommitted(db, operation);
+                    return up;
+                }
+            } catch (statusError) {
+                // A lost D1 response makes the commit outcome uncertain. Do not blindly undo
+                // the remote side; leave the journal for recovery once the database is reachable.
+                try {
+                    await db.run(
+                        `UPDATE file_save_operations SET lease_until = 0, last_error = ?, updated_at = ?
+                         WHERE operation_id = ? AND lease_token = ?`,
+                        [String(statusError.message || error.message).slice(0, 1000), Date.now(),
+                            operation.operation_id, operation.lease_token]
+                    );
+                } catch (journalError) {
+                    console.error('无法标记 WebDAV 保存事务待恢复:', journalError);
+                }
+                throw fileSaveError('保存结果暂时无法确认；请勿重复覆盖，刷新或稍后重试以完成恢复。', 503, error);
+            }
+        }
+
+        try {
+            const committed = await rollbackWebDAVSaveOperation(db, storage, operation, error);
+            if (committed) return up;
+        } catch (rollbackError) {
+            console.error('WebDAV 保存回滚未完成，保留事务日志等待重试:', rollbackError);
+            try {
+                await updateFileSaveOperation(db, operation, 'rollback_pending', {
+                    needsRestore: !!operation.needs_restore,
+                    lastError: rollbackError.message,
+                    leaseMs: 60 * 1000
+                });
+            } catch (journalError) {
+                console.error('无法记录 WebDAV 保存回滚状态:', journalError);
+            }
+            throw fileSaveError(
+                'WebDAV 保存未能确认完成，自动恢复仍在重试。请勿继续覆盖；原内容可在版本历史中检查。',
+                503,
+                error
+            );
+        }
+
+        if (operation.restore_conflict) {
+            throw fileSaveError(
+                'WebDAV 目标在保存期间被其他操作创建或修改，未覆盖该对象；请重新同步后再试。',
+                409,
+                error
+            );
+        }
+        if (error.status) throw error;
+        throw fileSaveError(
+            mode === 'mounted'
+                ? 'WebDAV 保存校验未通过或写入失败，原文件已恢复。'
+                : 'WebDAV 保存校验未通过或写入失败，原文件仍保持不变。',
+            502,
+            error
+        );
+    }
+
+    try {
+        const evicted = await versions.pruneVersions(db, latestFile.message_id, user.id);
+        if (evicted.length > 0) recycleObjects(c, evicted, user.id);
+    } catch (error) {
+        console.warn('清理过期 WebDAV 保存版本失败，保留额外历史版本:', error.message);
+    }
+    return up;
+}
+
+async function saveImmutableStorageFileTransaction(c, {
+    db, storage, fileInfo, oldFile, user, sourceId, storageType, blob, encodedContent, contentBytes,
+    operationId: requestedOperationId, contentSha256: suppliedContentSha256
+}) {
+    const fileRow = await db.get(
+        `SELECT id, message_id, fileName, file_id, size, date, folder_id, tg_message_id,
+                thumb_file_id, storage_type, storage_id
+         FROM files
+         WHERE message_id = ? AND user_id = ? AND is_deleted = 0 AND deleted_at IS NULL
+         ORDER BY id LIMIT 1`,
+        [fileInfo.message_id, user.id]
+    );
+    if (!fileRow) throw fileSaveError('文件不存在或已被删除，请刷新后重试。', 409);
+
+    const activeKey = `file-save:${storageType}:${sourceId || 'default'}:${user.id}:${fileRow.id}`;
+    await recoverPendingFileSaveOperations(c, db, activeKey);
+    const latestFile = await db.get(
+        `SELECT id, message_id, fileName, file_id, size, date, folder_id, tg_message_id,
+                thumb_file_id, storage_type, storage_id
+         FROM files WHERE id = ? AND user_id = ? AND is_deleted = 0 AND deleted_at IS NULL`,
+        [fileRow.id, user.id]
+    );
+    if (!latestFile) throw fileSaveError('文件已被删除，请刷新后重试。', 409);
+
+    if (String(latestFile.file_id || '') !== String(oldFile.file_id || '')
+        || Number(latestFile.size || 0) !== Number(oldFile.size || 0)
+        || Number(latestFile.date || 0) !== Number(oldFile.date || 0)
+        || Number(latestFile.folder_id) !== Number(fileInfo.folder_id)
+        || String(latestFile.fileName || '') !== String(fileInfo.fileName || '')
+        || String(latestFile.storage_id || '') !== String(oldFile.storage_id || '')
+        || String(latestFile.storage_type || '') !== String(oldFile.storage_type || '')) {
+        throw fileSaveError('文件已被其他操作修改，请重新加载后再保存。', 409);
+    }
+
+    const operationId = requestedOperationId || crypto.randomUUID();
+    const newDate = Math.max(Date.now(), (Number(latestFile.date) || 0) + 1);
+    const operationKey = contentBytes > 0 && storageType !== 'telegram'
+        ? buildObjectKey(user.id, latestFile.folder_id || fileInfo.folder_id, fileInfo.fileName)
+        : '';
+    const contentSha256 = suppliedContentSha256 || await sha256Hex(encodedContent);
+    const operation = {
+        operation_id: operationId,
+        active_key: activeKey,
+        message_id: latestFile.message_id,
+        user_id: user.id,
+        file_row_id: latestFile.id,
+        storage_id: sourceId,
+        storage_type: storageType,
+        mode: 'ordinary',
+        state: 'preparing',
+        needs_restore: 0,
+        upload_complete: 0,
+        old_file_id: latestFile.file_id || '',
+        old_size: Number(latestFile.size) || 0,
+        old_date: Number(latestFile.date) || 0,
+        old_tg_message_id: latestFile.tg_message_id ?? null,
+        old_thumb_file_id: latestFile.thumb_file_id ?? null,
+        old_storage_id: latestFile.storage_id ?? null,
+        old_storage_type: latestFile.storage_type ?? null,
+        old_file_name: latestFile.fileName,
+        old_folder_id: latestFile.folder_id,
+        target_key: operationKey,
+        staging_key: operationKey,
+        backup_key: null,
+        new_file_id: operationKey || null,
+        new_thumb_file_id: null,
+        new_tg_message_id: null,
+        new_size: contentBytes,
+        new_sha256: contentSha256,
+        new_date: newDate,
+        lease_token: crypto.randomUUID()
+    };
+
+    try {
+        await insertFileSaveOperation(db, operation);
+    } catch (error) {
+        if (error.status) throw error;
+        try {
+            const journal = await db.get(
+                'SELECT state, lease_token FROM file_save_operations WHERE operation_id = ?',
+                [operation.operation_id]
+            );
+            if (journal?.lease_token === operation.lease_token) {
+                operation.state = journal.state;
+                await markFileSaveOperationTerminal(db, operation, 'rolled_back', error.message);
+            }
+        } catch (statusError) {
+            throw fileSaveError('保存事务日志结果暂时无法确认；文件内容尚未写入，请稍后重试。', 503, statusError);
+        }
+        throw fileSaveError('无法创建保存事务日志；文件内容尚未写入，请稍后重试。', 503, error);
+    }
+
+    let up = { fileId: operationKey, thumbId: null, tgMessageId: null, date: newDate, operationId };
+    let uploadAttempted = false;
+    let uploadReturned = false;
+    let commitAttempted = false;
+    const makeResponse = async () => {
+        up.date = newDate;
+        up.etag = await fileEtag({
+            ...latestFile,
+            file_id: up.fileId || '',
+            thumb_file_id: up.thumbId || null,
+            tg_message_id: up.tgMessageId || null,
+            size: contentBytes,
+            date: newDate,
+            storage_type: storageType,
+            storage_id: sourceId
+        });
+        return up;
+    };
+    const markPending = async (error) => {
+        try {
+            await updateFileSaveOperation(db, operation, 'rollback_pending', {
+                needsRestore: false,
+                lastError: error?.message || String(error || '保存结果待恢复'),
+                leaseMs: 60 * 1000
+            });
+        } catch (journalError) {
+            console.error(`${storageType} 保存事务待恢复状态无法记录:`, journalError);
+        }
+    };
+
+    try {
+        if (contentBytes > 0) {
+            await updateFileSaveOperation(db, operation, 'uploading', { needsRestore: false });
+            uploadAttempted = true;
+            const uploaded = storageType === 'telegram'
+                ? await storage.upload(blob, fileInfo.fileName, 'text/plain; charset=utf-8', user.id,
+                    latestFile.folder_id || fileInfo.folder_id, { operationId })
+                : await storage.upload(blob, fileInfo.fileName, 'text/plain; charset=utf-8', user.id,
+                    latestFile.folder_id || fileInfo.folder_id, { key: operationKey, overwrite: false, operationId });
+            uploadReturned = true;
+            up = {
+                ...uploaded,
+                fileId: uploaded?.fileId || '',
+                thumbId: uploaded?.thumbId || null,
+                tgMessageId: uploaded?.tgMessageId ?? null,
+                date: newDate
+            };
+            operation.new_file_id = up.fileId || null;
+            operation.target_key = up.fileId || operation.target_key || '';
+            operation.new_thumb_file_id = up.thumbId;
+            operation.new_tg_message_id = up.tgMessageId;
+            operation.upload_complete = 1;
+            if (storageType !== 'telegram' && up.fileId !== operationKey) {
+                throw new Error(`${storageType} adapter returned an unexpected object key`);
+            }
+            if (storageType === 'telegram' && (!up.fileId || up.tgMessageId == null)) {
+                throw new Error('Telegram 上传响应缺少可验证的文件或消息 ID');
+            }
+            await updateFileSaveOperation(db, operation, 'staged', { needsRestore: false });
+            const matches = await webDAVObjectMatchesDigest(
+                storage, up.fileId, user.id, contentBytes, contentSha256
+            );
+            if (!matches) throw new Error(`${storageType} read-back bytes do not match the submitted content`);
+        } else {
+            up.fileId = '';
+            operation.new_file_id = '';
+            operation.upload_complete = 1;
+            await updateFileSaveOperation(db, operation, 'staged', { needsRestore: false });
+        }
+
+        await makeResponse();
+        await updateFileSaveOperation(db, operation, 'replaced', { needsRestore: false });
+        commitAttempted = true;
+        await commitFileSaveOperation(db, operation, latestFile, sourceId);
+    } catch (error) {
+        if (error && typeof error === 'object' && !error.operationId) error.operationId = operation.operation_id;
+        if (commitAttempted) {
+            try {
+                const result = await readFileSaveOperationState(db, operation);
+                if (result.committed) {
+                    if (result.journal?.state !== 'committed') await markDetectedFileSaveCommitted(db, operation);
+                    return await makeResponse();
+                }
+            } catch (statusError) {
+                try {
+                    await db.run(
+                        `UPDATE file_save_operations SET lease_until = 0, last_error = ?, updated_at = ?
+                         WHERE operation_id = ? AND lease_token = ?`,
+                        [String(statusError.message || error.message).slice(0, 1000), Date.now(),
+                            operation.operation_id, operation.lease_token]
+                    );
+                } catch (journalError) {
+                    console.error('无法标记保存事务结果待恢复:', journalError);
+                }
+                throw fileSaveError('保存结果暂时无法确认；请刷新或稍后重试以完成恢复。', 503, error);
+            }
+        }
+
+        if (storageType === 'telegram' && uploadAttempted && operation.new_tg_message_id == null) {
+            try {
+                await markFileSaveOperationTerminal(db, operation, 'uncertain',
+                    'Telegram 上传结果没有可用消息 ID；原文件仍有效，远端可能有孤立消息，需人工检查。');
+            } catch (journalError) {
+                console.error('无法记录 Telegram 上传结果不确定状态:', journalError);
+            }
+            throw fileSaveError(
+                'Telegram 上传结果无法确认；原文件保持不变，但远端可能已产生孤立消息，请检查 Telegram 存储后再重试。',
+                503,
+                error
+            );
+        }
+
+        let remoteExists = false;
+        let remoteMatches = contentBytes === 0;
+        let inspectionError = null;
+        if (uploadAttempted && contentBytes > 0) {
+            try {
+                const candidateKey = storageType === 'telegram'
+                    ? (operation.new_file_id || up.fileId)
+                    : operationKey;
+                if (storageType === 'telegram' && operation.new_tg_message_id != null && !candidateKey) {
+                    remoteExists = true;
+                    remoteMatches = false;
+                } else if (candidateKey) {
+                    const metadata = storageType === 'telegram' ? null : await storage.head(candidateKey);
+                    remoteExists = storageType === 'telegram' ? true : !!metadata;
+                    if (remoteExists) {
+                        remoteMatches = await webDAVObjectMatchesDigest(
+                            storage, candidateKey, user.id, contentBytes, contentSha256, metadata
+                        );
+                    }
+                    if (remoteMatches) {
+                        operation.new_file_id = candidateKey;
+                        operation.target_key = candidateKey;
+                        operation.new_thumb_file_id = up.thumbId || null;
+                        operation.new_tg_message_id = up.tgMessageId ?? null;
+                        operation.upload_complete = 1;
+                        if (!['staged', 'replaced'].includes(operation.state)) {
+                            await updateFileSaveOperation(db, operation, 'staged', { needsRestore: false });
+                        }
+                        if (operation.state !== 'replaced') {
+                            await updateFileSaveOperation(db, operation, 'replaced', { needsRestore: false });
+                        }
+                        const retryCommit = async () => {
+                            try {
+                                await commitFileSaveOperation(db, operation, latestFile, sourceId);
+                                return true;
+                            } catch (commitError) {
+                                const result = await readFileSaveOperationState(db, operation);
+                                if (result.committed) {
+                                    if (result.journal?.state !== 'committed') await markDetectedFileSaveCommitted(db, operation);
+                                    return true;
+                                }
+                                throw commitError;
+                            }
+                        };
+                        commitAttempted = true;
+                        if (await retryCommit()) return await makeResponse();
+                    }
+                }
+            } catch (recoverError) {
+                inspectionError = recoverError;
+            }
+        }
+
+        if (inspectionError) {
+            await markPending(db, inspectionError);
+            throw fileSaveError(
+                '保存结果暂时无法确认；原文件仍保持有效，自动恢复会重试。',
+                503,
+                inspectionError
+            );
+        }
+
+        if (remoteMatches && contentBytes === 0) {
+            operation.upload_complete = 1;
+            operation.new_file_id = '';
+            try {
+                if (!['staged', 'replaced'].includes(operation.state)) {
+                    await updateFileSaveOperation(db, operation, 'staged', { needsRestore: false });
+                }
+                if (operation.state !== 'replaced') {
+                    await updateFileSaveOperation(db, operation, 'replaced', { needsRestore: false });
+                }
+                commitAttempted = true;
+                await commitFileSaveOperation(db, operation, latestFile, sourceId);
+                return await makeResponse();
+            } catch (commitError) {
+                try {
+                    const result = await readFileSaveOperationState(db, operation);
+                    if (result.committed) {
+                        if (result.journal?.state !== 'committed') await markDetectedFileSaveCommitted(db, operation);
+                        return await makeResponse();
+                    }
+                } catch (statusError) {
+                    await markPending(db, statusError);
+                    throw fileSaveError('保存结果暂时无法确认；请刷新或稍后重试以完成恢复。', 503, statusError);
+                }
+                error = commitError;
+            }
+        }
+
+        if (remoteExists && remoteMatches && commitAttempted) {
+            const result = await readFileSaveOperationState(db, operation).catch(() => null);
+            if (result?.committed) return await makeResponse();
+        }
+
+        if (remoteExists && !remoteMatches && !uploadReturned) {
+            operation.restore_conflict = true;
+        }
+        if (remoteExists && (uploadReturned || operation.upload_complete)) {
+            try {
+                await deletePendingSaveObject(storage, operation,
+                    storageType === 'telegram' ? (operation.new_file_id || up.fileId) : operationKey);
+            } catch (cleanupError) {
+                await markPending(db, cleanupError);
+                throw fileSaveError(
+                    '保存未提交且新对象清理暂未完成；原文件仍保持有效，系统会重试清理。',
+                    503,
+                    cleanupError
+                );
+            }
+        }
+
+        try {
+            await markFileSaveOperationTerminal(db, operation, 'rolled_back', operation.restore_conflict
+                ? '新对象键已存在且内容不属于本次保存；为避免删除其他对象，保留远端内容。'
+                : (error?.message || null));
+        } catch (journalError) {
+            await markPending(db, journalError);
+            throw fileSaveError('保存未提交；事务日志清理等待重试。', 503, journalError);
+        }
+
+        if (error.status) throw error;
+        if (operation.restore_conflict) {
+            throw fileSaveError('存储对象键发生冲突，未覆盖或删除远端对象；原文件保持不变，请重试。', 409, error);
+        }
+        throw fileSaveError(`${storageType} 保存校验未通过或写入失败，原文件仍保持不变。`, 502, error);
+    }
+
+    try {
+        const evicted = await versions.pruneVersions(db, latestFile.message_id, user.id);
+        if (evicted.length > 0) recycleObjects(c, evicted, user.id);
+    } catch (error) {
+        console.warn(`清理过期 ${storageType} 保存版本失败，保留额外历史版本:`, error.message);
+    }
+    return up;
 }
 
 function resolveStoredSourceId(file, config, multiSource) {
@@ -1068,7 +2346,7 @@ const redirectToSetupIfUninstalled = async (c, next) => {
 //
 // 关键：缓存值必须带上结构版本号。以前只存一个时间戳，导致升级后再加了新列也
 // 永远不会补——老部署会直接报「no such column」。现在版本号一变就会重跑迁移。
-const SCHEMA_VERSION = '13';
+const SCHEMA_VERSION = '16';
 const schemaInitByBinding = new WeakMap();
 async function ensureSchema(c, db) {
     const binding = c.env && c.env.DB;
@@ -1174,13 +2452,14 @@ const initMiddleware = async (c, next) => {
             c.executionCtx.waitUntil((async () => {
                 try {
                     await executeSystemTasks(c);
+                    await recoverPendingFileSaveOperations(c, c.get('db'));
                     await runMaintenance(c);
                 } catch (e) {
                     console.error('[Background] 维护任务失败:', e);
                 }
             })());
         }
-        
+
         // 默认存储：多源取 defaultStorageId，旧配置取 storageMode
         try {
             const id = defaultStorageId(config);
@@ -2656,7 +3935,158 @@ app.post('/api/file/check', async (c) => {
     } catch (e) { return c.json({ exists: false, error: e.message }); }
 });
 
+const FILE_SAVE_OPERATION_MESSAGES = Object.freeze({
+    preparing: '保存操作已登记，正在准备写入。',
+    uploading: '正在将内容上传到存储源。',
+    staged: '上传完成，正在校验远端内容。',
+    archiving: '正在归档旧内容。',
+    archived: '旧内容已归档，正在替换文件。',
+    replacing: '正在替换目标文件。',
+    replaced: '内容已写入，正在提交文件索引。',
+    rollback_pending: '保存恢复尚未完成；系统会继续重试，请勿重复覆盖。',
+    committed: '保存已提交。',
+    rolled_back: '保存未提交，原文件保持不变；可以重新尝试保存。',
+    uncertain: '保存结果无法确认；原文件仍保持不变。请先检查 Telegram 存储中的操作 ID，再联系管理员处理。',
+    resolved_uncertain: '管理员已完成不确定操作的人工核查；旧的远端消息不会由系统自动删除。'
+});
+const FILE_SAVE_PENDING_STATES = new Set([
+    'preparing', 'uploading', 'staged', 'archiving', 'archived', 'replacing', 'replaced', 'rollback_pending'
+]);
+
+function fileSaveOperationStatus(operation, etag = null) {
+    return {
+        success: true,
+        operationId: operation.operation_id,
+        state: operation.state,
+        pending: FILE_SAVE_PENDING_STATES.has(operation.state),
+        uncertain: operation.state === 'uncertain',
+        resolved: ['committed', 'rolled_back', 'resolved_uncertain'].includes(operation.state),
+        message: FILE_SAVE_OPERATION_MESSAGES[operation.state] || '保存操作状态已更新。',
+        updatedAt: Number(operation.updated_at) || null,
+        ...(etag ? { etag } : {})
+    };
+}
+
+app.get('/api/file/save/status/:operationId', async (c) => {
+    const user = c.get('user');
+    const operationId = c.req.param('operationId');
+    if (!isValidFileSaveOperationId(operationId)) {
+        return c.json({ success: false, message: '无效的保存操作 ID' }, 400);
+    }
+    const db = c.get('db');
+    let operation = await db.get(
+        'SELECT operation_id, user_id, file_row_id, active_key, state, lease_until, updated_at FROM file_save_operations WHERE operation_id = ? AND user_id = ?',
+        [operationId, user.id]
+    );
+    if (!operation) return c.json({ success: false, message: '保存操作不存在' }, 404);
+
+    if (operation.active_key && Number(operation.lease_until) <= Date.now()) {
+        await recoverPendingFileSaveOperations(c, db, operation.active_key).catch(error => {
+            console.warn('查询保存状态时触发自动恢复失败:', error.message);
+        });
+        operation = await db.get(
+            'SELECT operation_id, user_id, file_row_id, active_key, state, lease_until, updated_at FROM file_save_operations WHERE operation_id = ? AND user_id = ?',
+            [operationId, user.id]
+        );
+        if (!operation) return c.json({ success: false, message: '保存操作不存在' }, 404);
+    }
+
+    let etag = null;
+    if (operation.state === 'committed') {
+        const file = await db.get(
+            `SELECT message_id, file_id, thumb_file_id, tg_message_id, size, date,
+                    storage_type, storage_id, is_deleted, deleted_at
+             FROM files WHERE id = ? AND user_id = ?`,
+            [operation.file_row_id, user.id]
+        );
+        if (file) etag = await fileEtag(file);
+    }
+    return c.json(fileSaveOperationStatus(operation, etag));
+});
+
+app.get('/api/admin/file-save-operations', adminMiddleware, async (c) => {
+    const db = c.get('db');
+    const now = Date.now();
+    const requestedLimit = Number.parseInt(c.req.query('limit') || '100', 10);
+    const limit = Math.max(1, Math.min(200, Number.isFinite(requestedLimit) ? requestedLimit : 100));
+    const rows = await db.all(
+        `SELECT op.operation_id, op.user_id, u.username, op.message_id,
+                COALESCE(f.fileName, op.old_file_name) AS file_name,
+                op.storage_id, op.storage_type, op.state, op.new_size,
+                op.lease_until, op.last_error, op.created_at, op.updated_at
+         FROM file_save_operations op
+         LEFT JOIN users u ON u.id = op.user_id
+         LEFT JOIN files f ON f.id = op.file_row_id
+         WHERE op.state IN ('rollback_pending', 'uncertain')
+            OR (op.active_key IS NOT NULL
+                AND op.state NOT IN ('committed', 'rolled_back', 'uncertain', 'resolved_uncertain')
+                AND op.lease_until <= ?)
+         ORDER BY CASE WHEN op.state = 'uncertain' THEN 0 ELSE 1 END,
+                  op.updated_at ASC
+         LIMIT ?`,
+        [now, limit]
+    );
+    const config = c.get('config') || {};
+    return c.json({
+        success: true,
+        uncertainRetention: 'uncertain 操作不会自动删除；管理员完成人工检查后标记已核查，随后保留 30 天并自动清理。',
+        completedRetention: '已提交、已回滚及已核查记录保留 30 天。',
+        operations: rows.map(row => ({
+            operationId: row.operation_id,
+            userId: Number(row.user_id),
+            username: row.username || `用户 ${row.user_id}`,
+            messageId: row.message_id,
+            fileName: row.file_name || '(文件记录已删除)',
+            storageId: row.storage_id || null,
+            storageType: row.storage_type || 'webdav',
+            state: row.state,
+            size: Number(row.new_size) || 0,
+            leaseUntil: Number(row.lease_until) || 0,
+            lastError: row.last_error ? redactConfiguredSecrets(row.last_error, config) : null,
+            createdAt: Number(row.created_at) || null,
+            updatedAt: Number(row.updated_at) || null,
+            canAcknowledge: row.state === 'uncertain'
+        }))
+    });
+});
+
+app.post('/api/admin/file-save-operations/:operationId/acknowledge', adminMiddleware, async (c) => {
+    const operationId = c.req.param('operationId');
+    if (!isValidFileSaveOperationId(operationId)) {
+        return c.json({ success: false, message: '无效的保存操作 ID' }, 400);
+    }
+    const body = await c.req.json().catch(() => null);
+    if (body?.confirm !== true) {
+        return c.json({ success: false, message: '请确认已完成人工核查' }, 400);
+    }
+    const db = c.get('db');
+    const operation = await db.get(
+        'SELECT operation_id, state FROM file_save_operations WHERE operation_id = ?',
+        [operationId]
+    );
+    if (!operation) return c.json({ success: false, message: '保存操作不存在' }, 404);
+    if (operation.state !== 'uncertain') {
+        return c.json({ success: false, message: `当前状态为 ${operation.state}，仅 uncertain 操作可标记已核查。` }, 409);
+    }
+    const now = Date.now();
+    const updated = await db.run(
+        `UPDATE file_save_operations
+         SET state = 'resolved_uncertain', last_error = ?, updated_at = ?, lease_until = 0, active_key = NULL
+         WHERE operation_id = ? AND state = 'uncertain'`,
+        ['管理员已确认完成人工核查；系统不会自动删除可能存在的 Telegram 孤立消息。', now, operationId]
+    );
+    if (Number(updated?.meta?.changes || 0) !== 1) {
+        const latest = await db.get('SELECT state FROM file_save_operations WHERE operation_id = ?', [operationId]);
+        if (latest?.state !== 'resolved_uncertain') {
+            return c.json({ success: false, message: '保存操作状态已变化，请刷新后重试' }, 409);
+        }
+    }
+    audit(c, 'file_save_uncertain_acknowledged', { target: operationId });
+    return c.json({ success: true, operationId, state: 'resolved_uncertain' });
+});
+
 app.post('/api/file/save', async (c) => {
+    let requestOperationId = null;
     try {
         const user = c.get('user');
         const denied = requireUserPermission(c, 'write');
@@ -2671,8 +4101,11 @@ app.post('/api/file/save', async (c) => {
             return c.json({ success: false, message: '请求格式错误' }, 400);
         }
 
-        const { id, content } = body || {};
-        if (typeof id !== 'string' || typeof content !== 'string') {
+        const { id, content, expectedEtag = null } = body || {};
+        const requestedOperationId = body?.operationId ?? null;
+        if (typeof id !== 'string' || typeof content !== 'string'
+            || (expectedEtag !== null && (typeof expectedEtag !== 'string' || expectedEtag.length > 256))
+            || (requestedOperationId !== null && !isValidFileSaveOperationId(requestedOperationId))) {
             return c.json({ success: false, message: '参数错误' }, 400);
         }
 
@@ -2683,9 +4116,74 @@ app.post('/api/file/save', async (c) => {
             return c.json({ success: false, message: '在线编辑内容不能超过 5 MB' }, 413);
         }
 
+        const operationId = requestedOperationId || crypto.randomUUID();
+        requestOperationId = operationId;
+        const contentSha256 = await sha256Hex(encodedContent);
+        let previousOperation = await db.get(
+            'SELECT * FROM file_save_operations WHERE operation_id = ?',
+            [operationId]
+        );
+        if (previousOperation) {
+            // A caller-supplied UUID makes a lost HTTP response recoverable. It is strictly
+            // bound to the same account, file, length, and content digest; replays never upload twice.
+            if (Number(previousOperation.user_id) !== Number(user.id)
+                || String(previousOperation.message_id) !== String(id)) {
+                return c.json({ success: false, message: '保存操作 ID 已使用，请重新加载后再保存。' }, 409);
+            }
+            if (Number(previousOperation.new_size) !== contentBytes
+                || String(previousOperation.new_sha256 || '') !== contentSha256) {
+                return c.json({
+                    success: false,
+                    message: '该保存操作 ID 已绑定到不同的内容；请先确认原操作状态。',
+                    operationId
+                }, 409);
+            }
+            if (previousOperation.active_key && Number(previousOperation.lease_until) <= Date.now()) {
+                await recoverPendingFileSaveOperations(c, db, previousOperation.active_key).catch(error => {
+                    console.warn('重放保存请求时触发自动恢复失败:', error.message);
+                });
+                previousOperation = await db.get(
+                    'SELECT * FROM file_save_operations WHERE operation_id = ?',
+                    [operationId]
+                );
+            }
+            if (previousOperation?.state === 'committed') {
+                const currentFile = await db.get(
+                    `SELECT message_id, file_id, thumb_file_id, tg_message_id, size, date,
+                            storage_type, storage_id, is_deleted, deleted_at
+                     FROM files WHERE id = ? AND user_id = ?`,
+                    [previousOperation.file_row_id, user.id]
+                );
+                const status = fileSaveOperationStatus(previousOperation,
+                    currentFile ? await fileEtag(currentFile) : null);
+                return c.json({ ...status, size: contentBytes }, 200,
+                    status.etag ? { ETag: status.etag } : {});
+            }
+            if (previousOperation && FILE_SAVE_PENDING_STATES.has(previousOperation.state)) {
+                return c.json(fileSaveOperationStatus(previousOperation), 202);
+            }
+            if (previousOperation?.state === 'uncertain') {
+                return c.json(fileSaveOperationStatus(previousOperation), 202);
+            }
+            return c.json({
+                success: false,
+                operationId,
+                state: previousOperation?.state || 'unknown',
+                message: FILE_SAVE_OPERATION_MESSAGES[previousOperation?.state]
+                    || '此保存操作已结束，若要再次保存请使用新的操作 ID。'
+            }, 409);
+        }
+
         const files = await data.getFilesByIds(db, [id], user.id, userFolderOptions(c));
         if (!files.length) return c.json({ success: false, message: '文件不存在或无权访问' }, 404);
         const fileInfo = files[0];
+        if (expectedEtag && expectedEtag !== await fileEtag(fileInfo)) {
+            return c.json({
+                success: false,
+                message: '文件已被其他操作修改，请重新加载后再保存。',
+                conflict: true
+            }, 409);
+        }
 
         if (!fileInfo.folder_id) return c.json({ success: false, message: '文件所在目录无效' }, 400);
 
@@ -2719,6 +4217,11 @@ app.post('/api/file/save', async (c) => {
             }
         }
         if (!storage) return c.json({ success: false, message: '存储服务未配置' }, 500);
+        if (!mountContext) {
+            // Persist the actual source selected for this legacy row before starting a recoverable
+            // transaction; recovery must not follow a later default-source change.
+            targetStorageId = storageIdForFileRow(fileInfo, config);
+        }
         const targetStorageType = findStorage(config, targetStorageId)?.type
             || fileInfo.storage_type || config.storageMode || null;
         const verifyWebDAV = !!mountContext || targetStorageType === 'webdav';
@@ -2750,90 +4253,60 @@ app.post('/api/file/save', async (c) => {
             thumb_file_id: fileInfo.thumb_file_id,
             storage_type: fileInfo.storage_type,
             storage_id: fileInfo.storage_id,
-            size: fileInfo.size
+            size: fileInfo.size,
+            date: fileInfo.date
         };
 
         let up;
-        let mountedVersionKey = null;
-        if (mountContext && oldFile.file_id) {
-            // Do not enter the overwrite/rollback path unless the pre-image was archived and indexed.
-            mountedVersionKey = await archiveMountedFile(c, db, oldFile, user.id, storage, mountStorageId);
-        }
-
-        const rejectUnverifiedWebDAVWrite = async error => {
-            console.error('WebDAV save write/read-back verification failed:', error);
-            // Ordinary WebDAV saves write a new random object, so the database still points
-            // at the untouched old object even if cleanup of the rejected upload fails.
-            let originalPreserved = !mountContext;
-            if (mountContext) {
-                try {
-                    if (mountedVersionKey) await storage.copy(mountedVersionKey, mountedKey);
-                    else await storage.deleteObject(mountedKey);
-                    originalPreserved = true;
-                } catch (restoreError) {
-                    console.error('WebDAV save rollback failed; original content remains in version history when available:', restoreError);
-                }
-            } else if (up?.fileId) {
-                try {
-                    await storage.remove([{ file_id: up.fileId }], [], user.id);
-                } catch (cleanupError) {
-                    console.error('Failed to remove unverified WebDAV replacement object:', cleanupError);
-                }
-            }
-            return c.json({
-                success: false,
-                message: originalPreserved
-                    ? 'WebDAV 保存完整性校验未通过，本次修改已取消，原文件内容已保留。'
-                    : 'WebDAV 保存完整性校验未通过，自动恢复失败。请立即从版本历史恢复原内容。'
-            }, 502);
-        };
-
-        if (mountContext) {
-            // A PUT may modify the remote object and still fail or lose its response. Treat
-            // both an adapter error and a mismatching read-back as uncertain writes to rollback.
+        let savedDate = Math.max(Date.now(), (Number(fileInfo.date) || 0) + 1);
+        if (verifyWebDAV) {
             try {
-                up = await storage.putObject(mountedKey, blob, 'text/plain; charset=utf-8');
-                await verifyWebDAVWrite(storage, mountedKey, user.id, encodedContent);
+                up = await saveWebDAVFileTransaction(c, {
+                    db, storage, fileInfo, oldFile, user,
+                    sourceId: targetStorageId, mountContext, mountedKey,
+                    blob, encodedContent, contentBytes, operationId, contentSha256
+                });
             } catch (error) {
-                return await rejectUnverifiedWebDAVWrite(error);
+                if (error.status) return c.json({
+                    success: false,
+                    message: error.message,
+                    ...(error.operationId ? { operationId: error.operationId } : {})
+                }, error.status);
+                throw error;
             }
+            savedDate = up.date || savedDate;
         } else {
-            // Telegram 等后端不接受 0 字节对象，仍按既有方式只在数据库登记空文件。
-            up = contentBytes === 0
-                ? { fileId: '', thumbId: null, tgMessageId: null }
-                : await storage.upload(blob, fileInfo.fileName, 'text/plain; charset=utf-8', user.id, fileInfo.folder_id);
-
-            if (verifyWebDAV && up.fileId) {
-                try {
-                    // HTTP PUT success is not proof that the WebDAV server persisted every byte.
-                    // Read the object back before changing the database pointer or reporting success.
-                    await verifyWebDAVWrite(storage, up.fileId, user.id, encodedContent);
-                } catch (error) {
-                    return await rejectUnverifiedWebDAVWrite(error);
-                }
+            try {
+                up = await saveImmutableStorageFileTransaction(c, {
+                    db, storage, fileInfo, oldFile, user,
+                    sourceId: targetStorageId, storageType: targetStorageType,
+                    blob, encodedContent, contentBytes, operationId, contentSha256
+                });
+            } catch (error) {
+                if (error.status) return c.json({
+                    success: false,
+                    message: error.message,
+                    ...(error.operationId ? { operationId: error.operationId } : {})
+                }, error.status);
+                throw error;
             }
+            savedDate = up.date || savedDate;
         }
 
-        await data.updateFile(db, id, {
-            file_id: up.fileId,
-            size: contentBytes,
-            date: Date.now(),
-            thumb_file_id: up.thumbId || null,
-            tg_message_id: up.tgMessageId || null,
-            storage_type: mountContext ? 'webdav'
-                : (findStorage(config, targetStorageId)?.type || fileInfo.storage_type || config.storageMode || null),
-            ...(targetStorageId ? { storage_id: targetStorageId } : {})
-        }, user.id);
-
-        if (!mountContext && oldFile.file_id && oldFile.file_id !== up.fileId) {
-            await archiveOrRecycle(c, db, oldFile, user.id);
-        }
         recordUsage(c, user.id, 'upload', contentBytes);
-
-        return c.json({ success: true, size: contentBytes });
+        return c.json({
+            success: true,
+            size: contentBytes,
+            operationId: up.operationId || operationId,
+            state: 'committed'
+        }, 200, up.etag ? { ETag: up.etag } : {});
     } catch (e) {
         console.error('Save file failed:', e);
-        return c.json({ success: false, message: '保存失败' }, 500);
+        return c.json({
+            success: false,
+            message: '保存失败',
+            ...(e?.operationId || requestOperationId ? { operationId: e?.operationId || requestOperationId } : {})
+        }, 500);
     }
 });
 
@@ -7300,6 +8773,231 @@ app.post('/api/admin/storage-mode', storageSourceManageMiddleware, async (c) => 
     return c.json({ success: true });
 });
 
+function probeConditionalConflict(error) {
+    const message = String(error?.message || error || '');
+    return /(?:\b409\b|\b412\b|precondition|conditionalrequestconflict|already exists|同名项目|operation-specific object key already exists)/i.test(message);
+}
+
+function storageProbeError(error, config) {
+    return redactConfiguredSecrets(error?.message || String(error || '存储协议探测失败'), config).slice(0, 400);
+}
+
+async function inspectSaveProbeObject(storage, key, userId, candidates) {
+    const metadata = await storage.head(key);
+    if (!metadata) return { exists: false, matchedIndex: null };
+    for (let index = 0; index < candidates.length; index++) {
+        const candidate = candidates[index];
+        if (Number(metadata.size) !== candidate.bytes.byteLength) continue;
+        if (await webDAVObjectMatchesDigest(
+            storage, key, userId, candidate.bytes.byteLength, candidate.sha256, metadata
+        )) return { exists: true, matchedIndex: index };
+    }
+    return { exists: true, matchedIndex: null };
+}
+
+async function writeSaveProbeObject(storage, type, key, bytes, userId, operationId) {
+    const blob = new Blob([bytes], { type: 'application/octet-stream' });
+    if (type === 'webdav') {
+        return storage.putObject(key, blob, 'application/octet-stream', { overwrite: false });
+    }
+    return storage.upload(blob, 'webdisk-save-probe.bin', 'application/octet-stream', userId, 'save-probe', {
+        key, overwrite: false, operationId
+    });
+}
+
+async function runStorageSaveProtocolProbe(storage, type, userId, config) {
+    const operationId = crypto.randomUUID();
+    const objectKey = `.webdisk-save-probes/${operationId}`;
+    const candidates = [
+        new TextEncoder().encode(`WebDisk save protocol probe A\n${operationId}\n`),
+        new TextEncoder().encode(`WebDisk save protocol probe B\n${operationId}\n`)
+    ];
+    const candidateDigests = await Promise.all(candidates.map(bytes => sha256Hex(bytes)));
+    const payloads = candidates.map((bytes, index) => ({ bytes, sha256: candidateDigests[index] }));
+    const result = {
+        operationId,
+        objectKey: type === 'telegram' ? null : objectKey,
+        passed: false,
+        conditionalWrite: type === 'telegram'
+            ? { status: 'unsupported', detail: 'Telegram Bot API 不提供对象键或条件写入语义。' }
+            : { status: 'not_run', detail: '' },
+        readBack: { status: 'not_run', detail: '' },
+        delete: { status: 'not_run', detail: '' },
+        cleanup: { status: 'not_needed', detail: '' },
+        warning: type === 'telegram'
+            ? 'Telegram 条件写入无法验证；若上传响应丢失，使用 caption 中的操作 ID 人工查找，系统不会自动删除未知消息。'
+            : ''
+    };
+
+    if (type === 'telegram') {
+        let uploadAttempted = false;
+        let telegramMessage = null;
+        try {
+            uploadAttempted = true;
+            const uploaded = await storage.upload(
+                new Blob([payloads[0].bytes], { type: 'application/octet-stream' }),
+                'webdisk-save-probe.bin', 'application/octet-stream', userId, 'save-probe', { operationId }
+            );
+            telegramMessage = {
+                fileId: uploaded?.fileId || '',
+                messageId: uploaded?.tgMessageId ?? null,
+                thumbId: uploaded?.thumbId || null
+            };
+            if (!telegramMessage.fileId || telegramMessage.messageId == null) {
+                throw new Error('Telegram 上传没有返回可用于安全删除的消息 ID');
+            }
+            const matches = await webDAVObjectMatchesDigest(
+                storage, telegramMessage.fileId, userId,
+                payloads[0].bytes.byteLength, payloads[0].sha256
+            );
+            result.readBack = matches
+                ? { status: 'passed', detail: '下载内容长度与 SHA-256 均匹配。' }
+                : { status: 'failed', detail: '读回内容与本次探测数据不一致。' };
+        } catch (error) {
+            result.readBack = { status: 'failed', detail: storageProbeError(error, config) };
+            if (uploadAttempted && !telegramMessage?.messageId) {
+                result.cleanup = {
+                    status: 'manual_review',
+                    detail: `无法安全删除响应中没有消息 ID 的 Telegram 测试消息；请在目标会话搜索操作 ID ${operationId}。`
+                };
+            }
+        }
+
+        if (telegramMessage?.messageId != null) {
+            try {
+                await storage.remove([{
+                    file_id: telegramMessage.fileId,
+                    tg_message_id: telegramMessage.messageId,
+                    thumb_file_id: telegramMessage.thumbId
+                }], [], userId);
+                result.delete = { status: 'passed', detail: 'Telegram deleteMessages API 确认删除。' };
+                result.cleanup = { status: 'passed', detail: '已按本次响应返回的消息 ID 删除临时消息。' };
+            } catch (error) {
+                result.delete = { status: 'failed', detail: storageProbeError(error, config) };
+                result.cleanup = {
+                    status: 'manual_review',
+                    detail: `Telegram 未确认删除；请检查目标会话中的操作 ID ${operationId}。`
+                };
+            }
+        }
+        result.passed = ['passed', 'unsupported'].includes(result.conditionalWrite.status)
+            && result.readBack.status === 'passed' && result.cleanup.status === 'passed';
+        return result;
+    }
+
+    let probeKey = objectKey;
+    let mayExist = false;
+    try {
+        mayExist = true;
+        let firstWriteError = null;
+        let firstWrite = null;
+        try {
+            firstWrite = await writeSaveProbeObject(storage, type, probeKey, payloads[0].bytes, userId, operationId);
+        } catch (error) {
+            firstWriteError = error;
+        }
+        if (firstWrite?.fileId && typeof firstWrite.fileId === 'string') {
+            probeKey = firstWrite.fileId;
+            result.objectKey = probeKey;
+        }
+        const firstIdentity = await inspectSaveProbeObject(storage, probeKey, userId, payloads);
+        if (!firstIdentity.exists || firstIdentity.matchedIndex !== 0) {
+            throw firstWriteError || new Error(firstIdentity.exists
+                ? '创建后对象内容与探测数据不符；为保护未知内容，不会删除该对象。'
+                : '条件创建后未找到探测对象。');
+        }
+        result.readBack = { status: 'passed', detail: '读回内容长度与 SHA-256 匹配。' };
+        if (firstWriteError) {
+            result.warning = `初次写入响应不确定，但已通过唯一键和 SHA-256 确认探测对象；${storageProbeError(firstWriteError, config)}`;
+        }
+
+        let collisionError = null;
+        let secondWriteReturned = false;
+        try {
+            await writeSaveProbeObject(storage, type, probeKey, payloads[1].bytes, userId, operationId);
+            secondWriteReturned = true;
+        } catch (error) {
+            collisionError = error;
+        }
+        const afterCollision = await inspectSaveProbeObject(storage, probeKey, userId, payloads);
+        if (afterCollision.exists && afterCollision.matchedIndex === 0) {
+            if (!collisionError || probeConditionalConflict(collisionError)) {
+                result.conditionalWrite = {
+                    status: 'passed',
+                    detail: collisionError
+                        ? '重复创建被目标服务拒绝，原对象保持不变。'
+                        : '重复创建响应成功但原对象字节保持不变。'
+                };
+            } else {
+                result.conditionalWrite = {
+                    status: 'inconclusive',
+                    detail: `目标内容未变，但第二次写入因非条件冲突错误结束：${storageProbeError(collisionError, config)}`
+                };
+            }
+        } else if (afterCollision.exists && afterCollision.matchedIndex === 1) {
+            result.conditionalWrite = {
+                status: 'failed',
+                detail: '重复写入改变了现存对象；目标服务未按预期保护已存在的对象。'
+            };
+            if (secondWriteReturned) result.readBack = { status: 'passed', detail: '重复写入后的对象与第二份探测数据匹配。' };
+        } else {
+            result.conditionalWrite = {
+                status: 'inconclusive',
+                detail: afterCollision.exists
+                    ? '对象内容不再匹配任一探测数据；为安全起见不会删除。'
+                    : (collisionError ? storageProbeError(collisionError, config) : '重复写入后未找到对象。')
+            };
+        }
+    } catch (error) {
+        if (result.readBack.status === 'not_run') {
+            result.readBack = { status: 'failed', detail: storageProbeError(error, config) };
+        }
+        if (result.conditionalWrite.status === 'not_run') {
+            result.conditionalWrite = { status: 'failed', detail: storageProbeError(error, config) };
+        }
+    } finally {
+        if (mayExist) {
+            try {
+                const identity = await inspectSaveProbeObject(storage, probeKey, userId, payloads);
+                if (!identity.exists) {
+                    result.cleanup = { status: 'passed', detail: '未发现残留探测对象。' };
+                } else if (identity.matchedIndex === 0 || identity.matchedIndex === 1) {
+                    let deleteError = null;
+                    try {
+                        if (typeof storage.deleteObject === 'function') {
+                            await storage.deleteObject(probeKey);
+                        } else if (typeof storage.remove === 'function') {
+                            await storage.remove([{ file_id: probeKey }], [], userId);
+                        } else {
+                            throw new Error(`${type} adapter does not expose object deletion`);
+                        }
+                    } catch (error) {
+                        deleteError = error;
+                    }
+                    const remaining = await storage.head(probeKey);
+                    if (!remaining) {
+                        result.delete = { status: 'passed', detail: '删除后 HEAD 确认对象不存在。' };
+                        result.cleanup = { status: 'passed', detail: '仅清理 SHA-256 与本次探测内容匹配的对象。' };
+                    } else {
+                        result.delete = { status: 'failed', detail: storageProbeError(deleteError || new Error('删除后对象仍存在。'), config) };
+                        result.cleanup = { status: 'failed', detail: '删除未完成；探测对象仍存在。' };
+                    }
+                } else {
+                    result.delete = { status: 'skipped', detail: '对象内容无法确认属于本次探测，因此未删除。' };
+                    result.cleanup = { status: 'manual_review', detail: `对象仍存在且内容不匹配；请勿手动删除，核对键 ${probeKey} 与操作 ID ${operationId}。` };
+                }
+            } catch (error) {
+                result.delete = { status: 'failed', detail: storageProbeError(error, config) };
+                result.cleanup = { status: 'manual_review', detail: `无法确认或清理探测对象；如需人工检查，请使用操作 ID ${operationId} 与临时键 ${probeKey}。` };
+            }
+        }
+    }
+    result.passed = ['passed', 'unsupported'].includes(result.conditionalWrite.status)
+        && result.readBack.status === 'passed' && result.delete.status === 'passed'
+        && result.cleanup.status === 'passed';
+    return result;
+}
+
 // 连接测试：按「存储源」测试。三种用法：
 //   1. { id }                       测已保存的源
 //   2. { type, config }             测表单里还没保存的内容
@@ -7313,6 +9011,7 @@ app.post('/api/admin/storage-test', storageSourceManageMiddleware, async (c) => 
     let sourceId = typeof body.id === 'string' && body.id ? body.id : '';
     let type = STORAGE_MODES.includes(body.type) ? body.type : '';
     let sourceConfig = (body.config && typeof body.config === 'object') ? body.config : null;
+    let storageTestConfig = config;
 
     // 旧调用方式：{ mode, webdav: {...} }
     if (!type && STORAGE_MODES.includes(body.mode)) {
@@ -7332,6 +9031,7 @@ app.post('/api/admin/storage-test', storageSourceManageMiddleware, async (c) => 
         if (sourceId && !sourceConfig) {
             // 测已保存的源（源不存在/已停用会在这里报错）
             storage = getStorageById(sourceId, config, c.env);
+            type = findStorage(config, sourceId)?.type || config.storageMode || '';
         } else {
             const saved = sourceId ? findStorage(config, sourceId) : null;
             type = type || saved?.type;
@@ -7352,7 +9052,12 @@ app.post('/api/admin/storage-test', storageSourceManageMiddleware, async (c) => 
                 merged.chatId = c.env.TG_CHAT_ID;
             }
             const tempSource = { id: sourceId || `__test-${type}`, type, name: 'test', config: merged, enabled: true };
-            storage = getStorageById(tempSource.id, { ...config, storages: [tempSource] }, c.env);
+            storageTestConfig = {
+                ...config,
+                [type]: merged,
+                storages: [...listStorages(config).filter(item => item.id !== tempSource.id), tempSource]
+            };
+            storage = getStorageById(tempSource.id, storageTestConfig, c.env);
         }
 
         if (typeof storage.test !== 'function') {
@@ -7360,9 +9065,17 @@ app.post('/api/admin/storage-test', storageSourceManageMiddleware, async (c) => 
         }
         const startedAt = Date.now();
         const result = await storage.test();
-        return c.json({ success: true, message: result.message, latencyMs: Date.now() - startedAt });
+        const latencyMs = Date.now() - startedAt;
+        if (body.verifySaveProtocol !== true) {
+            return c.json({ success: true, message: result.message, latencyMs });
+        }
+        if (!STORAGE_MODES.includes(type)) {
+            return c.json({ success: false, message: `无法识别存储类型：${type || '未指定'}` }, 400);
+        }
+        const saveProtocol = await runStorageSaveProtocolProbe(storage, type, c.get('user').id, storageTestConfig);
+        return c.json({ success: true, message: result.message, latencyMs, saveProtocol });
     } catch (e) {
-        return c.json({ success: false, message: e.message || '连接失败' }, 400);
+        return c.json({ success: false, message: redactConfiguredSecrets(e.message || '连接失败', storageTestConfig) }, 400);
     }
 });
 
@@ -7852,7 +9565,7 @@ export default {
         }
         const configManager = new ConfigManager(env.CONFIG_KV);
         const config = await configManager.load({ force: true });
-        
+
         ctx.waitUntil((async () => {
             try {
                 await data.cleanupExpiredTokens(db);
@@ -7904,5 +9617,34 @@ export default {
         ctx.waitUntil(maybeRunAutomaticBackup({ db, env, forceCheck: true }).catch(error => {
             console.error('[Backup] Cron 自动备份失败:', error);
         }));
+
+        ctx.waitUntil((async () => {
+            let storage = null;
+            try {
+                if (defaultStorageId(config) || config.storageMode) storage = initStorage(config, env);
+            } catch (error) {
+                console.warn('[Cron] 默认 WebDAV 存储初始化失败，具名存储仍可单独恢复:', error.message);
+            }
+            const maintenanceContext = {
+                env,
+                get(name) {
+                    if (name === 'db') return db;
+                    if (name === 'config') return config;
+                    if (name === 'storage') return storage;
+                    return null;
+                }
+            };
+            try {
+                await recoverPendingFileSaveOperations(maintenanceContext, db);
+                const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
+                await db.run(
+                    `DELETE FROM file_save_operations
+                     WHERE state IN ('committed', 'rolled_back', 'resolved_uncertain') AND updated_at < ?`,
+                    [cutoff]
+                );
+            } catch (error) {
+                console.error('[Cron] 文件保存事务恢复/日志清理失败:', error);
+            }
+        })());
     }
 };

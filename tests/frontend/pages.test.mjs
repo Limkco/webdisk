@@ -224,6 +224,15 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
         'DELETE /api/admin/storages/src-a': { data: { success: true, removedMounts: [], unmountedMounts: [], purged: { files: 3, versions: 2 } } },
         'POST /api/admin/mount/rename': { data: { success: true, folderId: 20, name: '团队资料', aliasesRenamed: 3 } },
         'POST /api/admin/storage-test': { data: { success: true, message: 'S3 连接成功（存储桶: b）', latencyMs: 9 } },
+        'GET /api/admin/file-save-operations': { data: { success: true, operations: [{
+            operationId: '33333333-3333-4333-8333-333333333333', userId: 2, username: 'bob',
+            messageId: 'file-uncertain', fileName: 'uncertain.txt', storageId: 'src-b', storageType: 'telegram',
+            state: 'uncertain', size: 12, leaseUntil: 0, lastError: 'Telegram response was lost',
+            createdAt: 1700000000000, updatedAt: 1700000001000, canAcknowledge: true
+        }] } },
+        'POST /api/admin/file-save-operations/33333333-3333-4333-8333-333333333333/acknowledge': {
+            data: { success: true, state: 'resolved_uncertain' }
+        },
         'GET /api/admin/storages': { data: {
             defaultStorageId: 'src-a',
             storages: [
@@ -386,8 +395,12 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
     // 每个源都要能单独「编辑」「测试」——这是多类型共存的关键入口
     assert.equal(document.querySelectorAll('[data-storage-edit]').length, 3);
     assert.equal(document.querySelectorAll('[data-storage-test]').length, 3);
+    assert.equal(document.querySelectorAll('[data-storage-verify]').length, 3, '每个源都能单独运行安全保存协议探测');
     assert.equal(document.querySelectorAll('[data-storage-toggle]').length, 3);
     assert.equal(document.querySelectorAll('[data-storage-quota]').length, 0, '上限已并入编辑表单，不再单列按钮');
+    assert.match(document.querySelector('#fileSaveOperationsTable tbody').textContent, /uncertain\.txt/);
+    assert.match(document.querySelector('#fileSaveOperationsTable tbody').textContent, /33333333-3333-4333-8333-333333333333/);
+    assert.match(document.querySelector('#fileSaveOperationsTable tbody').textContent, /不会删除远端消息/);
     const editStyle = window.getComputedStyle(rowA.querySelector('[data-storage-edit]'));
     assert.equal(editStyle.color, 'rgb(55, 65, 81)', '编辑按钮不能白字白底');
     assert.equal(editStyle.backgroundColor, 'rgb(255, 255, 255)', '编辑按钮应有可见的浅色背景');
@@ -439,6 +452,18 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
     await tick(20);
     let testCall = calls.find(c => c[0] === 'POST' && c[1] === '/api/admin/storage-test');
     assert.equal(testCall[2].id, 'src-b');
+
+    click(window, document.querySelector('[data-storage-verify="src-b"]'));
+    await tick(20);
+    const verifyCall = calls.filter(c => c[0] === 'POST' && c[1] === '/api/admin/storage-test').pop();
+    assert.deepEqual({ ...verifyCall[2] }, { id: 'src-b', verifySaveProtocol: true });
+
+    click(window, document.querySelector('#fileSaveOperationsTable [data-action="acknowledgeUncertainSaveOperation"]'));
+    await tick(20);
+    const acknowledgeCall = calls.find(c => c[0] === 'POST'
+        && c[1] === '/api/admin/file-save-operations/33333333-3333-4333-8333-333333333333/acknowledge');
+    assert.deepEqual({ ...acknowledgeCall[2] }, { confirm: true });
+    assert.match(confirmationMessages.at(-1), /不会自动删除任何可能的远端孤立消息/);
 
     assert.equal(document.getElementById('scanStorageSelect').value, 'src-a', '扫描默认选中默认存储源');
     assert.equal(document.getElementById('reconcileStorageSelect').value, 'src-a', '对账默认选中默认存储源');
@@ -685,12 +710,20 @@ test('admin.html：添加存储源失败时显示后端原因，且不清空已�
 test('editor.html：加载 / Markdown 预览 / 历史版本 / 保存', async () => {
     const { window, document, inline, errors } = boot('editor.html', { url: 'http://localhost/editor.html?id=f1&name=readme.md' });
     const calls = [];
+    let loseFirstSaveReply = true;
+    window.console.error = () => {};
     stubAxios(window, {
         'GET /api/user/me': { data: { isAdmin: true, permissions: { storageRead: true, write: true } } },
         'GET /download/proxy/f1': { data: '# Title\n\nbody' },
         'GET /api/file/versions': { data: { versions: [{ id: 3, size: 5, createdAt: 1700000000000 }] } },
         'POST /api/file/version/restore': { data: { success: true } },
-        'POST /api/file/save': { data: { success: true } }
+        'POST /api/file/save': () => {
+            if (loseFirstSaveReply) {
+                loseFirstSaveReply = false;
+                throw new Error('simulated lost save response');
+            }
+            return { data: { success: true, state: 'committed' } };
+        }
     }, calls);
 
     await tick(100);
@@ -712,7 +745,10 @@ test('editor.html：加载 / Markdown 预览 / 历史版本 / 保存', async () 
     document.getElementById('editor').value = 'changed';
     click(window, document.getElementById('saveBtn'));
     await tick(30);
-    assert.ok(calls.some(c => c[0] === 'POST' && c[1] === '/api/file/save' && c[2].content === 'changed'));
+    const saveCalls = calls.filter(c => c[0] === 'POST' && c[1] === '/api/file/save');
+    assert.equal(saveCalls.length, 2, 'a lost response is retried once with the same idempotency key');
+    assert.ok(saveCalls.every(c => c[2].content === 'changed'));
+    assert.equal(saveCalls[0][2].operationId, saveCalls[1][2].operationId);
     assert.deepEqual(errors, []);
 });
 

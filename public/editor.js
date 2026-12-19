@@ -12,17 +12,35 @@
         const versionsList = document.getElementById('versionsList');
         const loadingOverlay = document.getElementById('loading-overlay');
         const statusMsg = document.getElementById('statusMsg');
+        const checkSaveStatusBtn = document.getElementById('checkSaveStatusBtn');
+        const pendingSaveKey = `webdisk.pending-file-save:${fileId || ''}`;
         let permissionsLoaded = false;
         let canRead = false;
         let canWrite = false;
         let fileLoaded = false;
+        let expectedEtag = null;
+        let saveRequestInFlight = false;
+        let statusPollingOperationId = '';
+        let pendingSaveOperationId = '';
+        try { pendingSaveOperationId = sessionStorage.getItem(pendingSaveKey) || ''; } catch (e) { /* storage may be disabled */ }
+
+        function persistPendingSaveOperation(operationId) {
+            pendingSaveOperationId = operationId || '';
+            try {
+                if (pendingSaveOperationId) sessionStorage.setItem(pendingSaveKey, pendingSaveOperationId);
+                else sessionStorage.removeItem(pendingSaveKey);
+            } catch (e) { /* operation status is still available in this editor tab */ }
+            if (checkSaveStatusBtn) checkSaveStatusBtn.style.display = pendingSaveOperationId ? '' : 'none';
+            updatePermissionControls();
+        }
 
         function updatePermissionControls() {
             if (previewBtn) previewBtn.style.display = permissionsLoaded && canRead ? '' : 'none';
             if (versionsBtn) versionsBtn.style.display = permissionsLoaded && canRead ? '' : 'none';
             if (saveBtn) {
                 saveBtn.style.display = permissionsLoaded && canWrite ? '' : 'none';
-                saveBtn.disabled = !(permissionsLoaded && canWrite && fileLoaded);
+                saveBtn.disabled = !(permissionsLoaded && canWrite && fileLoaded)
+                    || saveRequestInFlight || !!pendingSaveOperationId;
             }
         }
 
@@ -70,10 +88,16 @@
                     throw new Error('获取内容失败，可能是非文本文件');
                 }
                 editorEl.value = res.data;
+                expectedEtag = res.headers?.etag || res.headers?.ETag || null;
                 fileLoaded = true;
                 loadingOverlay.style.display = 'none';
                 updatePermissionControls();
-                showStatus('文件已加载');
+                if (pendingSaveOperationId) {
+                    showStatus(`检测到未确认的保存操作 ${pendingSaveOperationId}，正在查询状态...`);
+                    void pollSaveOperationStatus(pendingSaveOperationId);
+                } else {
+                    showStatus('文件已加载');
+                }
             })
             .catch(err => {
                 loadingOverlay.innerHTML = `<span style="color:red">无法加载文件: ${escapeHtml(err.response?.data?.message || err.message)}<br>请确认这是否是一个文本文件。</span>`;
@@ -170,6 +194,7 @@
                     headers: { 'Cache-Control': 'no-cache' }
                 });
                 editorEl.value = res.data;
+                expectedEtag = res.headers?.etag || res.headers?.ETag || null;
                 if (previewing) renderPreview();
                 showStatus('已恢复到所选版本');
                 loadVersions();
@@ -185,42 +210,152 @@
             if (open) loadVersions();
         });
 
-        // 4. 保存文件
+        function resetSaveButton() {
+            saveBtn.innerHTML = '<i class="fas fa-save"></i> 保存 (Ctrl+S)';
+            updatePermissionControls();
+        }
+
+        function finishSaveOperation(status, submittedOperationId) {
+            const operationId = status.operationId || submittedOperationId;
+            if (status.state === 'committed') {
+                persistPendingSaveOperation('');
+                expectedEtag = status.etag || expectedEtag;
+                const wasOtherOperation = operationId !== submittedOperationId;
+                showStatus(wasOtherOperation
+                    ? `另一项保存操作 ${operationId} 已完成；请检查当前文本后再保存。`
+                    : `保存已确认！${new Date().toLocaleTimeString()}`);
+                saveBtn.innerHTML = '<i class="fas fa-check"></i> 已保存';
+                if (versionsPanel.style.display === 'block') loadVersions();
+                setTimeout(() => {
+                    if (!pendingSaveOperationId && !saveRequestInFlight) resetSaveButton();
+                }, 1500);
+                return true;
+            }
+            if (status.state === 'rolled_back') {
+                persistPendingSaveOperation('');
+                showStatus(`${status.message || '保存未提交，原文件保持不变。'}${operationId ? `（${operationId}）` : ''}`);
+                resetSaveButton();
+                return true;
+            }
+            if (status.state === 'resolved_uncertain') {
+                persistPendingSaveOperation('');
+                showStatus(`${status.message || '管理员已完成人工核查。'} 可开始新的保存。`);
+                resetSaveButton();
+                return true;
+            }
+            if (status.state === 'uncertain') {
+                persistPendingSaveOperation(operationId);
+                saveBtn.innerHTML = '<i class="fas fa-exclamation-triangle"></i> 等待核查';
+                showStatus(`${status.message || '保存结果不确定。'} 操作 ID：${operationId}`);
+                return true;
+            }
+            return false;
+        }
+
+        async function pollSaveOperationStatus(operationId, { submittedOperationId = operationId, waitMs = 30000 } = {}) {
+            if (!operationId || statusPollingOperationId === operationId) return;
+            statusPollingOperationId = operationId;
+            persistPendingSaveOperation(operationId);
+            if (checkSaveStatusBtn) checkSaveStatusBtn.style.display = 'none';
+            saveBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> 确认保存...';
+            const deadline = Date.now() + waitMs;
+            try {
+                while (Date.now() < deadline) {
+                    try {
+                        const res = await axios.get(`/api/file/save/status/${encodeURIComponent(operationId)}`);
+                        const status = res.data || {};
+                        if (finishSaveOperation(status, submittedOperationId)) return;
+                        showStatus(`${status.message || '保存仍在恢复中。'} 操作 ID：${operationId}`);
+                    } catch (error) {
+                        const statusCode = Number(error.response?.status || 0);
+                        if (statusCode !== 404 && statusCode !== 0 && statusCode < 500) {
+                            showStatus(`无法查询保存状态：${error.response?.data?.message || error.message}（操作 ID：${operationId}）`);
+                            break;
+                        }
+                    }
+                    await new Promise(resolve => setTimeout(resolve, 1500));
+                }
+                if (pendingSaveOperationId === operationId) {
+                    showStatus(`保存结果仍待确认；请勿重复提交，稍后可重查。操作 ID：${operationId}`);
+                    if (checkSaveStatusBtn) checkSaveStatusBtn.style.display = '';
+                    saveBtn.innerHTML = '<i class="fas fa-hourglass-half"></i> 待确认';
+                }
+            } finally {
+                statusPollingOperationId = '';
+                updatePermissionControls();
+            }
+        }
+
+        if (checkSaveStatusBtn) {
+            checkSaveStatusBtn.addEventListener('click', () => {
+                if (pendingSaveOperationId) void pollSaveOperationStatus(pendingSaveOperationId);
+            });
+        }
+
+        // 4. 保存文件。The client-generated ID is persisted before POST so a lost HTTP
+        // response can still be reconciled without accidentally submitting the edit twice.
         async function saveFile() {
             if (!permissionsLoaded || !canWrite) return alert('当前账号没有写入权限');
-            if (!fileLoaded || saveBtn.disabled) return;
+            if (!fileLoaded || saveBtn.disabled || pendingSaveOperationId || saveRequestInFlight) return;
 
-            saveBtn.disabled = true;
-            saveBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> 保存中...';
-            showStatus('正在保存...');
-
+            const operationId = crypto.randomUUID();
             const content = editorEl.value;
+            saveRequestInFlight = true;
+            persistPendingSaveOperation(operationId);
+            saveBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> 保存中...';
+            showStatus(`正在保存... 操作 ID：${operationId}`);
+
+            const payload = { id: fileId, content, operationId };
+            if (expectedEtag) payload.expectedEtag = expectedEtag;
+            const processSaveResponse = async response => {
+                const result = response.data || {};
+                if (!result.success) throw new Error(result.message || '保存失败');
+
+                const responseOperationId = result.operationId || operationId;
+                if (result.state === 'committed' && !result.pending && !result.uncertain) {
+                    finishSaveOperation({
+                        state: 'committed',
+                        operationId: responseOperationId,
+                        etag: response.headers?.etag || response.headers?.ETag || null
+                    }, operationId);
+                } else {
+                    await pollSaveOperationStatus(responseOperationId, { submittedOperationId: operationId });
+                }
+            };
 
             try {
-                const res = await axios.post('/api/file/save', {
-                    id: fileId,
-                    content: content
-                });
-
-                if (res.data.success) {
-                    showStatus('保存成功！' + new Date().toLocaleTimeString());
-                    // 短暂提示成功
-                    const originalBtnContent = '<i class="fas fa-check"></i> 已保存';
-                    saveBtn.innerHTML = originalBtnContent;
-                    if (versionsPanel.style.display === 'block') loadVersions();
-                    setTimeout(() => {
-                        saveBtn.innerHTML = '<i class="fas fa-save"></i> 保存 (Ctrl+S)';
-                        saveBtn.disabled = false;
-                    }, 1500);
-                } else {
-                    throw new Error(res.data.message);
-                }
+                const res = await axios.post('/api/file/save', payload);
+                await processSaveResponse(res);
             } catch (err) {
                 console.error(err);
-                alert('保存失败: ' + (err.response?.data?.message || err.message));
-                saveBtn.innerHTML = '<i class="fas fa-save"></i> 保存 (Ctrl+S)';
-                saveBtn.disabled = false;
-                showStatus('保存失败');
+                const responseOperationId = err.response?.data?.operationId;
+                const statusCode = Number(err.response?.status || 0);
+                if (responseOperationId || !err.response || statusCode >= 500) {
+                    let operationToCheck = responseOperationId || operationId;
+                    if (!responseOperationId && (!err.response || statusCode >= 500)) {
+                        // A response may be lost before the server creates its journal row. One
+                        // exact replay with the same operation ID either starts the save or
+                        // returns the existing operation; the backend guarantees no duplicate write.
+                        try {
+                            const retryResponse = await axios.post('/api/file/save', payload);
+                            await processSaveResponse(retryResponse);
+                            return;
+                        } catch (retryError) {
+                            operationToCheck = retryError.response?.data?.operationId || operationToCheck;
+                        }
+                    }
+                    persistPendingSaveOperation(operationToCheck);
+                    await pollSaveOperationStatus(operationToCheck, { submittedOperationId: operationId });
+                } else {
+                    persistPendingSaveOperation('');
+                    resetSaveButton();
+                    alert('保存失败: ' + (err.response?.data?.message || err.message));
+                    showStatus('保存失败；当前编辑文本仍保留在页面中。');
+                }
+            } finally {
+                saveRequestInFlight = false;
+                updatePermissionControls();
+                if (!pendingSaveOperationId && saveBtn.innerHTML.includes('fa-spinner')) resetSaveButton();
             }
         }
 

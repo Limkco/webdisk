@@ -17,15 +17,18 @@ export class TelegramStorage {
         this.fileUrl = 'https://api.telegram.org/file/bot' + this.botToken;
     }
 
-    async upload(file, fileName, contentType, userId, folderId) {
+    async upload(file, fileName, contentType, userId, folderId, options = {}) {
         if (typeof file?.size === 'number' && file.size > MAX_UPLOAD_BYTES) {
             throw new Error(`Telegram 单文件上传上限为 50 MB（当前 ${(file.size / 1024 / 1024).toFixed(1)} MB）`);
         }
 
         const formData = new FormData();
         formData.append('chat_id', this.chatId);
-        // 为了方便管理，可以在 caption 中添加元数据
-        formData.append('caption', `User: ${userId}\nPath: ${folderId}/${fileName}`);
+        // Save operation IDs go first so an uncertain send can be located manually in the chat.
+        const operationId = typeof options?.operationId === 'string' ? options.operationId.slice(0, 100) : '';
+        const operationLine = operationId ? `Operation ID: ${operationId}\n` : '';
+        const caption = `${operationLine}User: ${userId}\nPath: ${folderId}/${fileName}`;
+        formData.append('caption', caption.slice(0, 1024));
         formData.append('document', file, fileName);
         const res = await fetch(`${this.apiUrl}/sendDocument`, {
             method: 'POST',

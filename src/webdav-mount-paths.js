@@ -27,7 +27,8 @@ export function isReservedWebDAVPath(path) {
     const safe = toSafeStorageKey(path);
     if (safe === null) return false;
     const key = safe.toLowerCase();
-    return ['.webdisk-versions', '.webdisk-trash'].some(root => key === root || key.startsWith(`${root}/`));
+    return ['.webdisk-versions', '.webdisk-trash', '.webdisk-save-probes']
+        .some(root => key === root || key.startsWith(`${root}/`));
 }
 
 export function parentMountedPath(path) {

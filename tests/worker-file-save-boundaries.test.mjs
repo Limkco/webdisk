@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { DEFAULT_USER_PERMISSIONS } from '../src/permissions.js';
 import { WebDAVStorage } from '../src/storage/webdav.js';
 import { addFile } from '../src/data.js';
+import Database from '../src/database.js';
 import { createTestApp, startFakeWebDAV } from './helpers/test-app.mjs';
 
 const postRaw = (app, path, body) => app.request(path, {
@@ -130,6 +131,123 @@ test('WebDAV file save verifies stored bytes and keeps the previous object when 
         'failed saves must not archive or replace the known-good current version');
 });
 
+test('WebDAV PUT response loss removes the uncertain replacement and leaves the old pointer active', async t => {
+    const { app, remote } = await webdavApp(t);
+    const file = await fileRow(app, 'lost-put-reply.txt', app.accounts.tester.rootId, 'known good');
+    remote.dropNextResponse('PUT', '*');
+
+    const saved = await app.save(file.message_id, 'server stored this but lost the reply');
+    assert.equal(saved.status, 502, await saved.clone().text());
+    const current = await app.db.get('SELECT file_id, size FROM files WHERE message_id = ?', [file.message_id]);
+    assert.equal(current.file_id, file.file_id);
+    assert.equal(current.size, Buffer.byteLength('known good'));
+    assert.equal(remote.objects.get(`/${file.file_id}`).toString(), 'known good');
+    assert.equal(remote.objects.size, 1);
+    const operation = await app.db.get('SELECT state, active_key FROM file_save_operations WHERE message_id = ?',
+        [file.message_id]);
+    assert.equal(operation.state, 'rolled_back');
+    assert.equal(operation.active_key, null);
+});
+
+test('WebDAV editor ETag prevents stale saves and success returns the new validator', async t => {
+    const { app, remote } = await webdavApp(t);
+    const file = await fileRow(app, 'etag-edit.txt', app.accounts.tester.rootId, 'before');
+    const initial = await app.request(`/download/proxy/${file.message_id}`);
+    assert.equal(initial.status, 200, await initial.clone().text());
+    const staleEtag = initial.headers.get('etag');
+    assert.ok(staleEtag);
+
+    const saved = await app.json('/api/file/save', {
+        id: file.message_id, content: 'after', expectedEtag: staleEtag
+    });
+    assert.equal(saved.status, 200, await saved.clone().text());
+    const nextEtag = saved.headers.get('etag');
+    assert.ok(nextEtag);
+    assert.notEqual(nextEtag, staleEtag);
+
+    const pointer = await app.db.get('SELECT file_id, size FROM files WHERE message_id = ?', [file.message_id]);
+    assert.equal(pointer.size, 5);
+    assert.notEqual(pointer.file_id, file.file_id);
+    assert.equal(remote.objects.get(`/${pointer.file_id}`).toString(), 'after');
+    const version = await app.db.get('SELECT file_id, size FROM file_versions WHERE message_id = ?', [file.message_id]);
+    assert.deepEqual(version, { file_id: file.file_id, size: 6 });
+
+    const staleRetry = await app.json('/api/file/save', {
+        id: file.message_id, content: 'stale overwrite', expectedEtag: staleEtag
+    });
+    assert.equal(staleRetry.status, 409, await staleRetry.clone().text());
+    assert.equal((await app.db.get('SELECT file_id FROM files WHERE message_id = ?', [file.message_id])).file_id, pointer.file_id);
+    assert.equal((await app.db.get('SELECT COUNT(*) AS n FROM file_versions WHERE message_id = ?', [file.message_id])).n, 1);
+    const operation = await app.db.get('SELECT state, active_key, needs_restore FROM file_save_operations WHERE message_id = ?',
+        [file.message_id]);
+    assert.equal(operation.state, 'committed');
+    assert.equal(operation.active_key, null);
+    assert.equal(operation.needs_restore, 0);
+});
+
+test('D1 commit response loss is resolved by reading the journal without undoing the committed object', async t => {
+    const { app, remote } = await webdavApp(t);
+    const file = await fileRow(app, 'uncertain-d1.txt', app.accounts.tester.rootId, 'old');
+    const originalRunBatch = Database.prototype.runBatch;
+    let simulatedLoss = false;
+    Database.prototype.runBatch = async function (statements) {
+        const result = await originalRunBatch.call(this, statements);
+        if (!simulatedLoss && statements.some(statement => statement.sql.includes('UPDATE files'))) {
+            simulatedLoss = true;
+            throw new Error('simulated lost D1 batch response');
+        }
+        return result;
+    };
+    let saved;
+    try {
+        saved = await app.save(file.message_id, 'new committed text');
+    } finally {
+        Database.prototype.runBatch = originalRunBatch;
+    }
+
+    assert.equal(simulatedLoss, true);
+    assert.equal(saved.status, 200, await saved.clone().text());
+    const current = await app.db.get('SELECT file_id, size FROM files WHERE message_id = ?', [file.message_id]);
+    assert.equal(current.size, Buffer.byteLength('new committed text'));
+    assert.equal(remote.objects.get(`/${current.file_id}`).toString(), 'new committed text');
+    assert.equal((await app.db.get('SELECT state FROM file_save_operations WHERE message_id = ?', [file.message_id])).state,
+        'committed');
+    assert.equal((await app.db.get('SELECT COUNT(*) AS n FROM file_versions WHERE message_id = ?', [file.message_id])).n, 1);
+});
+
+test('D1 commit failure rolls back an ordinary WebDAV replacement and keeps the old pointer', async t => {
+    const { app, remote } = await webdavApp(t);
+    const file = await fileRow(app, 'd1-rollback.txt', app.accounts.tester.rootId, 'original');
+    const originalRunBatch = Database.prototype.runBatch;
+    let failedCommit = false;
+    Database.prototype.runBatch = async function (statements) {
+        if (!failedCommit && statements.some(statement => statement.sql.includes('UPDATE files'))) {
+            failedCommit = true;
+            throw new Error('simulated D1 batch failure before commit');
+        }
+        return await originalRunBatch.call(this, statements);
+    };
+    let saved;
+    try {
+        saved = await app.save(file.message_id, 'uncommitted replacement');
+    } finally {
+        Database.prototype.runBatch = originalRunBatch;
+    }
+
+    assert.equal(failedCommit, true);
+    assert.equal(saved.status, 502, await saved.clone().text());
+    const current = await app.db.get('SELECT file_id, size FROM files WHERE message_id = ?', [file.message_id]);
+    assert.equal(current.file_id, file.file_id);
+    assert.equal(current.size, Buffer.byteLength('original'));
+    assert.equal(remote.objects.get(`/${file.file_id}`).toString(), 'original');
+    assert.equal(remote.objects.size, 1, 'the uncommitted random replacement object is removed');
+    assert.equal((await app.db.get('SELECT COUNT(*) AS n FROM file_versions WHERE message_id = ?', [file.message_id])).n, 0);
+    const operation = await app.db.get('SELECT state, active_key FROM file_save_operations WHERE message_id = ?',
+        [file.message_id]);
+    assert.equal(operation.state, 'rolled_back');
+    assert.equal(operation.active_key, null);
+});
+
 test('file save handles missing storage, empty contents, archival, and adapter failures safely', async t => {
     const appNoStorage = await createTestApp({ config: {} });
     t.after(() => appNoStorage.d1.close());
@@ -146,13 +264,21 @@ test('file save handles missing storage, empty contents, archival, and adapter f
     const file = await fileRow(app, 'editable.txt', app.accounts.tester.rootId, 'old text');
     const edited = await app.save(file.message_id, 'new text');
     assert.equal(edited.status, 200);
-    assert.deepEqual(await edited.json(), { success: true, size: 8 });
+    const editedBody = await edited.json();
+    assert.equal(editedBody.success, true);
+    assert.equal(editedBody.size, 8);
+    assert.match(editedBody.operationId, /^[0-9a-f-]{36}$/i);
+    assert.equal(editedBody.state, 'committed');
     assert.equal((await app.db.get('SELECT size FROM files WHERE message_id = ?', [file.message_id])).size, 8);
     assert.equal((await app.db.get('SELECT COUNT(*) AS n FROM file_versions WHERE message_id = ?', [file.message_id])).n, 1);
 
     const cleared = await app.save(file.message_id, '');
     assert.equal(cleared.status, 200);
-    assert.deepEqual(await cleared.json(), { success: true, size: 0 });
+    const clearedBody = await cleared.json();
+    assert.equal(clearedBody.success, true);
+    assert.equal(clearedBody.size, 0);
+    assert.match(clearedBody.operationId, /^[0-9a-f-]{36}$/i);
+    assert.equal(clearedBody.state, 'committed');
     assert.equal((await app.db.get('SELECT file_id, size FROM files WHERE message_id = ?', [file.message_id])).file_id, '');
 
     const failingFile = await fileRow(app, 'failure.txt');
@@ -162,8 +288,8 @@ test('file save handles missing storage, empty contents, archival, and adapter f
     console.error = () => {};
     try {
         const failure = await app.save(failingFile.message_id, 'replacement');
-        assert.equal(failure.status, 500);
-        assert.equal((await failure.json()).message, '保存失败');
+        assert.equal(failure.status, 502);
+        assert.match((await failure.json()).message, /原文件仍保持不变/);
     } finally {
         WebDAVStorage.prototype.upload = originalUpload;
         console.error = originalError;

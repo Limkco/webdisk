@@ -116,6 +116,7 @@
             </tbody>
         </table>
         <div id="storageOrphanHint" style="font-size:0.8rem; margin-bottom:10px;"></div>
+        <div id="storageProtocolTestResult" role="status" aria-live="polite" style="font-size:0.82rem; margin:8px 0 12px; white-space:pre-wrap;"></div>
         <p style="font-size:0.8rem; color:#666; margin-top:0;">
             「记录占用」按源实时统计当前文件的大小，<b>不含</b>版本历史与回收站里的内容，所以可能小于存储后端上的实际占用。
             给某个源设置容量上限后，写入超过上限会被拒绝（WebDAV 客户端会收到 507 Insufficient Storage）。
@@ -229,6 +230,23 @@
             </div>
         </details>
 
+    </div>
+
+    <div class="section" id="fileSaveOperationsSection">
+        <h3><i class="fas fa-exclamation-triangle"></i> 文件保存恢复监控</h3>
+        <p style="font-size:0.85rem;color:#666;margin-top:0;">
+            这里显示待恢复的保存事务与 Telegram 不确定操作。系统会自动重试恢复失败；uncertain 操作不会自动删除，需人工检查 Telegram 中的操作 ID 后点“标记已核查”。已核查记录会保留 30 天，再由定时任务清理；已提交/已回滚日志也保留 30 天。标记核查不会删除远端消息。
+        </p>
+        <div style="display:flex;gap:10px;align-items:center;margin-bottom:10px;">
+            <button class="btn" data-action="loadFileSaveOperations"><i class="fas fa-sync"></i> 刷新</button>
+            <span id="fileSaveOperationSummary" style="font-size:0.82rem;color:#666;"></span>
+        </div>
+        <div style="max-height:360px;overflow:auto;border:1px solid #eee;border-radius:4px;">
+            <table class="data-table" id="fileSaveOperationsTable">
+                <thead><tr><th>更新时间</th><th>用户 / 文件</th><th>存储</th><th>状态</th><th>操作 ID</th><th>最近错误 / 操作</th></tr></thead>
+                <tbody><tr><td colspan="6" style="color:#999;">正在加载…</td></tr></tbody>
+            </table>
+        </div>
     </div>
 
     <div class="section" id="systemBackupSection">

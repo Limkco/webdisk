@@ -64,6 +64,16 @@ test('旧 schema 标记不会阻止挂载别名迁移与旧 mount_shares 清理'
         '应创建挂载目录后台同步状态表');
     assert.ok(app.d1.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'mounted_folder_sync_snapshots'").length,
         '应创建挂载目录已发布快照表');
+    const saveOperationColumns = app.d1.query('PRAGMA table_info(file_save_operations)').map(column => column.name);
+    assert.ok(saveOperationColumns.includes('active_key') && saveOperationColumns.includes('needs_restore')
+        && saveOperationColumns.includes('lease_token') && saveOperationColumns.includes('new_sha256')
+        && saveOperationColumns.includes('storage_type') && saveOperationColumns.includes('new_tg_message_id')
+        && saveOperationColumns.includes('upload_complete'),
+    'schema v16 uses the generic journal for recoverable saves across all storage adapters');
+    assert.ok(app.d1.query("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_file_save_recovery'").length,
+        'schema v16 indexes expired journal leases for recovery');
+    assert.equal(app.d1.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'webdav_save_operations'").length, 0,
+        'the legacy WebDAV-specific table name is no longer exposed on a new database');
     const mappings = app.d1.query(
         'SELECT user_id, alias_folder_id FROM mount_aliases WHERE mount_folder_id = ? ORDER BY user_id',
         [mountFolderId]
@@ -89,7 +99,58 @@ test('旧 schema 标记不会阻止挂载别名迁移与旧 mount_shares 清理'
     assert.equal(defaults.is_disabled, 0);
 
     const marker = await app.env.CONFIG_KV.get('schema_ready_v1');
-    assert.match(String(marker), /^v13:/, `标记应升级到 v13，实际是 ${marker}`);
+    assert.match(String(marker), /^v16:/, `标记应升级到 v16，实际是 ${marker}`);
+});
+
+test('v14 WebDAV-named journal migrates to the generic table without losing pending recovery state', async t => {
+    const app = await createTestApp({ config: {} });
+    t.after(() => app.d1.close());
+
+    const operationId = '11111111-1111-4111-8111-111111111111';
+    const now = Date.now();
+    await app.db.run(
+        `INSERT INTO file_save_operations
+         (operation_id, active_key, message_id, user_id, file_row_id, storage_id, storage_type, mode, state,
+          needs_restore, upload_complete, old_file_id, old_size, old_date, old_tg_message_id,
+          old_thumb_file_id, old_storage_id, old_storage_type, old_file_name, old_folder_id,
+          target_key, staging_key, backup_key, new_file_id, new_thumb_file_id, new_tg_message_id,
+          new_size, new_sha256, new_date, lease_token, lease_until, last_error, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [operationId, 'legacy:file:save', 'legacy-message', app.accounts.tester.id, 1, 'legacy-dav', 'webdav',
+            'ordinary', 'rollback_pending', 0, 1, 'old-object', 3, now - 1000, null, null, 'legacy-dav',
+            'webdav', 'legacy.txt', 1, 'new-object', 'new-object', null, 'new-object', null, null,
+            7, 'a'.repeat(64), now, 'legacy-lease-token', now + 60_000, 'old recovery error', now - 1000, now - 500]
+    );
+
+    const columnsToRecreate = [
+        'storage_type', 'upload_complete', 'old_tg_message_id', 'old_thumb_file_id',
+        'old_storage_id', 'old_storage_type', 'old_file_name', 'old_folder_id',
+        'new_file_id', 'new_thumb_file_id', 'new_tg_message_id'
+    ];
+    for (const column of columnsToRecreate) {
+        app.d1.exec(`ALTER TABLE file_save_operations DROP COLUMN ${column}`);
+    }
+    app.d1.exec('ALTER TABLE file_save_operations RENAME TO webdav_save_operations');
+    await app.env.CONFIG_KV.put('schema_ready_v1', `v15:${Date.now()}`);
+
+    const response = await app.request('/api/admin/storages');
+    assert.equal(response.status, 200, await response.clone().text());
+    const columns = app.d1.query('PRAGMA table_info(file_save_operations)').map(column => column.name);
+    assert.ok(columnsToRecreate.every(column => columns.includes(column)), 'v15 adapter-specific journal columns are restored');
+    const migrated = app.d1.query(
+        'SELECT operation_id, state, active_key, last_error FROM file_save_operations WHERE operation_id = ?',
+        [operationId]
+    )[0];
+    assert.deepEqual(migrated, {
+        operation_id: operationId,
+        state: 'rollback_pending',
+        active_key: 'legacy:file:save',
+        last_error: 'old recovery error'
+    }, 'in-flight recovery intent and diagnostics survive the table rename');
+    assert.equal(app.d1.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'webdav_save_operations'").length, 0,
+        'the legacy table is removed only after its rows have been retained');
+    const marker = await app.env.CONFIG_KV.get('schema_ready_v1');
+    assert.match(String(marker), /^v16:/);
 });
 
 test('v13 迁移清理重复文件分享并建立唯一索引，同时保留文件夹多分享', async (t) => {
@@ -176,7 +237,7 @@ test('v11 backup revision metadata upgrades with a changed-at column and timesta
     const columns = app.d1.query('PRAGMA table_info(system_backup_meta)').map(column => column.name);
     assert.ok(columns.includes('data_changed_at'));
     const marker = await app.env.CONFIG_KV.get('schema_ready_v1');
-    assert.match(String(marker), /^v13:/);
+    assert.match(String(marker), /^v16:/);
 
     const before = (await app.db.get('SELECT data_revision FROM system_backup_meta WHERE id = 1')).data_revision;
     await app.db.run('UPDATE users SET max_storage_bytes = max_storage_bytes + 1 WHERE username = ?', ['tester']);
