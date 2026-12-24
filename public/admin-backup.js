@@ -66,10 +66,22 @@ document.addEventListener('DOMContentLoaded', () => {
         selectedBackupStorageId = storageSelect.value;
     }
 
+    function closeBackupWebdavManager() {
+        const panel = byId('backupWebdavManagePanel');
+        const toggle = byId('toggleBackupWebdavManageBtn');
+        if (panel) panel.hidden = true;
+        if (toggle) {
+            toggle.setAttribute('aria-expanded', 'false');
+            toggle.textContent = '管理专用 WebDAV';
+        }
+    }
+
     function renderBackupWebdavManagement(source) {
         const panel = byId('backupWebdavManagePanel');
-        if (!panel) return;
-        panel.style.display = source ? '' : 'none';
+        const toggle = byId('toggleBackupWebdavManageBtn');
+        if (!panel || !toggle) return;
+        toggle.hidden = !source;
+        closeBackupWebdavManager();
         if (!source) return;
 
         byId('backupWebdavManagedName').textContent = source.name || '专用 WebDAV 备份';
@@ -305,11 +317,13 @@ document.addEventListener('DOMContentLoaded', () => {
     storageSelect?.addEventListener('change', () => {
         if (storageSelect.value === ADD_WEBDAV_OPTION) {
             storageSelect.value = selectedBackupStorageId || '';
+            closeBackupWebdavManager();
             openBackupWebdavForm(false);
             return;
         }
 
         selectedBackupStorageId = storageSelect.value;
+        closeBackupWebdavManager();
         closeBackupWebdavForm();
         const source = dashboard?.storages?.find(item => item.id === storageSelect.value);
         const help = byId('backupDestinationHelp');
@@ -323,6 +337,14 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     byId('cancelBackupWebdavSourceBtn')?.addEventListener('click', closeBackupWebdavForm);
+    byId('toggleBackupWebdavManageBtn')?.addEventListener('click', () => {
+        const panel = byId('backupWebdavManagePanel');
+        const toggle = byId('toggleBackupWebdavManageBtn');
+        const open = panel.hidden;
+        panel.hidden = !open;
+        toggle.setAttribute('aria-expanded', String(open));
+        toggle.textContent = open ? '收起 WebDAV 管理' : '管理专用 WebDAV';
+    });
     byId('editBackupWebdavSourceBtn')?.addEventListener('click', () => openBackupWebdavForm(true));
     byId('backupWebdavClearUsername')?.addEventListener('change', event => {
         const username = byId('backupWebdavUsername');
