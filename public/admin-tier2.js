@@ -248,7 +248,9 @@
     }
 
     async function loadStorageSources() {
-        const tbody = document.getElementById('storageSourceList');
+        const sourceList = document.getElementById('storageSourceList');
+        const expandedSourceIds = new Set([...(sourceList?.querySelectorAll('.storage-source-card[open]') || [])]
+            .map(card => card.dataset.storageCard));
         try {
             const res = await axios.get('/api/admin/storages');
             storageSources = res.data.storages || [];
@@ -264,55 +266,98 @@
             const defaultId = res.data.defaultStorageId;
             defaultStorageSourceId = defaultId || null;
             updateMaintenanceStorageSelects();
-            if (!tbody) return;
+            if (!sourceList) return;
+
             const addDetails = document.getElementById('addStorageDetails');
+            const byId = new Map(storageSources.map(source => [source.id, source]));
+            const orphans = (res.data.orphanUsage || [])
+                .map(orphan => `<div>· ${esc(byId.get(orphan.id)?.name || orphan.id)}（已删除的源）：${formatSize(orphan.bytes)} / ${Number(orphan.files) || 0} 个文件</div>`)
+                .join('');
+            const orphanHint = document.getElementById('storageOrphanHint');
+            if (orphanHint) orphanHint.innerHTML = orphans;
+
             if (storageSources.length === 0) {
-                // 一个源都没有时，直接把添加表单展开，别让人在空表里找入口
+                // 一个源都没有时，直接把添加表单展开，别让人在空状态里找入口
                 if (addDetails) addDetails.open = true;
-                tbody.innerHTML = '<tr><td colspan="5" style="color:#999;">还没有存储源。点下面的「+ 添加存储源」，选一个类型（S3 / WebDAV / Telegram / R2 / 本地）并填参数。</td></tr>';
+                sourceList.innerHTML = '<div class="storage-source-empty">还没有存储源。点下面的「+ 添加存储源」，选一个类型（S3 / WebDAV / Telegram / R2 / 本地）并填参数。</div>';
                 return;
             }
-            const byId = new Map(storageSources.map(s => [s.id, s]));
-            const orphans = (res.data.orphanUsage || [])
-                .map(o => `<div style="color:#856404;">· ${esc(byId.get(o.id) ? byId.get(o.id).name : o.id)}（已删除的源）：${formatSize(o.bytes)} / ${o.files} 个文件</div>`)
+
+            sourceList.innerHTML = storageSources
+                .map(source => renderStorageSourceCard(source, defaultId))
                 .join('');
-            if (orphans) {
-                tbody.dataset.orphans = '1';
-                const hint = document.getElementById('storageOrphanHint');
-                if (hint) hint.innerHTML = orphans;
-            }
-            tbody.innerHTML = storageSources.map(s => `
-                <tr>
-                    <td><b>${esc(s.name)}</b>${s.id === defaultId ? ' <span class="badge badge-current">默认</span>' : ''}
-                        ${renderSourceMounts(s)}
-                        ${s.legacy ? '<br><span style="font-size:0.75rem;color:#999;">由旧配置自动识别</span>' : ''}</td>
-                    <td>${esc(storageTypeLabel(s.type))}</td>
-                    <td style="font-size:0.85rem;">${s.enabled
-                        ? '<span style="color:#28a745;">启用</span>'
-                        : '<span style="color:#999;">停用</span>'}
-                        ${s.hasSecret ? '' : '<br><span style="font-size:0.75rem;color:#dc3545;">缺少密钥</span>'}</td>
-                    <td style="font-size:0.85rem; min-width:180px;">${renderSourceUsage(s)}</td>
-                    <td class="storage-action-cell">
-                        <div class="storage-actions">
-                            ${s.id === defaultId || !s.enabled ? '' : `<button class="btn btn-sm" data-storage-default="${esc(s.id)}">设为默认</button>`}
-                            <button class="btn btn-sm" data-storage-edit="${esc(s.id)}">编辑</button>
-                            <button class="btn btn-sm" data-storage-test="${esc(s.id)}">测试</button>
-                            <button class="btn btn-sm" data-storage-verify="${esc(s.id)}">验证保存协议</button>
-                            <button class="btn btn-sm" data-storage-toggle="${esc(s.id)}" data-enabled="${s.enabled ? '0' : '1'}">${s.enabled ? '停用' : '启用'}</button>
-                            <button class="btn btn-sm danger-btn" data-storage-delete="${esc(s.id)}">删除</button>
-                        </div>
-                    </td>
-                </tr>`).join('');
+            sourceList.querySelectorAll('.storage-source-card').forEach(card => {
+                card.open = expandedSourceIds.has(card.dataset.storageCard);
+            });
         } catch (e) {
-            if (tbody) tbody.innerHTML = `<tr><td colspan="5" style="color:#dc3545;">加载失败：${esc(e.response?.data?.message || e.message)}</td></tr>`;
+            if (sourceList) {
+                sourceList.innerHTML = `<div class="storage-source-empty is-error">加载失败：${esc(e.response?.data?.message || e.message)}</div>`;
+            }
         }
+    }
+
+    function renderStorageSourceCard(source, defaultId) {
+        const sourceId = esc(source.id);
+        const counts = sourceContentCounts(source);
+        const stateClass = source.enabled ? 'is-enabled' : 'is-disabled';
+        const defaultBadge = source.id === defaultId ? '<span class="storage-card-default">默认源</span>' : '';
+        const missingSecretBadge = source.hasSecret ? '' : '<span class="storage-card-warning">缺少密钥</span>';
+        const legacyBadge = source.legacy ? '<span class="storage-card-legacy-badge">旧配置</span>' : '';
+        const statusLabel = source.enabled ? '启用' : '停用';
+        const mounts = renderSourceMounts(source);
+        const legacyNotice = source.legacy
+            ? '<p class="storage-card-notice">此存储源由旧配置自动识别。</p>'
+            : '';
+        const secretNotice = source.hasSecret
+            ? ''
+            : '<p class="storage-card-notice is-error">当前配置缺少密钥；请编辑存储源补全凭据后再执行相关操作。</p>';
+
+        return `<details class="storage-source-card" data-storage-card="${sourceId}">
+            <summary class="storage-card-summary">
+                <div class="storage-card-main">
+                    <div class="storage-card-title-row">
+                        <strong class="storage-card-title">${esc(source.name)}</strong>
+                        ${defaultBadge}
+                    </div>
+                    <div class="storage-card-badges">
+                        <span class="storage-card-type">${esc(storageTypeLabel(source.type))}</span>
+                        <span class="storage-card-state ${stateClass}">${statusLabel}</span>
+                        ${missingSecretBadge}${legacyBadge}
+                    </div>
+                    ${renderSourceUsage(source)}
+                </div>
+                <span class="storage-card-toggle" aria-hidden="true"><i class="fas fa-chevron-down"></i></span>
+            </summary>
+            <div class="storage-card-details">
+                <dl class="storage-card-facts">
+                    <div class="storage-card-fact"><dt>存储源 ID</dt><dd><code>${sourceId}</code></dd></div>
+                    <div class="storage-card-fact"><dt>索引文件</dt><dd>${counts.files} 个</dd></div>
+                    <div class="storage-card-fact"><dt>索引目录</dt><dd>${counts.folders} 个</dd></div>
+                    <div class="storage-card-fact"><dt>配置挂载点</dt><dd>${counts.mounts} 个</dd></div>
+                    <div class="storage-card-fact"><dt>私有版本</dt><dd>${counts.versions} 个</dd></div>
+                </dl>
+                <div class="storage-card-detail-section storage-card-mounts">
+                    <div class="storage-card-detail-title">挂载目录</div>
+                    ${mounts}
+                </div>
+                ${legacyNotice}${secretNotice}
+                <div class="storage-actions storage-card-actions" role="group" aria-label="${esc(source.name)} 的操作">
+                    ${source.id === defaultId || !source.enabled ? '' : `<button type="button" class="btn btn-sm" data-storage-default="${sourceId}">设为默认</button>`}
+                    <button type="button" class="btn btn-sm" data-storage-edit="${sourceId}">编辑</button>
+                    <button type="button" class="btn btn-sm" data-storage-test="${sourceId}">测试</button>
+                    <button type="button" class="btn btn-sm" data-storage-verify="${sourceId}">验证保存协议</button>
+                    <button type="button" class="btn btn-sm" data-storage-toggle="${sourceId}" data-enabled="${source.enabled ? '0' : '1'}">${source.enabled ? '停用' : '启用'}</button>
+                    <button type="button" class="btn btn-sm danger-btn" data-storage-delete="${sourceId}">删除</button>
+                </div>
+            </div>
+        </details>`;
     }
 
     // 只显示配置的挂载根；自动生成的用户别名不会计入挂载点数量。
     function renderSourceMounts(s) {
         const mounts = s.mounts || [];
         if (mounts.length === 0) {
-            return '<br><span style="font-size:0.75rem;color:#999;">未配置挂载目录</span>';
+            return '<div class="storage-card-mount-empty">未配置挂载目录</div>';
         }
         const duplicateWarning = mounts.length > 1
             ? `<div class="storage-mount-warning">检测到旧数据中有 ${mounts.length} 个配置挂载根（不含用户别名）；停用不会解除挂载关系，系统也不会静默删除。</div>`
@@ -350,25 +395,28 @@
         return `${counts.files} 个文件、${counts.folders} 个目录、${counts.mounts} 个配置挂载点和 ${counts.versions} 个私有版本`;
     }
 
-    // 每个源的「记录占用」与操作影响：记录占用只统计当前文件，不含历史版本和回收站。
-    function renderSourceUsage(s) {
-        const usage = s.usage || { bytes: 0, files: 0, percent: null };
-        const counts = sourceContentCounts(s);
-        const impact = `<div style="font-size:0.72rem;color:#666;">索引检查：${counts.files} 个文件 · ${counts.folders} 个目录 · ${counts.mounts} 个挂载点</div>`;
+    // 卡片摘要只展示当前文件的记录占用；历史版本与回收站内容不计入此数字。
+    function renderSourceUsage(source) {
+        const usage = source.usage || { bytes: 0, files: 0, percent: null };
         const used = formatSize(usage.bytes || 0);
-        if (!s.quotaBytes) {
-            return `<div>${used}</div>
-                <div style="font-size:0.75rem;color:#999;">${usage.files || 0} 个文件 · 不限容量</div>${impact}`;
+        const fileCount = Math.max(0, Number(usage.files) || 0);
+        if (!source.quotaBytes) {
+            return `<div class="storage-card-usage">
+                <div class="storage-card-usage-top"><span>记录占用</span><strong>${used} · 不限容量</strong></div>
+                <div class="storage-card-usage-foot">${fileCount} 个文件</div>
+            </div>`;
         }
-        const percent = usage.percent == null ? 0 : usage.percent;
+        const rawPercent = Number(usage.percent);
+        const percent = Number.isFinite(rawPercent) ? rawPercent : 0;
         const shown = Math.min(100, Math.max(0, percent));
         const color = percent > 95 ? '#dc3545' : (percent > 80 ? '#ffc107' : '#28a745');
-        return `<div>${used} / ${formatSize(s.quotaBytes)}</div>
-            <div style="height:7px;background:#eee;border-radius:4px;overflow:hidden;margin:3px 0;">
-                <div style="height:100%;width:${shown.toFixed(1)}%;background:${color};"></div>
+        return `<div class="storage-card-usage">
+            <div class="storage-card-usage-top"><span>记录占用</span><strong>${used} / ${formatSize(source.quotaBytes)}</strong></div>
+            <div class="storage-card-progress" role="progressbar" aria-label="容量使用率" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${shown.toFixed(1)}">
+                <div class="storage-card-progress-fill" style="width:${shown.toFixed(1)}%;background:${color};"></div>
             </div>
-            <div style="font-size:0.75rem;color:${percent > 95 ? '#dc3545' : '#999'};">
-                ${percent.toFixed(1)}% · ${usage.files || 0} 个文件</div>${impact}`;
+            <div class="storage-card-usage-foot">${percent.toFixed(1)}% · ${fileCount} 个文件</div>
+        </div>`;
     }
 
     function onNewStorageTypeChange() {

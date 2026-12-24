@@ -370,28 +370,36 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
     assert.match(document.getElementById('metricsUsers').textContent, /admin/);
     assert.match(document.querySelector('#auditTable tbody').textContent, /login/);
 
-    // 多存储源：按源展示「记录占用」+ 上限进度条（>80% 黄、>95% 红）
-    const rows = [...document.querySelectorAll('#storageSourceList tr')];
-    assert.equal(rows.length, 3, '停用源仍保留在源列表中便于管理');
-    const rowA = rows.find(r => r.textContent.includes('源A'));
+    // 多存储源：卡片默认收起，点击卡片后显示详细信息与操作按钮。
+    const cards = [...document.querySelectorAll('#storageSourceList .storage-source-card')];
+    assert.equal(cards.length, 3, '停用源仍保留为卡片，便于管理');
+    const rowA = cards.find(card => card.textContent.includes('源A'));
+    assert.ok(rowA, '应渲染源A卡片');
+    assert.equal(rowA.open, false, '首次加载时卡片详情默认收起');
+    const rowASummary = rowA.querySelector('summary');
+    assert.ok(rowASummary, '整张卡片的摘要区域应可点击展开');
+    click(window, rowASummary);
+    await tick();
+    assert.equal(rowA.open, true, '点击卡片摘要后展开详细信息和操作');
+    assert.ok(rowA.querySelector('.storage-card-details [data-storage-edit]'), '展开后显示源操作按钮');
     assert.equal(rowA.querySelector('[data-mount-unmount]'), null,
         '用户选择移除解除入口后，存储源操作区不应再提供不可从管理页恢复的操作');
     assert.equal(document.querySelectorAll('[data-mount-unmount]').length, 0);
     assert.match(rowA.textContent, /900 B \/ 1000 B/, '有上限时显示 已用 / 上限');
     assert.match(rowA.textContent, /90\.0%/, '显示百分比');
-    const barA = rowA.querySelector('div > div');
+    const barA = rowA.querySelector('.storage-card-progress-fill');
     assert.match(barA.getAttribute('style'), /width:90\.0%/);
     assert.match(barA.getAttribute('style'), /#ffc107/, '90% 应为黄色告警');
-    const rowDisabled = rows.find(r => r.textContent.includes('停用源'));
+    const rowDisabled = cards.find(card => card.textContent.includes('停用源'));
     assert.match(rowDisabled.textContent, /旧数据中有 2 个配置挂载根/,
-        '检测到旧重复配置时明确提示，不把别名算成配置根');
+        '检测到旧重复配置时明确提示，不把别名算成额外挂载');
     assert.equal(rowDisabled.querySelector('[data-mount-unmount]'), null,
         '历史重复挂载不会暴露无法从管理页恢复的解除操作');
     assert.equal(rowDisabled.querySelector('[data-mount-rename="31"]'), null,
         '改名仍只由挂载所属管理员执行');
-    const rowB = rows.find(r => r.textContent.includes('源B'));
+    const rowB = cards.find(card => card.textContent.includes('源B'));
     assert.match(rowB.textContent, /不限容量/, '无上限时显示不限容量');
-    assert.equal(rowB.querySelectorAll('div > div').length, 0, '无上限时没有进度条');
+    assert.equal(rowB.querySelector('.storage-card-progress'), null, '无上限时不显示容量进度条');
     assert.ok(!/NaN|undefined|null/.test(document.getElementById('storageSourceList').textContent), '不能出现 NaN/undefined/null');
     assert.match(document.getElementById('storageOrphanHint').textContent, /已删除的源/, '提示已删除源上的残留占用');
     // 每个源都要能单独「编辑」「测试」——这是多类型共存的关键入口
@@ -406,7 +414,7 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
     const editStyle = window.getComputedStyle(rowA.querySelector('[data-storage-edit]'));
     assert.equal(editStyle.color, 'rgb(55, 65, 81)', '编辑按钮不能白字白底');
     assert.equal(editStyle.backgroundColor, 'rgb(255, 255, 255)', '编辑按钮应有可见的浅色背景');
-    const rowABeforeDisable = [...document.querySelectorAll('#storageSourceList tr')].find(r => r.textContent.includes('源A'));
+    const rowABeforeDisable = document.querySelector('#storageSourceList .storage-source-card[data-storage-card="src-a"]');
     const disableButton = rowABeforeDisable.querySelector('[data-storage-toggle]');
     assert.equal(disableButton.textContent, '停用');
     assert.equal(window.getComputedStyle(disableButton).color, 'rgb(138, 90, 0)', '停用按钮应使用可读的深色文字');
@@ -420,7 +428,8 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
     assert.match(confirmationMessages.at(-1), /强制停用只会停用源配置/);
     assert.match(confirmationMessages.at(-1), /重新启用后可恢复/);
 
-    const rowAAfterDisable = [...document.querySelectorAll('#storageSourceList tr')].find(r => r.textContent.includes('源A'));
+    const rowAAfterDisable = document.querySelector('#storageSourceList .storage-source-card[data-storage-card="src-a"]');
+    assert.equal(rowAAfterDisable.open, true, '刷新存储源列表后保留已展开的卡片');
     click(window, rowAAfterDisable.querySelector('[data-storage-delete]'));
     await tick(30);
     const deleteCall = calls.find(c => c[0] === 'DELETE' && c[1].startsWith('/api/admin/storages/src-a'));
