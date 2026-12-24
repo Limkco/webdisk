@@ -217,6 +217,53 @@
     // ---------------------------------------------------------------------
     let storageSources = [];
     let defaultStorageSourceId = null;
+    const STORAGE_SOURCE_VIEW_KEY = 'webdisk.admin.storage-source-view';
+    const expandedStorageSourceIds = new Set();
+
+    function readStorageSourceView() {
+        try {
+            return window.localStorage.getItem(STORAGE_SOURCE_VIEW_KEY) === 'table' ? 'table' : 'grid';
+        } catch (e) {
+            return 'grid';
+        }
+    }
+
+    let storageSourceView = readStorageSourceView();
+
+    function updateStorageSourceViewControls() {
+        const sourceList = document.getElementById('storageSourceList');
+        if (sourceList) {
+            sourceList.classList.toggle('storage-source-grid', storageSourceView === 'grid');
+            sourceList.classList.toggle('is-table', storageSourceView === 'table');
+            sourceList.dataset.view = storageSourceView;
+        }
+        document.querySelectorAll('[data-storage-view]').forEach(button => {
+            const selected = button.dataset.storageView === storageSourceView;
+            button.setAttribute('aria-pressed', String(selected));
+        });
+    }
+
+    function captureExpandedStorageSourceIds() {
+        const sourceList = document.getElementById('storageSourceList');
+        if (!sourceList || storageSourceView !== 'grid') return;
+        expandedStorageSourceIds.clear();
+        sourceList.querySelectorAll('.storage-source-card[open]').forEach(card => {
+            if (card.dataset.storageCard) expandedStorageSourceIds.add(card.dataset.storageCard);
+        });
+    }
+
+    function setStorageSourceView(view) {
+        if (!['grid', 'table'].includes(view) || view === storageSourceView) return;
+        captureExpandedStorageSourceIds();
+        storageSourceView = view;
+        try {
+            window.localStorage.setItem(STORAGE_SOURCE_VIEW_KEY, view);
+        } catch (e) {
+            // The view switch still works when browser storage is unavailable.
+        }
+        updateStorageSourceViewControls();
+        renderStorageSourceList();
+    }
 
     function updateMaintenanceStorageSelects() {
         const selectable = storageSources.filter(source => source.enabled !== false && source.type !== 'telegram');
@@ -249,8 +296,7 @@
 
     async function loadStorageSources() {
         const sourceList = document.getElementById('storageSourceList');
-        const expandedSourceIds = new Set([...(sourceList?.querySelectorAll('.storage-source-card[open]') || [])]
-            .map(card => card.dataset.storageCard));
+        captureExpandedStorageSourceIds();
         try {
             const res = await axios.get('/api/admin/storages');
             storageSources = res.data.storages || [];
@@ -263,12 +309,10 @@
                     : '本地文件系统（仅 Node.js 自托管）';
                 localOption.title = available ? '' : 'Cloudflare Workers/Pages 无法访问主机文件系统';
             }
-            const defaultId = res.data.defaultStorageId;
-            defaultStorageSourceId = defaultId || null;
+            defaultStorageSourceId = res.data.defaultStorageId || null;
             updateMaintenanceStorageSelects();
             if (!sourceList) return;
 
-            const addDetails = document.getElementById('addStorageDetails');
             const byId = new Map(storageSources.map(source => [source.id, source]));
             const orphans = (res.data.orphanUsage || [])
                 .map(orphan => `<div>· ${esc(byId.get(orphan.id)?.name || orphan.id)}（已删除的源）：${formatSize(orphan.bytes)} / ${Number(orphan.files) || 0} 个文件</div>`)
@@ -276,24 +320,84 @@
             const orphanHint = document.getElementById('storageOrphanHint');
             if (orphanHint) orphanHint.innerHTML = orphans;
 
+            for (const id of expandedStorageSourceIds) {
+                if (!storageSources.some(source => source.id === id)) expandedStorageSourceIds.delete(id);
+            }
             if (storageSources.length === 0) {
                 // 一个源都没有时，直接把添加表单展开，别让人在空状态里找入口
+                const addDetails = document.getElementById('addStorageDetails');
                 if (addDetails) addDetails.open = true;
-                sourceList.innerHTML = '<div class="storage-source-empty">还没有存储源。点下面的「+ 添加存储源」，选一个类型（S3 / WebDAV / Telegram / R2 / 本地）并填参数。</div>';
-                return;
+                expandedStorageSourceIds.clear();
             }
-
-            sourceList.innerHTML = storageSources
-                .map(source => renderStorageSourceCard(source, defaultId))
-                .join('');
-            sourceList.querySelectorAll('.storage-source-card').forEach(card => {
-                card.open = expandedSourceIds.has(card.dataset.storageCard);
-            });
+            renderStorageSourceList(sourceList);
         } catch (e) {
             if (sourceList) {
+                updateStorageSourceViewControls();
                 sourceList.innerHTML = `<div class="storage-source-empty is-error">加载失败：${esc(e.response?.data?.message || e.message)}</div>`;
             }
         }
+    }
+
+    function renderStorageSourceList(sourceList = document.getElementById('storageSourceList')) {
+        if (!sourceList) return;
+        updateStorageSourceViewControls();
+        if (storageSources.length === 0) {
+            sourceList.innerHTML = '<div class="storage-source-empty">还没有存储源。点下面的「+ 添加存储源」，选一个类型（S3 / WebDAV / Telegram / R2 / 本地）并填参数。</div>';
+            return;
+        }
+        if (storageSourceView === 'table') {
+            sourceList.innerHTML = renderStorageSourceTable(storageSources, defaultStorageSourceId);
+            return;
+        }
+        sourceList.innerHTML = storageSources
+            .map(source => renderStorageSourceCard(source, defaultStorageSourceId))
+            .join('');
+        sourceList.querySelectorAll('.storage-source-card').forEach(card => {
+            card.open = expandedStorageSourceIds.has(card.dataset.storageCard);
+        });
+    }
+
+    function renderStorageSourceTable(sources, defaultId) {
+        return `<div class="storage-source-table-scroll">
+            <table class="data-table storage-source-table">
+                <thead><tr><th>名称</th><th>类型</th><th>状态</th><th>容量 / 占用</th><th>索引与挂载</th><th>操作</th></tr></thead>
+                <tbody>${sources.map(source => {
+                    const counts = sourceContentCounts(source);
+                    const defaultBadge = source.id === defaultId ? '<span class="storage-card-default">默认源</span>' : '';
+                    const legacyBadge = source.legacy ? '<span class="storage-card-legacy-badge">旧配置</span>' : '';
+                    const missingSecretBadge = source.hasSecret ? '' : '<span class="storage-card-warning">缺少密钥</span>';
+                    const stateClass = source.enabled ? 'is-enabled' : 'is-disabled';
+                    const statusLabel = source.enabled ? '启用' : '停用';
+                    const legacyNotice = source.legacy ? '<div class="storage-card-notice">此存储源由旧配置自动识别。</div>' : '';
+                    const secretNotice = source.hasSecret ? '' : '<div class="storage-card-notice is-error">当前配置缺少密钥。</div>';
+                    return `<tr data-storage-row="${esc(source.id)}">
+                        <td class="storage-source-table-name"><strong>${esc(source.name)}</strong><br><code>${esc(source.id)}</code></td>
+                        <td><span class="storage-card-type">${esc(storageTypeLabel(source.type))}</span><div style="margin-top:5px;">${legacyBadge}${missingSecretBadge}</div></td>
+                        <td><span class="storage-card-state ${stateClass}">${statusLabel}</span><div style="margin-top:5px;">${defaultBadge}</div></td>
+                        <td>${renderSourceUsage(source)}</td>
+                        <td class="storage-source-table-index">
+                            <div>${counts.files} 个文件 · ${counts.folders} 个目录 · ${counts.versions} 个私有版本</div>
+                            <div class="storage-card-mounts">${renderSourceMounts(source)}</div>
+                            ${legacyNotice}${secretNotice}
+                        </td>
+                        <td>${renderStorageSourceActions(source, defaultId, 'table')}</td>
+                    </tr>`;
+                }).join('')}</tbody>
+            </table>
+        </div>`;
+    }
+
+    function renderStorageSourceActions(source, defaultId, view = 'card') {
+        const sourceId = esc(source.id);
+        const actionClass = view === 'table' ? 'storage-actions storage-source-table-actions' : 'storage-actions storage-card-actions';
+        return `<div class="${actionClass}" role="group" aria-label="${esc(source.name)} 的操作">
+            ${source.id === defaultId || !source.enabled ? '' : `<button type="button" class="btn btn-sm" data-storage-default="${sourceId}">设为默认</button>`}
+            <button type="button" class="btn btn-sm" data-storage-edit="${sourceId}">编辑</button>
+            <button type="button" class="btn btn-sm" data-storage-test="${sourceId}">测试</button>
+            <button type="button" class="btn btn-sm" data-storage-verify="${sourceId}">验证保存协议</button>
+            <button type="button" class="btn btn-sm" data-storage-toggle="${sourceId}" data-enabled="${source.enabled ? '0' : '1'}">${source.enabled ? '停用' : '启用'}</button>
+            <button type="button" class="btn btn-sm danger-btn" data-storage-delete="${sourceId}">删除</button>
+        </div>`;
     }
 
     function renderStorageSourceCard(source, defaultId) {
@@ -341,14 +445,7 @@
                     ${mounts}
                 </div>
                 ${legacyNotice}${secretNotice}
-                <div class="storage-actions storage-card-actions" role="group" aria-label="${esc(source.name)} 的操作">
-                    ${source.id === defaultId || !source.enabled ? '' : `<button type="button" class="btn btn-sm" data-storage-default="${sourceId}">设为默认</button>`}
-                    <button type="button" class="btn btn-sm" data-storage-edit="${sourceId}">编辑</button>
-                    <button type="button" class="btn btn-sm" data-storage-test="${sourceId}">测试</button>
-                    <button type="button" class="btn btn-sm" data-storage-verify="${sourceId}">验证保存协议</button>
-                    <button type="button" class="btn btn-sm" data-storage-toggle="${sourceId}" data-enabled="${source.enabled ? '0' : '1'}">${source.enabled ? '停用' : '启用'}</button>
-                    <button type="button" class="btn btn-sm danger-btn" data-storage-delete="${sourceId}">删除</button>
-                </div>
+                ${renderStorageSourceActions(source, defaultId)}
             </div>
         </details>`;
     }
@@ -788,6 +885,8 @@
 
     // 点击源列表里的操作按钮（表格是动态渲染的，用委托）
     document.addEventListener('click', (e) => {
+        const viewButton = e.target instanceof Element ? e.target.closest('[data-storage-view]') : null;
+        if (viewButton) return setStorageSourceView(viewButton.dataset.storageView);
         const target = e.target instanceof Element
             ? e.target.closest('[data-storage-default],[data-storage-toggle],[data-storage-delete],[data-storage-edit],[data-storage-test],[data-storage-verify],[data-mount-rename]')
             : null;
