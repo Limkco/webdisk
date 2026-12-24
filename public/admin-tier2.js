@@ -88,7 +88,7 @@
                 ${orphans.slice(0, 20).map(o => `<div style="color:#856404;">· ${esc(o.fileId)}（${formatSize(o.size)}）</div>`).join('')}
                 ${orphans.length > 20 ? '<p style="color:#777;">仅显示前 20 条。</p>' : ''}
                 ${r.orphanScan !== 'ok' ? `<p style="color:#856404;">孤儿扫描未完成：${esc(r.orphanScan)}</p>` : ''}
-                ${actions.length ? `<div style="display:flex;gap:8px;flex-wrap:wrap;margin:12px 0;">${actions.join('')}</div>` : ''}`;
+                ${actions.length ? `<div class="reconcile-actions">${actions.join('')}</div>` : ''}`;
         } catch (e) {
             lastReconcileContext = null;
             lastReconcileReport = null;
@@ -172,6 +172,7 @@
                 info.appendChild(expiry);
 
                 const actions = document.createElement('div');
+                actions.className = 'user-actions';
                 const copyBtn = document.createElement('button');
                 copyBtn.className = 'btn';
                 copyBtn.style.cssText = 'padding:2px 8px;font-size:0.8rem;margin-right:5px;';
@@ -314,19 +315,20 @@
             return '<br><span style="font-size:0.75rem;color:#999;">未配置挂载目录</span>';
         }
         const duplicateWarning = mounts.length > 1
-            ? `<br><span style="font-size:0.75rem;color:#b45309;">检测到旧数据中有 ${mounts.length} 个配置挂载根（不含用户别名）；停用不会解除挂载关系，系统也不会静默删除。</span>`
+            ? `<div class="storage-mount-warning">检测到旧数据中有 ${mounts.length} 个配置挂载根（不含用户别名）；停用不会解除挂载关系，系统也不会静默删除。</div>`
             : '';
         return duplicateWarning + mounts.map(m => {
-            const owner = m.ownerName ? ` · 所属管理员：${esc(m.ownerName)}` : '';
+            const owner = m.ownerName ? `<span class="storage-mount-owner">· 所属管理员：${esc(m.ownerName)}</span>` : '';
             const renameControl = m.ownedByCurrentUser
                 ? `<button type="button" class="btn btn-sm" data-mount-rename="${esc(m.id)}" data-mount-name="${esc(m.name)}"
-                    style="padding:1px 5px;font-size:0.7rem;margin-left:4px;">改名</button>`
+                    style="padding:1px 5px;font-size:0.7rem;">改名</button>`
                 : '';
-            return `<br><span style="font-size:0.75rem;color:#0a7;">
-                <i class="fas fa-folder"></i> ${esc(m.name)}
-                <span style="color:#999;">→ ${esc(m.path)}</span>${owner}
+            return `<div class="storage-mount-line">
+                <span class="storage-mount-label"><i class="fas fa-folder"></i> ${esc(m.name)}
+                    <span class="storage-mount-path">→ ${esc(m.path)}</span>${owner}
+                </span>
                 ${renameControl}
-            </span>`;
+            </div>`;
         }).join('');
     }
 

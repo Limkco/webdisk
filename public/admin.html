@@ -8,15 +8,37 @@
     <link rel="stylesheet" href="/vendor/fontawesome/css/all.min.css">
     <style>
         body { background-color: #f4f6f8; padding: 20px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; }
-        .admin-container { max-width: 900px; margin: 0 auto; background: #fff; padding: 30px; border-radius: 8px; box-shadow: 0 2px 10px rgba(0,0,0,0.05); }
+        .admin-container { width: 100%; max-width: 900px; margin: 0 auto; background: #fff; padding: 30px; border-radius: 8px; box-shadow: 0 2px 10px rgba(0,0,0,0.05); }
         h2 { border-bottom: 2px solid #007bff; padding-bottom: 10px; margin-bottom: 20px; color: #333; }
-        .section { background: #fff; border: 1px solid #e0e0e0; border-radius: 6px; padding: 20px; margin-bottom: 25px; }
+        .section { min-width: 0; background: #fff; border: 1px solid #e0e0e0; border-radius: 6px; padding: 20px; margin-bottom: 25px; }
         .section h3 { margin-top: 0; margin-bottom: 15px; color: #007bff; font-size: 1.1rem; border-bottom: 1px dashed #eee; padding-bottom: 10px; }
-        .form-group { margin-bottom: 15px; }
+        .form-group { min-width: 0; margin-bottom: 15px; }
         .form-group label { display: block; margin-bottom: 5px; font-weight: 500; font-size: 0.9rem; color: #555; }
-        .form-control { width: 100%; padding: 10px; border: 1px solid #ccc; border-radius: 4px; font-size: 0.95rem; }
-        .form-row { display: flex; gap: 15px; margin-bottom: 15px; }
-        .form-row .form-group { flex: 1; margin-bottom: 0; }
+        .form-control { min-width: 0; max-width: 100%; width: 100%; padding: 10px; border: 1px solid #ccc; border-radius: 4px; font-size: 0.95rem; }
+        .form-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; margin-bottom: 15px; }
+        .form-row .form-group { flex: 1 1 200px; min-width: 0; margin-bottom: 0; }
+        .form-row .form-actions { display: flex; flex: 0 0 auto; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; max-width: 100%; }
+        .admin-inline-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+        .admin-inline-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 10px; }
+        .admin-inline-toolbar > span { flex: 1 1 220px; min-width: 0; overflow-wrap: anywhere; }
+        .admin-table-scroll { width: 100%; max-width: 100%; overflow: auto; border: 1px solid #eee; border-radius: 4px; overscroll-behavior: contain; }
+        .admin-table-scroll > .data-table { margin: 0; }
+        .admin-table-scroll--plain { border: 0; border-radius: 0; }
+        .admin-container .data-table th,
+        .admin-container .data-table td { overflow-wrap: anywhere; }
+        .admin-container .data-table { table-layout: auto; }
+        .admin-table-scroll--storage .data-table { min-width: 720px; }
+        #fileSaveOperationsTable { min-width: 820px; }
+        #recordingFeaturesTable { min-width: 560px; }
+        #auditTable { min-width: 720px; }
+        #metricsUsers .data-table { min-width: 560px; }
+        #adminMountBrowserContents > .data-table { min-width: 560px; }
+        #metricsSummary { line-height: 1.6; overflow-wrap: anywhere; }
+        #reconcileResult { overflow-wrap: anywhere; }
+        #storageOrphanHint, #storageProtocolTestResult, #adminMountBrowserPath { overflow-wrap: anywhere; }
+        .reconcile-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 12px 0; }
+        #recordingFeaturesTable td { vertical-align: middle; }
+        #adminMountBrowserContents { min-width: 0; }
 
         /* System backup page: consistent spacing, responsive grids, and calm card hierarchy. */
         #systemBackupSection { --backup-border: #e2e8f0; --backup-muted: #64748b; }
@@ -46,17 +68,25 @@
         #systemBackupSection .backup-webdav-panel[hidden] { display: none; }
         #systemBackupSection .backup-webdav-details { margin-top: 4px; color: var(--backup-muted); font-size: .8rem; line-height: 1.45; overflow-wrap: anywhere; }
         #systemBackupSection .backup-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 18px; }
-        #systemBackupSection #backupStatus { min-height: 1.35em; margin: 14px 0 0; line-height: 1.5; }
+        #systemBackupSection .backup-actions .btn { max-width: 100%; }
+        #systemBackupSection #backupStatus { min-height: 1.35em; margin: 14px 0 0; line-height: 1.5; overflow-wrap: anywhere; }
         #systemBackupSection .backup-webdav-form { margin: 14px 0 0; padding: 16px; border: 1px solid #bfdbfe; border-radius: 10px; background: #f8fbff; }
         #systemBackupSection .backup-webdav-form-heading { margin-bottom: 14px; }
         #systemBackupSection .backup-webdav-form-heading strong { color: #1f2937; }
         #systemBackupSection .backup-webdav-form .form-control { box-sizing: border-box; width: 100%; min-width: 0; }
         #systemBackupSection .backup-clear-secret { display: flex; align-items: center; gap: 8px; margin: 8px 0; color: #475569; font-size: .84rem; cursor: pointer; }
-        #systemBackupSection .backup-offline-item { display: flex; flex-direction: column; align-items: flex-start; gap: 12px; min-width: 0; padding: 14px; border: 1px solid #e5eaf0; border-radius: 8px; background: #fbfcfe; }
+        #systemBackupSection .backup-grid--offline { align-items: stretch; }
+        #systemBackupSection .backup-offline-item { display: flex; flex-direction: column; align-items: stretch; gap: 12px; min-width: 0; height: 100%; padding: 14px; border: 1px solid #e5eaf0; border-radius: 8px; background: #fbfcfe; }
         #systemBackupSection .backup-offline-item strong { color: #344256; }
         #systemBackupSection .backup-offline-item p { margin: 5px 0 0; color: var(--backup-muted); font-size: .8rem; line-height: 1.45; }
+        #systemBackupSection .backup-offline-item .backup-field { width: 100%; }
         #systemBackupSection .backup-offline-item .form-control { box-sizing: border-box; width: 100%; min-width: 0; }
+        #systemBackupSection .backup-offline-item > .btn { margin-top: auto; }
         #systemBackupSection .backup-history { font-size: .85rem; color: #64748b; }
+        #systemBackupSection .backup-history-item { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; border-bottom: 1px solid #eee; padding: 9px 0; }
+        #systemBackupSection .backup-history-details { flex: 1 1 220px; min-width: 0; }
+        #systemBackupSection .backup-history-meta { margin-top: 3px; color: #777; font-size: .78rem; overflow-wrap: anywhere; }
+        #systemBackupSection .backup-history-item > .btn { flex: 0 0 auto; white-space: normal; }
         @media (max-width: 760px) {
             #systemBackupSection .backup-grid--3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
             #systemBackupSection .backup-card { padding: 15px; }
@@ -91,18 +121,23 @@
         .warning-btn { background-color: #ffc107; color: #333; }
         .warning-btn:hover, .warning-btn:active { background-color: #e0a800; color: #333; }
 
-        /* 存储源操作按钮在浅色背景上使用深色文字。 */
-        .storage-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+        /* 存储源操作按钮在浅色背景上使用深色文字，并以固定网格统一按钮宽度/行高。 */
+        .storage-actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(104px, 1fr)); gap: 6px; width: 100%; align-items: stretch; }
+        .storage-actions .btn { width: 100%; min-height: 32px; padding: 4px 7px; line-height: 1.25; white-space: normal; }
         .storage-actions .btn:not(.danger-btn) {
-            padding: 4px 8px; border: 1px solid #ced4da; background-color: #fff; color: #374151;
-            line-height: 1.35;
+            border: 1px solid #ced4da; background-color: #fff; color: #374151;
         }
         .storage-actions .btn:not(.danger-btn):hover { background-color: #f1f5f9; border-color: #adb5bd; color: #1f2937; }
         .storage-actions [data-storage-toggle][data-enabled="0"] { background-color: #fff8e1; border-color: #f1d889; color: #8a5a00; }
         .storage-actions [data-storage-toggle][data-enabled="1"] { background-color: #e8f5e9; border-color: #b7dfbf; color: #25723a; }
         .storage-actions .danger-btn { border: 1px solid #c82333; background-color: #c82333; color: #fff; }
         .storage-actions .danger-btn:hover { border-color: #b02a37; background-color: #b02a37; color: #fff; }
-        .storage-action-cell { min-width: 250px; }
+        .storage-action-cell { min-width: 260px; vertical-align: top !important; }
+        .storage-mount-line { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; margin-top: 4px; color: #0a7; font-size: 0.75rem; overflow-wrap: anywhere; }
+        .storage-mount-label { min-width: 0; }
+        .storage-mount-path, .storage-mount-owner { color: #999; }
+        .storage-mount-warning { margin-top: 4px; color: #b45309; font-size: 0.75rem; overflow-wrap: anywhere; }
+        .storage-mount-line .btn { flex: 0 0 auto; margin: 0 !important; }
 
         .quota-input-wrap { display: flex; width: 100%; }
         .quota-input-wrap .form-control {
@@ -112,9 +147,12 @@
             display: inline-flex; align-items: center; padding: 0 12px; border: 1px solid #ccc; border-left: 0;
             border-radius: 0 4px 4px 0; background: #f8f9fa; color: #555; font-size: 0.9rem;
         }
-        .user-list-item { display: flex; justify-content: space-between; align-items: center; padding: 10px; border-bottom: 1px solid #eee; }
+        .user-list-item { display: flex; justify-content: space-between; align-items: center; gap: 12px; min-width: 0; padding: 10px; border-bottom: 1px solid #eee; }
         .user-list-item:last-child { border-bottom: none; }
-        .user-info { display: flex; align-items: center; gap: 10px; }
+        .user-info { display: flex; flex: 1 1 260px; flex-wrap: wrap; align-items: center; gap: 8px 10px; min-width: 0; }
+        .user-info > * { max-width: 100%; overflow-wrap: anywhere; }
+        .user-actions { display: flex; flex: 0 1 auto; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; min-width: 0; }
+        .user-actions .btn { max-width: 100%; margin: 0 !important; white-space: normal; line-height: 1.3; }
         .badge { padding: 2px 6px; border-radius: 4px; font-size: 0.75rem; background: #eee; color: #555; }
         .badge-admin { background: #007bff; color: #fff; }
         .user-permission-modal { display:none; position:fixed; inset:0; z-index:1100; align-items:center; justify-content:center; padding:16px; background:rgba(15,23,42,.48); }
@@ -127,15 +165,45 @@
         .user-permission-option input { flex:none; width:16px; height:16px; margin:2px 0 0; }
         .user-permission-option small { display:block; margin-top:3px; color:#6b7280; line-height:1.45; }
         .user-permission-actions { display:flex; justify-content:flex-end; gap:8px; border-top:1px solid #eee; padding-top:14px; }
-        @media(max-width:560px) { .user-list-item { align-items:flex-start; flex-direction:column; gap:8px; } .user-info { flex-wrap:wrap; } }
+        #adminMountHideList > div { flex-wrap: wrap; }
+        #adminMountHideList > div > span { flex: 1 1 180px; min-width: 0; overflow-wrap: anywhere; }
 
-        .status-msg { position: fixed; top: 20px; right: 20px; padding: 15px 25px; border-radius: 4px; color: #fff; display: none; z-index: 1000; box-shadow: 0 4px 12px rgba(0,0,0,0.15); }
+        .status-msg { position: fixed; top: 20px; right: 20px; max-width: calc(100vw - 40px); padding: 15px 25px; border-radius: 4px; color: #fff; display: none; z-index: 1000; box-shadow: 0 4px 12px rgba(0,0,0,0.15); overflow-wrap: anywhere; }
         .msg-success { background-color: #28a745; }
         .msg-error { background-color: #dc3545; }
 
-        .nav-links { margin-bottom: 20px; display: flex; justify-content: space-between; }
+        .nav-links { margin-bottom: 20px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; }
         .nav-links a { color: #007bff; text-decoration: none; display: flex; align-items: center; gap: 5px; }
         .nav-links a:hover { text-decoration: underline; }
+
+        @media (max-width: 760px) {
+            body { padding: 14px; }
+            .admin-container { padding: 22px; }
+            .section { padding: 16px; margin-bottom: 18px; }
+        }
+        @media (max-width: 560px) {
+            body { padding: 10px; }
+            .admin-container { padding: 16px; }
+            .section { padding: 14px; margin-bottom: 16px; }
+            .section h3 { line-height: 1.35; }
+            .form-row { gap: 10px; }
+            .user-list-item { align-items: stretch; flex-direction: column; gap: 8px; }
+            .user-info, .user-actions { width: 100%; }
+            .user-actions { justify-content: flex-start; }
+            .admin-inline-toolbar { align-items: flex-start; }
+            .user-permission-dialog { padding: 16px; max-height: calc(100vh - 24px); }
+            .user-permission-grid { grid-template-columns: minmax(0, 1fr); }
+            .user-permission-actions { flex-wrap: wrap; }
+            .user-permission-actions .btn { flex: 1 1 120px; }
+            .status-msg { top: 10px; right: 10px; max-width: calc(100vw - 20px); padding: 12px 16px; }
+            .nav-links { justify-content: flex-start; }
+        }
+        @media (max-width: 360px) {
+            .admin-container { padding: 12px; }
+            .section { padding: 12px; }
+            .nav-links { display: grid; grid-template-columns: minmax(0, 1fr); }
+            .user-permission-dialog { padding: 12px; }
+        }
     </style>
 </head>
 <body>
@@ -157,14 +225,16 @@
             如果发现旧数据重复挂载，页面会明确提示；停用源不会解除或清理既有挂载关系。
         </p>
 
-        <table class="data-table" style="margin-bottom:12px;">
-            <thead><tr>
-                <th>名称</th><th style="width:10%;">类型</th><th style="width:14%;">状态</th><th style="width:26%;">记录占用</th><th style="min-width:250px;">操作</th>
-            </tr></thead>
-            <tbody id="storageSourceList">
-                <tr><td colspan="5" style="color:#999;">加载中…</td></tr>
-            </tbody>
-        </table>
+        <div class="admin-table-scroll admin-table-scroll--storage" tabindex="0" aria-label="存储源列表，可横向滚动">
+            <table class="data-table" style="margin-bottom:0;">
+                <thead><tr>
+                    <th>名称</th><th style="width:10%;">类型</th><th style="width:14%;">状态</th><th style="width:26%;">记录占用</th><th style="min-width:250px;">操作</th>
+                </tr></thead>
+                <tbody id="storageSourceList">
+                    <tr><td colspan="5" style="color:#999;">加载中…</td></tr>
+                </tbody>
+            </table>
+        </div>
         <div id="storageOrphanHint" style="font-size:0.8rem; margin-bottom:10px;"></div>
         <div id="storageProtocolTestResult" role="status" aria-live="polite" style="font-size:0.82rem; margin:8px 0 12px; white-space:pre-wrap;"></div>
         <p style="font-size:0.8rem; color:#666; margin-top:0;">
@@ -273,7 +343,7 @@
             <p id="newStorageR2Hint" style="display:none; font-size:0.85rem; color:#856404;">
                 R2 使用 Worker 的 R2 绑定，无需填写密钥（需先在 wrangler 配置里绑定 R2）。
             </p>
-            <div style="display:flex; gap:10px; flex-wrap:wrap;">
+            <div class="admin-inline-actions">
                 <button class="btn primary-btn" id="submitStorageSourceBtn" data-action="addStorageSource"><i class="fas fa-plus"></i> 添加存储源</button>
                 <button class="btn" data-action="testNewStorageSource"><i class="fas fa-plug"></i> 测试这个配置</button>
                 <button class="btn" id="cancelStorageEditBtn" style="display:none;" data-action="cancelStorageEdit"><i class="fas fa-times"></i> 取消编辑</button>
@@ -287,11 +357,11 @@
         <p style="font-size:0.85rem;color:#666;margin-top:0;">
             这里显示待恢复的保存事务与 Telegram 不确定操作。系统会自动重试恢复失败；uncertain 操作不会自动删除，需人工检查 Telegram 中的操作 ID 后点“标记已核查”。已核查记录会保留 30 天，再由定时任务清理；已提交/已回滚日志也保留 30 天。标记核查不会删除远端消息。
         </p>
-        <div style="display:flex;gap:10px;align-items:center;margin-bottom:10px;">
+        <div class="admin-inline-toolbar">
             <button class="btn" data-action="loadFileSaveOperations"><i class="fas fa-sync"></i> 刷新</button>
             <span id="fileSaveOperationSummary" style="font-size:0.82rem;color:#666;"></span>
         </div>
-        <div style="max-height:360px;overflow:auto;border:1px solid #eee;border-radius:4px;">
+        <div class="admin-table-scroll" style="max-height:360px;" tabindex="0" aria-label="文件保存恢复监控列表，可横向和纵向滚动">
             <table class="data-table" id="fileSaveOperationsTable">
                 <thead><tr><th>更新时间</th><th>用户 / 文件</th><th>存储</th><th>状态</th><th>操作 ID</th><th>最近错误 / 操作</th></tr></thead>
                 <tbody><tr><td colspan="6" style="color:#999;">正在加载…</td></tr></tbody>
@@ -431,7 +501,7 @@
                     <p class="backup-help">下载与恢复文件自动使用上方保存的统一备份口令，无需重复输入。</p>
                 </div>
             </div>
-            <div class="backup-grid backup-grid--2">
+            <div class="backup-grid backup-grid--2 backup-grid--offline">
                 <div class="backup-offline-item">
                     <div>
                         <strong>下载加密备份</strong>
@@ -475,7 +545,7 @@
                 <label>密码（普通用户可留空）:</label>
                 <input type="password" id="newPassword" class="form-control" autocomplete="new-password" placeholder="可留空；长度不限">
             </div>
-            <div class="form-group" style="flex: 0 0 auto;">
+            <div class="form-group form-actions">
                 <button class="btn success-btn" data-action="addUser"><i class="fas fa-plus"></i> 添加</button>
             </div>
         </div>
@@ -494,7 +564,7 @@
                     <option value="">点击“刷新挂载目录”加载</option>
                 </select>
             </div>
-            <div class="form-group" style="flex:0 0 auto;">
+            <div class="form-group form-actions">
                 <button class="btn" data-action="loadAdminMounts"><i class="fas fa-sync"></i> 刷新挂载目录</button>
                 <button class="btn primary-btn" data-action="openSelectedAdminMount"><i class="fas fa-folder-open"></i> 打开</button>
             </div>
@@ -507,7 +577,7 @@
             <div id="adminMountHideList" style="max-height:220px;overflow:auto;"></div>
         </div>
         <div id="adminMountBrowserPath" style="font-size:0.85rem;margin:8px 0;"></div>
-        <div id="adminMountBrowserContents" style="max-height:360px;overflow:auto;border:1px solid #eee;border-radius:4px;padding:8px;color:#777;">尚未打开目录。</div>
+        <div id="adminMountBrowserContents" class="admin-mount-contents" style="max-height:360px;overflow:auto;border:1px solid #eee;border-radius:4px;padding:8px;color:#777;" tabindex="0" aria-label="挂载目录内容，可横向和纵向滚动">尚未打开目录。</div>
     </div>
 
     <div class="section">
@@ -524,7 +594,7 @@
                 <div class="form-group">
                     <input type="number" id="quotaValue" class="form-control" placeholder="例如 1 或 0.5">
                 </div>
-                <div class="form-group" style="flex: 0 0 auto;">
+                <div class="form-group form-actions">
                     <button class="btn warning-btn" data-action="setQuota">设置配额</button>
                 </div>
             </div>
@@ -545,12 +615,12 @@
                     <label for="scanUserSelect">用户:</label>
                     <select id="scanUserSelect" class="form-control"></select>
                 </div>
-                <div class="form-group" style="flex: 0 0 auto;">
+                <div class="form-group form-actions">
                     <button class="btn primary-btn" data-action="scanStorage"><i class="fas fa-search"></i> 开始扫描导入</button>
                 </div>
             </div>
         </div>
-        <div id="scanLog" style="background:#333; color:#0f0; padding:10px; font-family:monospace; height:150px; overflow-y:auto; display:none; border-radius:4px; font-size:0.8rem;"></div>
+        <div id="scanLog" style="max-width:100%;background:#333;color:#0f0;padding:10px;font-family:monospace;height:150px;overflow:auto;overflow-wrap:anywhere;display:none;border-radius:4px;font-size:0.8rem;"></div>
     </div>
 
     <div class="section">
@@ -565,7 +635,7 @@
                 <label for="reconcileUserSelect">用户:</label>
                 <select id="reconcileUserSelect" class="form-control"></select>
             </div>
-            <div class="form-group" style="flex:0 0 auto;">
+            <div class="form-group form-actions">
                 <button class="btn primary-btn" data-action="runReconcile"><i class="fas fa-search"></i> 开始对账</button>
             </div>
         </div>
@@ -577,9 +647,10 @@
         <p style="font-size:0.85rem; color:#666; margin-top:0;">
             默认全部关闭：关闭时不记录、不写数据库，也不展示历史。<b>关闭会同时清空该功能已保存的历史数据</b>（不可恢复）。
         </p>
-        <table class="data-table" style="margin-bottom:6px;">
-            <thead><tr><th style="width:44%;">功能</th><th>状态</th><th style="width:26%;">操作</th></tr></thead>
-            <tbody>
+        <div class="admin-table-scroll" tabindex="0" aria-label="记录类功能设置，可横向滚动">
+            <table class="data-table" id="recordingFeaturesTable">
+                <thead><tr><th style="width:44%;">功能</th><th>状态</th><th style="width:26%;">操作</th></tr></thead>
+                <tbody>
                 <tr>
                     <td><b>审计日志</b><br><span style="font-size:0.8rem;color:#888;">管理面板里看到全站操作事件（登录、分享、删除等）</span></td>
                     <td id="recordingState-auditLogEnabled" style="font-size:0.85rem;">读取中…</td>
@@ -601,8 +672,9 @@
                         <input type="checkbox" id="recording-metricsEnabled" data-action="toggleRecording" data-arg="metricsEnabled" data-event="change"> 开启
                     </label></td>
                 </tr>
-            </tbody>
-        </table>
+                </tbody>
+            </table>
+        </div>
         <p style="font-size:0.8rem;color:#888;margin:0;">
             「登录会话」（设备 / IP / 登录时间）不在此列：它属于登录凭证本身，关掉会导致所有人都无法登录，因此始终开启。
         </p>
@@ -630,7 +702,7 @@
                 <label>有效天数 (0 = 永久):</label>
                 <input type="number" id="inviteExpiresDays" class="form-control" value="7" min="0" max="365">
             </div>
-            <div class="form-group" style="flex:0 0 auto;">
+            <div class="form-group form-actions">
                 <button class="btn success-btn" data-action="createInvite"><i class="fas fa-plus"></i> 生成邀请码</button>
             </div>
         </div>
@@ -652,13 +724,13 @@
                 <label>用户:</label>
                 <select id="metricsUserSelect" class="form-control" data-action="loadMetrics" data-event="change"><option value="">全部用户</option></select>
             </div>
-            <div class="form-group" style="flex:0 0 auto;">
+            <div class="form-group form-actions">
                 <button class="btn" data-action="loadMetrics"><i class="fas fa-sync"></i> 刷新</button>
             </div>
         </div>
         <div id="metricsSummary" style="font-size:0.85rem; color:#555; margin-bottom:8px;"></div>
         <div class="usage-chart" id="metricsChart"></div>
-        <div id="metricsUsers" style="margin-top:14px;"></div>
+        <div id="metricsUsers" class="admin-table-scroll admin-table-scroll--plain" style="margin-top:14px;" tabindex="0" aria-label="用户用量表，可横向滚动"></div>
     </div>
 
     <div class="section">
@@ -668,11 +740,11 @@
                 <label>用户:</label>
                 <select id="auditUserSelect" class="form-control"><option value="">全部用户</option></select>
             </div>
-            <div class="form-group" style="flex:0 0 auto;">
+            <div class="form-group form-actions">
                 <button class="btn" data-action="loadAudit"><i class="fas fa-sync"></i> 刷新</button>
             </div>
         </div>
-        <div style="max-height:340px; overflow:auto; border:1px solid #eee; border-radius:4px;">
+        <div class="admin-table-scroll" style="max-height:340px;" tabindex="0" aria-label="审计日志，可横向和纵向滚动">
             <table class="data-table" id="auditTable">
                 <thead><tr><th>时间</th><th>用户</th><th>操作</th><th>对象</th><th>详情</th><th>IP</th></tr></thead>
                 <tbody></tbody>
