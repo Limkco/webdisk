@@ -26,8 +26,12 @@ test('admin layout aligns form rows, uses expandable storage cards, and contains
         assert.ok(table?.parentElement.classList.contains('admin-table-scroll'), `${tableId} should scroll inside its own wrapper`);
     }
     const storageGrid = document.getElementById('storageSourceList');
-    assert.ok(storageGrid.classList.contains('storage-source-grid'), 'storage sources should render in a responsive card grid');
+    assert.ok(storageGrid.classList.contains('storage-source-grid'), 'storage sources should render in a responsive card grid by default');
     assert.equal(window.getComputedStyle(storageGrid).display, 'grid', 'storage source cards should use CSS Grid');
+    assert.equal(window.getComputedStyle(storageGrid).gridAutoRows, '1fr', 'every implicit card row should share one height');
+    assert.equal(window.getComputedStyle(storageGrid).alignItems, 'stretch', 'cards should fill their equal-sized grid cells');
+    assert.ok(document.querySelector('[data-storage-view="grid"][aria-pressed="true"]'), 'grid view should be selected initially');
+    assert.ok(document.querySelector('[data-storage-view="table"][aria-pressed="false"]'), 'table view should be available as an alternative');
     const sampleCard = document.createElement('details');
     sampleCard.className = 'storage-source-card';
     sampleCard.innerHTML = '<summary class="storage-card-summary">Storage source</summary><div class="storage-card-details"><button class="btn">Edit</button></div>';

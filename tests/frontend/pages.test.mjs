@@ -538,6 +538,72 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
     assert.deepEqual(errors, []);
 });
 
+test('admin.html：存储源支持网格与表格切换，并保持操作和展开状态', async () => {
+    const { window, document, inline, errors } = boot('admin.html');
+    const calls = [];
+    stubAxios(window, {
+        'GET /api/user/me': { data: { id: 9, username: 'operator', isAdmin: false, permissions: { storageRead: true, storageManage: true } } },
+        'GET /api/admin/storages': { data: {
+            defaultStorageId: 'dav-main',
+            localStorageAvailable: false,
+            storages: [
+                {
+                    id: 'dav-main', name: 'NAS', type: 'webdav', enabled: true, hasSecret: true, quotaBytes: 0,
+                    usage: { bytes: 1024, files: 2, percent: null },
+                    contents: { files: 2, folders: 1, mounts: 1, versions: 0 },
+                    mounts: [{ id: 21, name: '资料', path: '/docs', ownerName: 'operator', ownedByCurrentUser: true }]
+                },
+                {
+                    id: 's3-archive', name: 'Archive', type: 's3', enabled: false, hasSecret: true, quotaBytes: 2048,
+                    usage: { bytes: 512, files: 1, percent: 25 },
+                    contents: { files: 1, folders: 0, mounts: 0, versions: 1 }, mounts: []
+                }
+            ],
+            orphanUsage: []
+        } }
+    }, calls);
+
+    await tick(100);
+    inline.forEach(code => window.eval(code));
+    document.dispatchEvent(new window.Event('DOMContentLoaded'));
+    await tick(60);
+
+    const list = document.getElementById('storageSourceList');
+    const gridButton = document.querySelector('[data-storage-view="grid"]');
+    const tableButton = document.querySelector('[data-storage-view="table"]');
+    assert.ok(list.classList.contains('storage-source-grid'));
+    assert.equal(list.querySelectorAll('.storage-source-card').length, 2);
+    assert.equal(gridButton.getAttribute('aria-pressed'), 'true');
+    assert.equal(tableButton.getAttribute('aria-pressed'), 'false');
+
+    const firstCard = list.querySelector('[data-storage-card="dav-main"]');
+    firstCard.open = true;
+    const callsBeforeSwitch = calls.length;
+    click(window, tableButton);
+    assert.equal(list.dataset.view, 'table');
+    assert.ok(list.classList.contains('is-table'));
+    assert.ok(!list.classList.contains('storage-source-grid'));
+    assert.equal(tableButton.getAttribute('aria-pressed'), 'true');
+    assert.equal(gridButton.getAttribute('aria-pressed'), 'false');
+    assert.equal(list.querySelectorAll('.storage-source-table tbody tr').length, 2);
+    const tableRow = list.querySelector('[data-storage-row="dav-main"]');
+    assert.match(tableRow.textContent, /NAS/);
+    assert.match(tableRow.textContent, /不限容量/);
+    assert.match(tableRow.textContent, /资料/);
+    assert.ok(tableRow.querySelector('[data-storage-edit="dav-main"]'));
+    assert.ok(tableRow.querySelector('[data-storage-delete="dav-main"]'));
+    assert.equal(calls.length, callsBeforeSwitch, 'changing views should re-render locally without an API request');
+    assert.equal(window.localStorage.getItem('webdisk.admin.storage-source-view'), 'table');
+
+    click(window, gridButton);
+    assert.ok(list.classList.contains('storage-source-grid'));
+    assert.equal(list.dataset.view, 'grid');
+    assert.equal(list.querySelector('[data-storage-card="dav-main"]').open, true,
+        'switching back to grid restores the open card');
+    assert.equal(window.localStorage.getItem('webdisk.admin.storage-source-view'), 'grid');
+    assert.deepEqual(errors, []);
+});
+
 test('admin.html：存储源管理权限只开放存储区域，普通用户无权时拒绝进入', async () => {
     const manager = boot('admin.html');
     const managerCalls = [];
