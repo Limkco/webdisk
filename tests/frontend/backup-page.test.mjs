@@ -15,7 +15,8 @@ const backupPage = `<!doctype html><html><body>
     <button id="saveBackupSettingsBtn"></button><button id="runBackupNowBtn" disabled></button>
     <button id="downloadBackupBtn" disabled></button><button id="restoreBackupFileBtn" disabled></button>
     <input id="restoreBackupFile" type="file">
-    <div id="backupWebdavManagePanel" style="display:none"></div>
+    <button id="toggleBackupWebdavManageBtn" hidden aria-expanded="false"></button>
+    <div id="backupWebdavManagePanel" hidden></div>
     <span id="backupWebdavManagedName"></span><div id="backupWebdavManagedDetails"></div>
     <button id="editBackupWebdavSourceBtn"></button><button id="deleteBackupWebdavSourceBtn"></button>
     <div id="backupWebdavAddForm" style="display:none"></div><strong id="backupWebdavFormTitle"></strong>
@@ -38,8 +39,10 @@ test('backup-only WebDAV management actions sit beside the backup source selecto
 
     assert.notEqual(selectorIndex, -1, 'backup destination selector should exist');
     assert.ok(managementIndex > selectorIndex && managementIndex < pathIndex, 'management controls should be directly under the source selector, before the next setting');
-    assert.match(html.slice(managementIndex, pathIndex), /id="editBackupWebdavSourceBtn"/);
-    assert.match(html.slice(managementIndex, pathIndex), /id="deleteBackupWebdavSourceBtn"/);
+    const sourceControls = html.slice(selectorIndex, pathIndex);
+    assert.match(sourceControls, /id="toggleBackupWebdavManageBtn"[^>]*hidden/);
+    assert.match(sourceControls, /id="editBackupWebdavSourceBtn"/);
+    assert.match(sourceControls, /id="deleteBackupWebdavSourceBtn"/);
 });
 
 test('backup page adds, edits, and deletes the backup-only WebDAV source', async () => {
@@ -110,6 +113,10 @@ test('backup page adds, edits, and deletes the backup-only WebDAV source', async
     window.eval(readPublic('admin-backup.js'));
     await tick(10);
 
+    const manageButton = document.getElementById('toggleBackupWebdavManageBtn');
+    const managePanel = document.getElementById('backupWebdavManagePanel');
+    assert.equal(manageButton.hidden, true, 'no management action is shown before a dedicated source exists');
+    assert.equal(managePanel.hidden, true, 'management details are hidden on initial page load');
     const select = document.getElementById('backupStorageId');
     assert.ok([...select.options].some(option => option.value === '__add_backup_webdav__'));
     select.value = '__add_backup_webdav__';
@@ -130,9 +137,17 @@ test('backup page adds, edits, and deletes the backup-only WebDAV source', async
     assert.equal(added.password, 'secret');
     assert.equal('mountFolder' in added, false, 'backup-only WebDAV is not mounted');
     assert.equal(select.value, 'backup-only-webdav', 'new source becomes the selected backup destination');
-    assert.notEqual(document.getElementById('backupWebdavManagePanel').style.display, 'none', 'configured source gets management controls');
+    assert.equal(manageButton.hidden, false, 'configured source exposes a management toggle');
+    assert.equal(managePanel.hidden, true, 'management details stay collapsed by default');
     assert.match(document.getElementById('backupStatus').textContent, /不会挂载到文件列表/);
 
+    manageButton.click();
+    assert.equal(managePanel.hidden, false, 'admin can expand management controls on demand');
+    assert.equal(manageButton.getAttribute('aria-expanded'), 'true');
+    manageButton.click();
+    assert.equal(managePanel.hidden, true, 'admin can collapse the management controls again');
+    assert.equal(manageButton.getAttribute('aria-expanded'), 'false');
+    manageButton.click();
     document.getElementById('editBackupWebdavSourceBtn').click();
     assert.notEqual(document.getElementById('backupWebdavAddForm').style.display, 'none');
     assert.equal(document.getElementById('backupWebdavFormTitle').textContent, '修改 WebDAV 备份源');
@@ -158,6 +173,7 @@ test('backup page adds, edits, and deletes the backup-only WebDAV source', async
     assert.equal(select.value, 'backup-only-webdav', 'editing the selected source keeps it selected');
     assert.match(document.getElementById('backupStatus').textContent, /配置已更新/);
 
+    manageButton.click();
     document.getElementById('editBackupWebdavSourceBtn').click();
     const clearPassword = document.getElementById('backupWebdavClearPassword');
     clearPassword.checked = true;
@@ -168,6 +184,7 @@ test('backup page adds, edits, and deletes the backup-only WebDAV source', async
     assert.equal(JSON.parse(sourceRequests()[2].options.body).clearPassword, true);
     assert.equal(dashboard.backupWebDAV.hasPassword, false);
 
+    manageButton.click();
     document.getElementById('editBackupWebdavSourceBtn').click();
     const clearUsername = document.getElementById('backupWebdavClearUsername');
     clearUsername.checked = true;
@@ -179,6 +196,7 @@ test('backup page adds, edits, and deletes the backup-only WebDAV source', async
     assert.equal(dashboard.backupWebDAV.hasUsername, false);
     dashboard.settings.enabled = true;
 
+    manageButton.click();
     document.getElementById('deleteBackupWebdavSourceBtn').click();
     await tick(20);
     const deleteRequest = calls.find(call => call.pathname === '/api/admin/backups/webdav-source' && call.options.method === 'DELETE');
@@ -187,7 +205,8 @@ test('backup page adds, edits, and deletes the backup-only WebDAV source', async
     assert.equal(dashboard.backupWebDAV, null);
     assert.equal(dashboard.settings.enabled, false);
     assert.equal(dashboard.settings.storageId, '');
-    assert.equal(document.getElementById('backupWebdavManagePanel').style.display, 'none');
+    assert.equal(managePanel.hidden, true);
+    assert.equal(manageButton.hidden, true);
     assert.match(document.getElementById('backupStatus').textContent, /自动备份已禁用/);
     assert.match(document.getElementById('backupStatus').textContent, /历史记录未删除/);
 

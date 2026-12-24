@@ -17,6 +17,56 @@
         .form-control { width: 100%; padding: 10px; border: 1px solid #ccc; border-radius: 4px; font-size: 0.95rem; }
         .form-row { display: flex; gap: 15px; margin-bottom: 15px; }
         .form-row .form-group { flex: 1; margin-bottom: 0; }
+
+        /* System backup page: consistent spacing, responsive grids, and calm card hierarchy. */
+        #systemBackupSection { --backup-border: #e2e8f0; --backup-muted: #64748b; }
+        #systemBackupSection .backup-intro { margin: 0 0 16px; color: #526174; font-size: .9rem; line-height: 1.55; }
+        #systemBackupSection #backupEncryptionStatus { margin: 0 0 16px; padding: 12px 14px; border: 1px solid #e8d89a; border-radius: 8px; line-height: 1.5; }
+        #systemBackupSection .backup-card { margin: 16px 0; padding: 18px; border: 1px solid var(--backup-border); border-radius: 10px; background: #fff; }
+        #systemBackupSection .backup-card:last-child { margin-bottom: 0; }
+        #systemBackupSection .backup-card-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; margin-bottom: 16px; }
+        #systemBackupSection .backup-card-heading h4 { margin: 0; color: #1f2937; font-size: 1rem; }
+        #systemBackupSection .backup-card-heading p { margin: 5px 0 0; }
+        #systemBackupSection .backup-grid { display: grid; gap: 16px; align-items: start; }
+        #systemBackupSection .backup-grid--2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        #systemBackupSection .backup-grid--3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+        #systemBackupSection .backup-field { min-width: 0; margin: 0; }
+        #systemBackupSection .backup-field label { display: block; margin: 0 0 6px; color: #344256; font-size: .88rem; font-weight: 600; }
+        #systemBackupSection .backup-field .form-control { box-sizing: border-box; width: 100%; min-width: 0; }
+        #systemBackupSection .backup-help { margin: 8px 0 0; color: var(--backup-muted); font-size: .8rem; line-height: 1.5; }
+        #systemBackupSection .backup-toggle-row,
+        #systemBackupSection .backup-checkbox-row { display: flex; align-items: flex-start; gap: 10px; color: #344256; line-height: 1.45; cursor: pointer; }
+        #systemBackupSection .backup-toggle-row { margin: 0; padding: 12px 14px; border: 1px solid #d7e5f6; border-radius: 8px; background: #f5f9ff; font-weight: 600; }
+        #systemBackupSection .backup-checkbox-row { margin: 16px 0 0; font-size: .88rem; }
+        #systemBackupSection .backup-toggle-row input,
+        #systemBackupSection .backup-checkbox-row input { flex: 0 0 auto; margin-top: 3px; }
+        #systemBackupSection .backup-source-tools { margin-top: 9px; }
+        #systemBackupSection .backup-webdav-toggle { padding: 6px 10px; font-size: .82rem; }
+        #systemBackupSection .backup-webdav-panel { margin-top: 8px; padding: 12px; border: 1px solid #d8e1ec; border-radius: 8px; background: #f8fafc; }
+        #systemBackupSection .backup-webdav-panel[hidden] { display: none; }
+        #systemBackupSection .backup-webdav-details { margin-top: 4px; color: var(--backup-muted); font-size: .8rem; line-height: 1.45; overflow-wrap: anywhere; }
+        #systemBackupSection .backup-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 18px; }
+        #systemBackupSection #backupStatus { min-height: 1.35em; margin: 14px 0 0; line-height: 1.5; }
+        #systemBackupSection .backup-webdav-form { margin: 14px 0 0; padding: 16px; border: 1px solid #bfdbfe; border-radius: 10px; background: #f8fbff; }
+        #systemBackupSection .backup-webdav-form-heading { margin-bottom: 14px; }
+        #systemBackupSection .backup-webdav-form-heading strong { color: #1f2937; }
+        #systemBackupSection .backup-webdav-form .form-control { box-sizing: border-box; width: 100%; min-width: 0; }
+        #systemBackupSection .backup-clear-secret { display: flex; align-items: center; gap: 8px; margin: 8px 0; color: #475569; font-size: .84rem; cursor: pointer; }
+        #systemBackupSection .backup-offline-item { display: flex; flex-direction: column; align-items: flex-start; gap: 12px; min-width: 0; padding: 14px; border: 1px solid #e5eaf0; border-radius: 8px; background: #fbfcfe; }
+        #systemBackupSection .backup-offline-item strong { color: #344256; }
+        #systemBackupSection .backup-offline-item p { margin: 5px 0 0; color: var(--backup-muted); font-size: .8rem; line-height: 1.45; }
+        #systemBackupSection .backup-offline-item .form-control { box-sizing: border-box; width: 100%; min-width: 0; }
+        #systemBackupSection .backup-history { font-size: .85rem; color: #64748b; }
+        @media (max-width: 760px) {
+            #systemBackupSection .backup-grid--3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+            #systemBackupSection .backup-card { padding: 15px; }
+        }
+        @media (max-width: 560px) {
+            #systemBackupSection .backup-grid--2,
+            #systemBackupSection .backup-grid--3 { grid-template-columns: minmax(0, 1fr); }
+            #systemBackupSection .backup-card-heading { flex-direction: column; }
+            #systemBackupSection .backup-actions .btn { width: 100%; }
+        }
         
         /* 基础中性按钮：manager.css 的白色背景不能搭配白色文字，否则白底页面上会不可见。 */
         .btn {
@@ -251,130 +301,167 @@
 
     <div class="section" id="systemBackupSection">
         <h3><i class="fas fa-shield-alt"></i> 系统备份与恢复</h3>
-        <p style="font-size:0.85rem;color:#555;margin-top:0;">
-            加密备份包含所有用户账户与权限、目录/文件索引、分享与挂载关系、系统配置及存储源凭据；不包含实际文件内容，文件仍留在原存储源。
-            在线与离线备份共用下方设置的备份口令。恢复会替换当前数据库与配置并注销全部登录会话。
+        <p class="backup-intro">
+            加密备份包含用户账户与权限、目录/文件索引、分享与挂载关系、系统配置及存储源凭据；不包含实际文件内容，文件仍留在原存储源。
+            在线与离线备份共用统一备份口令。恢复会替换当前数据库与配置并注销全部登录会话。
         </p>
-        <p id="backupEncryptionStatus" style="font-size:0.85rem;padding:10px;border-radius:4px;background:#fff8e1;color:#7a5b00;">
+        <p id="backupEncryptionStatus" role="status">
             正在检查统一备份口令…
         </p>
-        <div class="form-row">
-            <div class="form-group">
-                <label for="backupPassphrase">统一备份口令（长度不限）:</label>
-                <input type="password" id="backupPassphrase" class="form-control" autocomplete="new-password" placeholder="输入后点保存；留空表示不更改">
+
+        <div class="backup-card">
+            <div class="backup-card-heading">
+                <div>
+                    <h4>统一备份口令</h4>
+                    <p class="backup-help">在线自动备份与离线备份文件共用此口令。</p>
+                </div>
+            </div>
+            <div class="backup-grid">
+                <div class="backup-field">
+                    <label for="backupPassphrase">备份口令（长度不限）</label>
+                    <input type="password" id="backupPassphrase" class="form-control" autocomplete="new-password" placeholder="输入新口令；留空表示不更改">
+                    <p class="backup-help">口令保存在本部署的 CONFIG_KV 中供自动备份使用，不会写入备份文件。恢复到其他部署时，请先设置相同口令。</p>
+                </div>
             </div>
         </div>
-        <p style="font-size:0.8rem;color:#777;margin:-8px 0 12px;">
-            口令保存在本部署的 CONFIG_KV 中供自动备份使用，不会写入备份文件；请限制 Cloudflare 项目与 KV 的访问权限。恢复到其他部署时，先设置相同口令。
-        </p>
-        <div class="form-row">
-            <div class="form-group" style="flex:0 0 auto;">
-                <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+
+        <div class="backup-card">
+            <div class="backup-card-heading">
+                <div>
+                    <h4>自动在线备份</h4>
+                    <p class="backup-help">按固定间隔或数据变更自动生成加密备份。</p>
+                </div>
+                <label class="backup-toggle-row" for="backupEnabled">
                     <input type="checkbox" id="backupEnabled">
-                    <span>启用自动在线备份</span>
+                    <span>启用自动备份</span>
                 </label>
             </div>
-            <div class="form-group">
-                <label for="backupStorageId">备份存储源:</label>
-                <select id="backupStorageId" class="form-control"></select>
-                <div id="backupWebdavManagePanel" style="display:none;margin:8px 0 0;padding:10px;border:1px solid #d8dce3;border-radius:6px;background:#fafafa;">
-                    <strong>专用 WebDAV 备份源：<span id="backupWebdavManagedName"></span></strong>
-                    <div id="backupWebdavManagedDetails" style="color:#666;font-size:0.8rem;margin-top:4px;overflow-wrap:anywhere;"></div>
-                    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">
-                        <button type="button" id="editBackupWebdavSourceBtn" class="btn">修改配置</button>
-                        <button type="button" id="deleteBackupWebdavSourceBtn" class="btn danger-btn">删除备份源</button>
+
+            <div class="backup-grid backup-grid--2">
+                <div class="backup-field">
+                    <label for="backupStorageId">备份存储源</label>
+                    <select id="backupStorageId" class="form-control"></select>
+                    <div class="backup-source-tools">
+                        <button type="button" id="toggleBackupWebdavManageBtn" class="btn backup-webdav-toggle" hidden aria-expanded="false" aria-controls="backupWebdavManagePanel">管理专用 WebDAV</button>
+                        <div id="backupWebdavManagePanel" class="backup-webdav-panel" hidden>
+                            <strong>专用 WebDAV 备份源：<span id="backupWebdavManagedName"></span></strong>
+                            <div id="backupWebdavManagedDetails" class="backup-webdav-details"></div>
+                            <div class="backup-actions">
+                                <button type="button" id="editBackupWebdavSourceBtn" class="btn">修改配置</button>
+                                <button type="button" id="deleteBackupWebdavSourceBtn" class="btn danger-btn">删除备份源</button>
+                            </div>
+                        </div>
                     </div>
                 </div>
-            </div>
-            <div class="form-group">
-                <label for="backupPath">备份目录 / Telegram 消息分类:</label>
-                <input type="text" id="backupPath" class="form-control" value="webdisk-backups" placeholder="webdisk-backups">
-            </div>
-        </div>
-        <div id="backupWebdavAddForm" style="display:none;margin:0 0 12px;padding:12px;border:1px solid #cfe2ff;border-radius:6px;background:#f8fbff;">
-            <strong id="backupWebdavFormTitle">新增 WebDAV 备份源</strong>
-            <p style="font-size:0.8rem;color:#666;margin:4px 0 10px;">此源仅用于系统备份，不会加入文件存储列表、创建挂载目录或改变默认存储。</p>
-            <div class="form-row">
-                <div class="form-group">
-                    <label for="backupWebdavName">名称:</label>
-                    <input type="text" id="backupWebdavName" class="form-control" placeholder="例如：异地备份">
-                </div>
-                <div class="form-group">
-                    <label for="backupWebdavEndpoint">WebDAV 地址:</label>
-                    <input type="url" id="backupWebdavEndpoint" class="form-control" placeholder="https://example.com/dav">
+                <div class="backup-field">
+                    <label for="backupPath">备份目录 / Telegram 消息分类</label>
+                    <input type="text" id="backupPath" class="form-control" value="webdisk-backups" placeholder="webdisk-backups">
                 </div>
             </div>
-            <div class="form-row">
-                <div class="form-group">
-                    <label for="backupWebdavUsername">用户名（编辑时留空保持不变）:</label>
-                    <input type="text" id="backupWebdavUsername" class="form-control" autocomplete="username" placeholder="编辑时留空保持现有用户名">
-                </div>
-                <div class="form-group">
-                    <label for="backupWebdavPassword">密码（编辑时留空保持不变）:</label>
-                    <input type="password" id="backupWebdavPassword" class="form-control" autocomplete="new-password">
-                </div>
-            </div>
-            <label id="backupWebdavClearUsernameWrap" style="display:none;align-items:center;gap:8px;margin:-4px 0 12px;cursor:pointer;font-size:0.85rem;">
-                <input type="checkbox" id="backupWebdavClearUsername">
-                <span>清除已保存的用户名</span>
-            </label>
-            <label id="backupWebdavClearPasswordWrap" style="display:none;align-items:center;gap:8px;margin:-4px 0 12px;cursor:pointer;font-size:0.85rem;">
-                <input type="checkbox" id="backupWebdavClearPassword">
-                <span>清除已保存的密码</span>
-            </label>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                <button type="button" id="saveBackupWebdavSourceBtn" class="btn primary-btn">保存并选作备份源</button>
-                <button type="button" id="cancelBackupWebdavSourceBtn" class="btn">取消</button>
-            </div>
-        </div>
-        <p id="backupDestinationHelp" style="font-size:0.8rem;color:#777;margin:-8px 0 12px;">
-            S3 与 WebDAV 会写入所选源的该目录；Node 自托管可将备份写入本地文件系统源。Telegram 不支持真实文件夹，会将该路径写入消息说明；为保证历史备份仍可恢复，Telegram 消息不会按保留份数自动删除。
-        </p>
-        <div class="form-row">
-            <div class="form-group">
-                <label for="backupFrequencyHours">备份间隔（小时）:</label>
-                <input type="number" id="backupFrequencyHours" class="form-control" min="1" max="8760" step="1" value="24">
-            </div>
-            <div class="form-group">
-                <label for="backupRetentionCount">保留份数:</label>
-                <input type="number" id="backupRetentionCount" class="form-control" min="1" max="100" step="1" value="7">
-            </div>
-            <div class="form-group">
-                <label for="backupDebounceMinutes">变更后等待（分钟）:</label>
-                <input type="number" id="backupDebounceMinutes" class="form-control" min="1" max="1440" step="1" value="15">
-            </div>
-        </div>
-        <label style="display:flex;align-items:center;gap:8px;margin:8px 0 14px;cursor:pointer;">
-            <input type="checkbox" id="backupOnChange" checked>
-            <span>数据或配置变更后自动备份（按上方等待时间合并短时间内的多次变更）</span>
-        </label>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px;">
-            <button type="button" id="saveBackupSettingsBtn" class="btn primary-btn">保存自动备份设置</button>
-            <button type="button" id="runBackupNowBtn" class="btn success-btn" disabled>立即创建备份</button>
-        </div>
-        <div id="backupStatus" role="status" style="font-size:0.85rem;margin-bottom:14px;color:#555;"></div>
+            <p id="backupDestinationHelp" class="backup-help">
+                S3 与 WebDAV 会写入所选源的该目录；Telegram 不支持真实文件夹，会将路径写入备份消息说明。Node 自托管可使用本地文件系统源。
+            </p>
 
-        <hr style="border:0;border-top:1px solid #eee;margin:16px 0;">
-        <h4 style="margin:0 0 8px;">离线备份文件</h4>
-        <p style="font-size:0.8rem;color:#777;margin:0 0 10px;">
-            下载与恢复文件自动使用上方保存的统一备份口令，无需重复输入。
-        </p>
-        <div class="form-row" style="align-items:flex-end;">
-            <div class="form-group" style="flex:0 0 auto;">
-                <button type="button" id="downloadBackupBtn" class="btn" disabled>下载加密备份</button>
+            <div id="backupWebdavAddForm" class="backup-webdav-form" style="display:none;">
+                <div class="backup-webdav-form-heading">
+                    <strong id="backupWebdavFormTitle">新增 WebDAV 备份源</strong>
+                    <p class="backup-help">此源仅用于系统备份，不会加入文件存储列表、创建挂载目录或改变默认存储。</p>
+                </div>
+                <div class="backup-grid backup-grid--2">
+                    <div class="backup-field">
+                        <label for="backupWebdavName">名称</label>
+                        <input type="text" id="backupWebdavName" class="form-control" placeholder="例如：异地备份">
+                    </div>
+                    <div class="backup-field">
+                        <label for="backupWebdavEndpoint">WebDAV 地址</label>
+                        <input type="url" id="backupWebdavEndpoint" class="form-control" placeholder="https://example.com/dav">
+                    </div>
+                    <div class="backup-field">
+                        <label for="backupWebdavUsername">用户名（编辑时留空保持不变）</label>
+                        <input type="text" id="backupWebdavUsername" class="form-control" autocomplete="username" placeholder="编辑时留空保持现有用户名">
+                    </div>
+                    <div class="backup-field">
+                        <label for="backupWebdavPassword">密码（编辑时留空保持不变）</label>
+                        <input type="password" id="backupWebdavPassword" class="form-control" autocomplete="new-password">
+                    </div>
+                </div>
+                <label id="backupWebdavClearUsernameWrap" class="backup-clear-secret" style="display:none;">
+                    <input type="checkbox" id="backupWebdavClearUsername">
+                    <span>清除已保存的用户名</span>
+                </label>
+                <label id="backupWebdavClearPasswordWrap" class="backup-clear-secret" style="display:none;">
+                    <input type="checkbox" id="backupWebdavClearPassword">
+                    <span>清除已保存的密码</span>
+                </label>
+                <div class="backup-actions">
+                    <button type="button" id="saveBackupWebdavSourceBtn" class="btn primary-btn">保存并选作备份源</button>
+                    <button type="button" id="cancelBackupWebdavSourceBtn" class="btn">取消</button>
+                </div>
+            </div>
+
+            <div class="backup-grid backup-grid--3" style="margin-top:18px;">
+                <div class="backup-field">
+                    <label for="backupFrequencyHours">备份间隔（小时）</label>
+                    <input type="number" id="backupFrequencyHours" class="form-control" min="1" max="8760" step="1" value="24">
+                </div>
+                <div class="backup-field">
+                    <label for="backupRetentionCount">保留份数</label>
+                    <input type="number" id="backupRetentionCount" class="form-control" min="1" max="100" step="1" value="7">
+                </div>
+                <div class="backup-field">
+                    <label for="backupDebounceMinutes">变更后等待（分钟）</label>
+                    <input type="number" id="backupDebounceMinutes" class="form-control" min="1" max="1440" step="1" value="15">
+                </div>
+            </div>
+            <label class="backup-checkbox-row" for="backupOnChange">
+                <input type="checkbox" id="backupOnChange" checked>
+                <span>数据或配置变更后自动备份（按上方等待时间合并短时间内的多次变更）</span>
+            </label>
+            <div class="backup-actions">
+                <button type="button" id="saveBackupSettingsBtn" class="btn primary-btn">保存自动备份设置</button>
+                <button type="button" id="runBackupNowBtn" class="btn success-btn" disabled>立即创建备份</button>
+            </div>
+            <div id="backupStatus" role="status" aria-live="polite"></div>
+        </div>
+
+        <div class="backup-card">
+            <div class="backup-card-heading">
+                <div>
+                    <h4>离线备份文件</h4>
+                    <p class="backup-help">下载与恢复文件自动使用上方保存的统一备份口令，无需重复输入。</p>
+                </div>
+            </div>
+            <div class="backup-grid backup-grid--2">
+                <div class="backup-offline-item">
+                    <div>
+                        <strong>下载加密备份</strong>
+                        <p>将当前系统数据导出为加密的 .wdbak 文件。</p>
+                    </div>
+                    <button type="button" id="downloadBackupBtn" class="btn" disabled>下载加密备份</button>
+                </div>
+                <div class="backup-offline-item">
+                    <div>
+                        <strong>从备份文件恢复</strong>
+                        <p>恢复会替换当前数据并注销全部登录会话。</p>
+                    </div>
+                    <div class="backup-field">
+                        <label for="restoreBackupFile">选择 .wdbak 备份文件</label>
+                        <input type="file" id="restoreBackupFile" class="form-control" accept=".wdbak,.json,application/json">
+                    </div>
+                    <button type="button" id="restoreBackupFileBtn" class="btn danger-btn" disabled>替换并恢复文件</button>
+                </div>
             </div>
         </div>
-        <div class="form-row" style="align-items:flex-end;">
-            <div class="form-group">
-                <label for="restoreBackupFile">选择 .wdbak 备份文件:</label>
-                <input type="file" id="restoreBackupFile" class="form-control" accept=".wdbak,.json,application/json">
+
+        <div class="backup-card">
+            <div class="backup-card-heading">
+                <div>
+                    <h4>在线备份历史</h4>
+                    <p class="backup-help">查看远端保留的备份，并可选择一份恢复。</p>
+                </div>
             </div>
-            <div class="form-group" style="flex:0 0 auto;">
-                <button type="button" id="restoreBackupFileBtn" class="btn danger-btn" disabled>替换并恢复文件</button>
-            </div>
+            <div id="backupHistory" class="backup-history">加载中…</div>
         </div>
-        <h4 style="margin:16px 0 8px;">在线备份历史</h4>
-        <div id="backupHistory" style="font-size:0.85rem;color:#777;">加载中…</div>
     </div>
 
     <div class="section">
