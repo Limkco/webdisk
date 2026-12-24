@@ -100,13 +100,13 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         backups.forEach(backup => {
             const row = document.createElement('div');
-            row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;border-bottom:1px solid #eee;padding:9px 0;';
+            row.className = 'backup-history-item';
             const details = document.createElement('div');
-            details.style.cssText = 'min-width:220px;flex:1;';
+            details.className = 'backup-history-details';
             const title = document.createElement('strong');
             title.textContent = `${formatTime(backup.createdAt)} · ${formatSize(backup.size)}`;
             const meta = document.createElement('div');
-            meta.style.cssText = 'color:#777;font-size:.78rem;margin-top:3px;';
+            meta.className = 'backup-history-meta';
             meta.textContent = `${backup.storageType || ''} · ${backup.path || ''} · ${backup.fileName || ''} · ${backup.reason || ''}`;
             details.append(title, meta);
             const restore = document.createElement('button');

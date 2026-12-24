@@ -131,6 +131,7 @@
                 div.appendChild(info);
 
                 const actions = document.createElement('div');
+                actions.className = 'user-actions';
 
                 if (!isDefaultAdmin || isCurrentUser) {
                     const pwBtn = document.createElement('button');

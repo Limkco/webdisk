@@ -361,6 +361,8 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
     assert.equal(calls.some(call => call[0] === 'GET' && call[1] === '/api/admin/mount-folders'), false,
         '页面不再加载已有目录挂载选择器');
     assert.equal(document.querySelectorAll('#userList .user-list-item').length, 1);
+    assert.ok(document.querySelector('#userList .user-actions'), 'runtime user buttons should share the responsive action layout');
+    assert.ok(document.querySelector('#inviteList .user-actions'), 'invite buttons should share the responsive action layout');
     assert.equal(document.getElementById('reconcileUserSelect').options.length, 1);
     assert.equal(document.getElementById('metricsUserSelect').options.length, 2);
     assert.match(document.getElementById('inviteList').textContent, /ABCD-EFGH-JKLM/);
