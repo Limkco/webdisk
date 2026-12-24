@@ -36,6 +36,10 @@ test('admin layout aligns form rows, uses expandable storage cards, and contains
     sampleCard.className = 'storage-source-card';
     sampleCard.innerHTML = '<summary class="storage-card-summary">Storage source</summary><div class="storage-card-details"><button class="btn">Edit</button></div>';
     storageGrid.appendChild(sampleCard);
+    const sampleCardStyle = window.getComputedStyle(sampleCard);
+    assert.equal(sampleCardStyle.borderTopWidth, '1px', 'every card should have a visible border');
+    assert.equal(sampleCardStyle.borderTopColor, 'rgb(184, 194, 206)', 'card borders should contrast against the panel');
+    assert.equal(sampleCardStyle.backgroundColor, 'rgb(248, 250, 252)', 'card surfaces should be visually distinct from the panel');
     assert.equal(window.getComputedStyle(sampleCard.querySelector('summary')).cursor, 'pointer', 'card summary should invite click-to-expand');
     assert.ok(sampleCard.querySelector('.storage-card-details [type="button"], .storage-card-details .btn'), 'actions belong to the expanded card body');
     assert.ok(document.getElementById('metricsUsers').classList.contains('admin-table-scroll'), 'the generated usage table should have an overflow-safe host');
