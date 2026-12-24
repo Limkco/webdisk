@@ -28,8 +28,8 @@ test('admin layout aligns form rows, uses expandable storage cards, and contains
     const storageGrid = document.getElementById('storageSourceList');
     assert.ok(storageGrid.classList.contains('storage-source-grid'), 'storage sources should render in a responsive card grid by default');
     assert.equal(window.getComputedStyle(storageGrid).display, 'grid', 'storage source cards should use CSS Grid');
-    assert.equal(window.getComputedStyle(storageGrid).gridAutoRows, '1fr', 'every implicit card row should share one height');
-    assert.equal(window.getComputedStyle(storageGrid).alignItems, 'stretch', 'cards should fill their equal-sized grid cells');
+    assert.equal(window.getComputedStyle(storageGrid).gridAutoRows, 'auto', 'each implicit row should size itself from its content');
+    assert.equal(window.getComputedStyle(storageGrid).alignItems, 'start', 'cards should keep their own content height instead of stretching to a taller sibling');
     assert.ok(document.querySelector('[data-storage-view="grid"][aria-pressed="true"]'), 'grid view should be selected initially');
     assert.ok(document.querySelector('[data-storage-view="table"][aria-pressed="false"]'), 'table view should be available as an alternative');
     const sampleCard = document.createElement('details');
@@ -37,6 +37,10 @@ test('admin layout aligns form rows, uses expandable storage cards, and contains
     sampleCard.innerHTML = '<summary class="storage-card-summary">Storage source</summary><div class="storage-card-details"><button class="btn">Edit</button></div>';
     storageGrid.appendChild(sampleCard);
     const sampleCardStyle = window.getComputedStyle(sampleCard);
+    const storageCardRule = [...document.styleSheets].flatMap(sheet => [...sheet.cssRules])
+        .find(rule => rule.selectorText === '#multiStorageSection .storage-source-card');
+    assert.ok(storageCardRule, 'storage cards should have a dedicated layout rule');
+    assert.equal(storageCardRule.style.getPropertyValue('height'), '', 'cards should not have a fixed or percentage height that stretches them');
     assert.equal(sampleCardStyle.borderTopWidth, '1px', 'every card should have a visible border');
     assert.equal(sampleCardStyle.borderTopColor, 'rgb(184, 194, 206)', 'card borders should contrast against the panel');
     assert.equal(sampleCardStyle.backgroundColor, 'rgb(248, 250, 252)', 'card surfaces should be visually distinct from the panel');
