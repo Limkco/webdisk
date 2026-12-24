@@ -26,6 +26,18 @@ const DEFAULT_SETTINGS = Object.freeze({
 const ALLOWED_TYPES = new Set(['s3', 'webdav', 'telegram', 'local']);
 const MAX_TELEGRAM_ARCHIVE_BYTES = 19 * 1024 * 1024;
 
+function backupWebDAVEndpointForDashboard(value) {
+    if (typeof value !== 'string') return '';
+    try {
+        const endpoint = new URL(value);
+        endpoint.username = '';
+        endpoint.password = '';
+        return endpoint.toString();
+    } catch (error) {
+        return '';
+    }
+}
+
 function isAllowedBackupType(type, env = {}) {
     return ALLOWED_TYPES.has(type) && (type !== 'local' || env.NODE_SELF_HOSTED === true);
 }
@@ -140,9 +152,19 @@ export async function getBackupDashboard({ kv, config, env }) {
     if (!storages.length && config?.storageMode && isAllowedBackupType(config.storageMode, env)) {
         storages.push({ id: config.storageMode, type: config.storageMode, name: config.storageMode, enabled: true });
     }
+    const configuredWebDAV = config?.backupWebDAV?.id === BACKUP_WEBDAV_SOURCE_ID
+        ? config.backupWebDAV
+        : null;
 
     return {
         settings,
+        backupWebDAV: configuredWebDAV ? {
+            id: BACKUP_WEBDAV_SOURCE_ID,
+            name: typeof configuredWebDAV.name === 'string' && configuredWebDAV.name ? configuredWebDAV.name : '专用 WebDAV 备份',
+            endpoint: backupWebDAVEndpointForDashboard(configuredWebDAV.config?.endpoint),
+            hasUsername: typeof configuredWebDAV.config?.username === 'string' && configuredWebDAV.config.username.length > 0,
+            hasPassword: typeof configuredWebDAV.config?.password === 'string' && configuredWebDAV.config.password.length > 0
+        } : null,
         encryptionConfigured,
         scheduleNote: 'Cloudflare Pages 采用请求驱动：到期后需等下一次站点请求才执行；站点无人访问期间不会运行。',
         state: {

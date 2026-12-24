@@ -5,6 +5,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const storageSelect = byId('backupStorageId');
     let dashboard = null;
     let selectedBackupStorageId = '';
+    let editingBackupWebdavSource = false;
     const ADD_WEBDAV_OPTION = '__add_backup_webdav__';
 
     function setStatus(message, error = false) {
@@ -65,6 +66,19 @@ document.addEventListener('DOMContentLoaded', () => {
         selectedBackupStorageId = storageSelect.value;
     }
 
+    function renderBackupWebdavManagement(source) {
+        const panel = byId('backupWebdavManagePanel');
+        if (!panel) return;
+        panel.style.display = source ? '' : 'none';
+        if (!source) return;
+
+        byId('backupWebdavManagedName').textContent = source.name || '专用 WebDAV 备份';
+        const endpoint = source.endpoint || '未设置';
+        const username = source.hasUsername ? '已设置' : '未设置';
+        const password = source.hasPassword ? '已保存' : '未设置';
+        byId('backupWebdavManagedDetails').textContent = `地址：${endpoint} · 用户名：${username} · 密码：${password}`;
+    }
+
     function renderHistory(backups) {
         if (!historyEl) return;
         historyEl.replaceChildren();
@@ -104,6 +118,7 @@ document.addEventListener('DOMContentLoaded', () => {
         byId('backupOnChange').checked = settings.backupOnChange !== false;
         byId('backupDebounceMinutes').value = settings.changeDebounceMinutes || 15;
         populateStorageSources(data.storages, settings.storageId);
+        renderBackupWebdavManagement(data.backupWebDAV);
 
         const keyStatus = byId('backupEncryptionStatus');
         const encryptionConfigured = data.encryptionConfigured === true;
@@ -249,24 +264,53 @@ document.addEventListener('DOMContentLoaded', () => {
     function closeBackupWebdavForm() {
         const form = byId('backupWebdavAddForm');
         if (form) form.style.display = 'none';
+        editingBackupWebdavSource = false;
         byId('backupWebdavName').value = '';
         byId('backupWebdavEndpoint').value = '';
         byId('backupWebdavUsername').value = '';
         byId('backupWebdavPassword').value = '';
+        byId('backupWebdavClearUsername').checked = false;
+        byId('backupWebdavClearPassword').checked = false;
+        byId('backupWebdavUsername').disabled = false;
+        byId('backupWebdavPassword').disabled = false;
+        byId('backupWebdavClearUsernameWrap').style.display = 'none';
+        byId('backupWebdavClearPasswordWrap').style.display = 'none';
+        byId('backupWebdavFormTitle').textContent = '新增 WebDAV 备份源';
+        byId('saveBackupWebdavSourceBtn').textContent = '保存并选作备份源';
+    }
+
+    function openBackupWebdavForm(edit = false) {
+        const form = byId('backupWebdavAddForm');
+        if (!form) return;
+        const source = dashboard?.backupWebDAV;
+        if (edit && !source) return;
+
+        editingBackupWebdavSource = edit;
+        form.style.display = '';
+        byId('backupWebdavFormTitle').textContent = edit ? '修改 WebDAV 备份源' : '新增 WebDAV 备份源';
+        byId('saveBackupWebdavSourceBtn').textContent = edit ? '保存 WebDAV 配置' : '保存并选作备份源';
+        byId('backupWebdavName').value = edit ? (source.name || '') : '';
+        byId('backupWebdavEndpoint').value = edit ? (source.endpoint || '') : '';
+        byId('backupWebdavUsername').value = '';
+        byId('backupWebdavPassword').value = '';
+        byId('backupWebdavClearUsername').checked = false;
+        byId('backupWebdavClearPassword').checked = false;
+        byId('backupWebdavUsername').disabled = false;
+        byId('backupWebdavPassword').disabled = false;
+        byId('backupWebdavClearUsernameWrap').style.display = edit ? 'flex' : 'none';
+        byId('backupWebdavClearPasswordWrap').style.display = edit ? 'flex' : 'none';
+        byId('backupWebdavEndpoint').focus();
     }
 
     storageSelect?.addEventListener('change', () => {
         if (storageSelect.value === ADD_WEBDAV_OPTION) {
             storageSelect.value = selectedBackupStorageId || '';
-            const form = byId('backupWebdavAddForm');
-            if (form) form.style.display = '';
-            byId('backupWebdavEndpoint').focus();
+            openBackupWebdavForm(false);
             return;
         }
 
         selectedBackupStorageId = storageSelect.value;
-        const form = byId('backupWebdavAddForm');
-        if (form) form.style.display = 'none';
+        closeBackupWebdavForm();
         const source = dashboard?.storages?.find(item => item.id === storageSelect.value);
         const help = byId('backupDestinationHelp');
         if (!source) {
@@ -279,6 +323,45 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     byId('cancelBackupWebdavSourceBtn')?.addEventListener('click', closeBackupWebdavForm);
+    byId('editBackupWebdavSourceBtn')?.addEventListener('click', () => openBackupWebdavForm(true));
+    byId('backupWebdavClearUsername')?.addEventListener('change', event => {
+        const username = byId('backupWebdavUsername');
+        if (event.target.checked) username.value = '';
+        username.disabled = event.target.checked;
+    });
+    byId('backupWebdavClearPassword')?.addEventListener('change', event => {
+        const password = byId('backupWebdavPassword');
+        if (event.target.checked) password.value = '';
+        password.disabled = event.target.checked;
+    });
+
+    byId('deleteBackupWebdavSourceBtn')?.addEventListener('click', async () => {
+        if (!dashboard?.backupWebDAV) return;
+        const confirmed = window.confirm(
+            '确定删除此专用 WebDAV 备份源吗？这只会移除保存的连接配置，不会删除 WebDAV 上已有的备份文件或历史记录。若它是当前备份目标，系统会清空该目标并禁用自动备份。'
+        );
+        if (!confirmed) return;
+
+        const button = byId('deleteBackupWebdavSourceBtn');
+        button.disabled = true;
+        setStatus('正在删除专用 WebDAV 备份源…');
+        try {
+            const result = await requestJson('/api/admin/backups/webdav-source', { method: 'DELETE' });
+            closeBackupWebdavForm();
+            await refreshDashboard();
+            if (!result.removed) {
+                setStatus('专用 WebDAV 备份源已不存在；不会删除远端已有备份文件或历史记录。');
+            } else if (result.automaticBackupDisabled) {
+                setStatus('专用 WebDAV 备份源已删除；因它是当前目标，自动备份已禁用。远端已有备份文件和历史记录未删除。');
+            } else if (result.backupTargetCleared) {
+                setStatus('专用 WebDAV 备份源已删除；已清除备份目标。远端已有备份文件和历史记录未删除。');
+            } else {
+                setStatus('专用 WebDAV 备份源已删除；当前备份目标未受影响，远端已有备份文件和历史记录未删除。');
+            }
+        } catch (error) { setStatus(`删除 WebDAV 备份源失败：${error.message}`, true); }
+        finally { button.disabled = false; }
+    });
+
     byId('saveBackupWebdavSourceBtn')?.addEventListener('click', async () => {
         const endpoint = byId('backupWebdavEndpoint').value.trim();
         if (!endpoint) return setStatus('请填写 WebDAV 地址。', true);
@@ -287,24 +370,35 @@ document.addEventListener('DOMContentLoaded', () => {
             if (!['http:', 'https:'].includes(parsed.protocol)) return setStatus('WebDAV 地址必须使用 HTTP 或 HTTPS。', true);
         } catch (error) { return setStatus('请输入有效的 WebDAV 地址。', true); }
 
+        const wasEditing = editingBackupWebdavSource;
+        const body = {
+            name: byId('backupWebdavName').value.trim(),
+            endpoint,
+            username: byId('backupWebdavUsername').value.trim(),
+            password: byId('backupWebdavPassword').value
+        };
+        if (wasEditing && byId('backupWebdavClearUsername').checked) body.clearUsername = true;
+        if (wasEditing && byId('backupWebdavClearPassword').checked) body.clearPassword = true;
+
         const button = byId('saveBackupWebdavSourceBtn');
         button.disabled = true;
-        setStatus('正在保存专用 WebDAV 备份源…');
+        setStatus(wasEditing ? '正在保存专用 WebDAV 备份源配置…' : '正在保存专用 WebDAV 备份源…');
         try {
             const result = await requestJson('/api/admin/backups/webdav-source', {
                 method: 'POST',
-                body: JSON.stringify({
-                    name: byId('backupWebdavName').value.trim(),
-                    endpoint,
-                    username: byId('backupWebdavUsername').value.trim(),
-                    password: byId('backupWebdavPassword').value
-                })
+                body: JSON.stringify(body)
             });
             closeBackupWebdavForm();
             await refreshDashboard();
-            setStatus(`WebDAV 备份源「${result.source.name}」已添加并选中；它不会挂载到文件列表。`);
-        } catch (error) { setStatus(`添加 WebDAV 备份源失败：${error.message}`, true); }
-        finally { button.disabled = false; }
+            if (wasEditing) {
+                const isSelected = dashboard?.settings?.storageId === 'backup-only-webdav';
+                setStatus(`WebDAV 备份源「${result.source.name}」配置已更新${isSelected ? '，当前备份目标保持不变' : '；当前备份目标未受影响'}。`);
+            } else {
+                setStatus(`WebDAV 备份源「${result.source.name}」已添加并选中；它不会挂载到文件列表。`);
+            }
+        } catch (error) {
+            setStatus(`${wasEditing ? '更新' : '添加'} WebDAV 备份源失败：${error.message}`, true);
+        } finally { button.disabled = false; }
     });
 
     refreshDashboard();

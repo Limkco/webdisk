@@ -456,6 +456,144 @@ test('admin can add a backup-only WebDAV destination without mounting or changin
     }
 });
 
+test('admin can repair and delete the backup-only WebDAV source without leaving a broken target', async () => {
+    const dav = await startFakeWebDAV();
+    const existingStorage = {
+        id: 'existing-s3-backup',
+        type: 's3',
+        name: 'Existing S3 backup',
+        enabled: true,
+        config: {
+            endpoint: 'https://s3.example.test', bucketName: 'webdisk-backups',
+            accessKeyId: 'test-access-key', secretAccessKey: 'test-secret-key'
+        }
+    };
+    const app = await createTestApp({ config: {
+        storages: [existingStorage],
+        defaultStorageId: existingStorage.id
+    } });
+    try {
+        const initialSettings = await app.json('/api/admin/backups/settings', {
+            passphrase: PASSPHRASE,
+            enabled: false,
+            storageId: existingStorage.id,
+            path: 'system-backups',
+            frequencyHours: 24,
+            retentionCount: 7,
+            backupOnChange: true,
+            changeDebounceMinutes: 15
+        });
+        assert.equal(initialSettings.status, 200, await initialSettings.clone().text());
+
+        const addedResponse = await app.json('/api/admin/backups/webdav-source', {
+            name: 'Offsite DAV',
+            endpoint: dav.endpoint,
+            username: 'backup-user',
+            password: 'backup-only-secret'
+        });
+        const added = await addedResponse.json();
+        assert.equal(addedResponse.status, 200, JSON.stringify(added));
+        assert.equal(added.settings.storageId, BACKUP_WEBDAV_SOURCE_ID);
+
+        // Editing a configured source must not silently switch a different destination back to it.
+        const otherTargetResponse = await app.json('/api/admin/backups/settings', {
+            enabled: false,
+            storageId: existingStorage.id,
+            path: 'system-backups',
+            frequencyHours: 24,
+            retentionCount: 7,
+            backupOnChange: true,
+            changeDebounceMinutes: 15
+        });
+        assert.equal(otherTargetResponse.status, 200, await otherTargetResponse.clone().text());
+        const repairedResponse = await app.json('/api/admin/backups/webdav-source', {
+            name: 'Repaired Offsite DAV',
+            endpoint: dav.endpoint,
+            username: 'repaired-user',
+            password: ''
+        });
+        const repaired = await repairedResponse.json();
+        assert.equal(repairedResponse.status, 200, JSON.stringify(repaired));
+        assert.equal(repaired.settings.storageId, existingStorage.id, 'editing must preserve another selected backup target');
+
+        let config = await app.kv.get('config', { type: 'json' });
+        assert.equal(config.backupWebDAV.name, 'Repaired Offsite DAV');
+        assert.equal(config.backupWebDAV.config.endpoint, dav.endpoint);
+        assert.equal(config.backupWebDAV.config.username, 'repaired-user');
+        assert.equal(config.backupWebDAV.config.password, 'backup-only-secret', 'blank password keeps the saved secret');
+        assert.deepEqual(config.storages, [existingStorage], 'the dedicated source remains outside normal storage config');
+        assert.equal(config.defaultStorageId, existingStorage.id, 'repairing the source does not change file storage');
+        const redactedDashboard = await app.request('/api/admin/backups').then(response => response.json());
+        assert.equal(redactedDashboard.backupWebDAV.hasUsername, true);
+        assert.equal(redactedDashboard.backupWebDAV.hasPassword, true);
+        assert.doesNotMatch(JSON.stringify(redactedDashboard), /backup-only-secret|repaired-user/, 'dashboard must not disclose configured credentials');
+
+        const clearCredentialsResponse = await app.json('/api/admin/backups/webdav-source', {
+            name: 'Repaired Offsite DAV',
+            endpoint: dav.endpoint,
+            username: '',
+            password: '',
+            clearUsername: true,
+            clearPassword: true
+        });
+        assert.equal(clearCredentialsResponse.status, 200, await clearCredentialsResponse.clone().text());
+        config = await app.kv.get('config', { type: 'json' });
+        assert.equal(config.backupWebDAV.config.username, '', 'the explicit clear-username control removes the saved username');
+        assert.equal(config.backupWebDAV.config.password, '', 'the explicit clear-password control removes the saved secret');
+
+        const dashboard = await app.request('/api/admin/backups').then(response => response.json());
+        assert.deepEqual(dashboard.backupWebDAV, {
+            id: BACKUP_WEBDAV_SOURCE_ID,
+            name: 'Repaired Offsite DAV',
+            endpoint: new URL(dav.endpoint).toString(),
+            hasUsername: false,
+            hasPassword: false
+        });
+        assert.doesNotMatch(JSON.stringify(dashboard), /backup-only-secret|repaired-user/, 'dashboard metadata must not expose stored credentials');
+
+        const activeSettings = await app.json('/api/admin/backups/settings', {
+            passphrase: '',
+            enabled: true,
+            storageId: BACKUP_WEBDAV_SOURCE_ID,
+            path: 'system-backups',
+            frequencyHours: 24,
+            retentionCount: 7,
+            backupOnChange: true,
+            changeDebounceMinutes: 15
+        });
+        assert.equal(activeSettings.status, 200, await activeSettings.clone().text());
+        const runResponse = await app.json('/api/admin/backups/run', {});
+        assert.equal(runResponse.status, 200, await runResponse.clone().text());
+        assert.equal(dav.objects.size, 1);
+
+        const deletionResponse = await app.request('/api/admin/backups/webdav-source', { method: 'DELETE' });
+        const deletion = await deletionResponse.json();
+        assert.equal(deletionResponse.status, 200, JSON.stringify(deletion));
+        assert.equal(deletion.removed, true);
+        assert.equal(deletion.backupTargetCleared, true);
+        assert.equal(deletion.automaticBackupDisabled, true);
+        assert.equal(deletion.settings.enabled, false);
+        assert.equal(deletion.settings.storageId, '');
+
+        config = await app.kv.get('config', { type: 'json' });
+        assert.equal(config.backupWebDAV, null, 'deleting the source clears its dedicated config');
+        assert.deepEqual(config.storages, [existingStorage], 'deleting the dedicated source leaves regular sources unchanged');
+        assert.equal(config.defaultStorageId, existingStorage.id);
+        assert.equal((await app.db.get('SELECT COUNT(*) AS n FROM folders WHERE mount_source_id = ?', [BACKUP_WEBDAV_SOURCE_ID])).n, 0);
+        assert.equal(dav.objects.size, 1, 'deleting the connection config never deletes remote backup files');
+        assert.equal(JSON.parse(await app.kv.get('system_backup_catalog_v1')).length, 1, 'online backup history is retained');
+
+        const afterDelete = await app.request('/api/admin/backups').then(response => response.json());
+        assert.equal(afterDelete.backupWebDAV, null);
+        assert.equal(afterDelete.settings.enabled, false);
+        assert.equal(afterDelete.settings.storageId, '');
+        assert.equal(afterDelete.storages.some(source => source.id === BACKUP_WEBDAV_SOURCE_ID), false);
+    } finally {
+        await closeApp(app);
+        await new Promise(resolve => dav.server.close(resolve));
+    }
+});
+
 test('Telegram backup retention preserves every old message ID and archive for online restore', async () => {
     const originalFetch = globalThis.fetch;
     const uploaded = new Map();
