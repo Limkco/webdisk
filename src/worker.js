@@ -2720,10 +2720,16 @@ app.post('/api/admin/backups/webdav-source', adminMiddleware, async (c) => {
             const config = await manager.load({ force: true });
             const previous = config.backupWebDAV?.id === BACKUP_WEBDAV_SOURCE_ID ? config.backupWebDAV : null;
             const name = data.sanitizeName(body?.name) || '专用 WebDAV 备份';
-            const username = String(body?.username || '').trim() || previous?.config?.username || '';
-            const password = typeof body?.password === 'string' && body.password.length > 0
-                ? body.password
-                : previous?.config?.password || '';
+            const username = body?.clearUsername === true
+                ? ''
+                : (typeof body?.username === 'string' && body.username.trim().length > 0
+                    ? body.username.trim()
+                    : previous?.config?.username || '');
+            const password = body?.clearPassword === true
+                ? ''
+                : (typeof body?.password === 'string' && body.password.length > 0
+                    ? body.password
+                    : previous?.config?.password || '');
             const source = {
                 id: BACKUP_WEBDAV_SOURCE_ID,
                 type: 'webdav',
@@ -2736,11 +2742,43 @@ app.post('/api/admin/backups/webdav-source', adminMiddleware, async (c) => {
             getStorageById(source.id, getBackupStorageConfig({ ...config, backupWebDAV: source }), c.env);
             await manager.patch({ backupWebDAV: source });
             const currentSettings = await loadBackupSettings(c.env.CONFIG_KV);
-            const settings = await saveBackupSettings(c.env.CONFIG_KV, { ...currentSettings, storageId: source.id });
+            // 新增时默认选作备份目标；编辑已有源时，不覆盖管理员后来选择的其他目标。
+            const settings = !previous || currentSettings.storageId === source.id
+                ? await saveBackupSettings(c.env.CONFIG_KV, { ...currentSettings, storageId: source.id })
+                : currentSettings;
             return c.json({ success: true, source: { id: source.id, type: source.type, name: source.name, enabled: true }, settings });
         });
     } catch (error) {
         return c.json({ success: false, message: error.message || '保存 WebDAV 备份源失败' }, 400);
+    }
+});
+
+app.delete('/api/admin/backups/webdav-source', adminMiddleware, async (c) => {
+    try {
+        return await withBackupLock(c.get('db'), async () => {
+            const manager = c.get('configManager');
+            const config = await manager.load({ force: true });
+            const hasSource = config.backupWebDAV?.id === BACKUP_WEBDAV_SOURCE_ID;
+            const currentSettings = await loadBackupSettings(c.env.CONFIG_KV);
+            const backupTargetCleared = currentSettings.storageId === BACKUP_WEBDAV_SOURCE_ID;
+            const automaticBackupDisabled = backupTargetCleared && currentSettings.enabled === true;
+
+            // 先清理引用并停用自动备份，再删除配置，避免任何失败路径留下失效的活动目标。
+            const settings = backupTargetCleared
+                ? await saveBackupSettings(c.env.CONFIG_KV, { ...currentSettings, enabled: false, storageId: '' })
+                : currentSettings;
+            if (hasSource) await manager.patch({ backupWebDAV: null });
+
+            return c.json({
+                success: true,
+                removed: hasSource,
+                backupTargetCleared,
+                automaticBackupDisabled,
+                settings
+            });
+        });
+    } catch (error) {
+        return c.json({ success: false, message: error.message || '删除 WebDAV 备份源失败' }, 400);
     }
 });
 

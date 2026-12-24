@@ -283,8 +283,20 @@
                 <input type="text" id="backupPath" class="form-control" value="webdisk-backups" placeholder="webdisk-backups">
             </div>
         </div>
+        <div id="backupWebdavManagePanel" style="display:none;margin:0 0 12px;padding:12px;border:1px solid #d8dce3;border-radius:6px;background:#fafafa;">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+                <div style="min-width:220px;flex:1;">
+                    <strong>专用 WebDAV 备份源：<span id="backupWebdavManagedName"></span></strong>
+                    <div id="backupWebdavManagedDetails" style="color:#666;font-size:0.8rem;margin-top:4px;overflow-wrap:anywhere;"></div>
+                </div>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                    <button type="button" id="editBackupWebdavSourceBtn" class="btn">修改配置</button>
+                    <button type="button" id="deleteBackupWebdavSourceBtn" class="btn danger-btn">删除备份源</button>
+                </div>
+            </div>
+        </div>
         <div id="backupWebdavAddForm" style="display:none;margin:0 0 12px;padding:12px;border:1px solid #cfe2ff;border-radius:6px;background:#f8fbff;">
-            <strong>新增 WebDAV 备份源</strong>
+            <strong id="backupWebdavFormTitle">新增 WebDAV 备份源</strong>
             <p style="font-size:0.8rem;color:#666;margin:4px 0 10px;">此源仅用于系统备份，不会加入文件存储列表、创建挂载目录或改变默认存储。</p>
             <div class="form-row">
                 <div class="form-group">
@@ -298,14 +310,22 @@
             </div>
             <div class="form-row">
                 <div class="form-group">
-                    <label for="backupWebdavUsername">用户名（可留空）:</label>
-                    <input type="text" id="backupWebdavUsername" class="form-control" autocomplete="username">
+                    <label for="backupWebdavUsername">用户名（编辑时留空保持不变）:</label>
+                    <input type="text" id="backupWebdavUsername" class="form-control" autocomplete="username" placeholder="编辑时留空保持现有用户名">
                 </div>
                 <div class="form-group">
-                    <label for="backupWebdavPassword">密码（可留空）:</label>
+                    <label for="backupWebdavPassword">密码（编辑时留空保持不变）:</label>
                     <input type="password" id="backupWebdavPassword" class="form-control" autocomplete="new-password">
                 </div>
             </div>
+            <label id="backupWebdavClearUsernameWrap" style="display:none;align-items:center;gap:8px;margin:-4px 0 12px;cursor:pointer;font-size:0.85rem;">
+                <input type="checkbox" id="backupWebdavClearUsername">
+                <span>清除已保存的用户名</span>
+            </label>
+            <label id="backupWebdavClearPasswordWrap" style="display:none;align-items:center;gap:8px;margin:-4px 0 12px;cursor:pointer;font-size:0.85rem;">
+                <input type="checkbox" id="backupWebdavClearPassword">
+                <span>清除已保存的密码</span>
+            </label>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
                 <button type="button" id="saveBackupWebdavSourceBtn" class="btn primary-btn">保存并选作备份源</button>
                 <button type="button" id="cancelBackupWebdavSourceBtn" class="btn">取消</button>
