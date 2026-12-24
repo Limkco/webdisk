@@ -27,7 +27,52 @@
         .admin-container .data-table th,
         .admin-container .data-table td { overflow-wrap: anywhere; }
         .admin-container .data-table { table-layout: auto; }
-        .admin-table-scroll--storage .data-table { min-width: 720px; }
+        #multiStorageSection .storage-source-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(310px, 1fr)); align-items: start; gap: 14px; margin: 12px 0; }
+        #multiStorageSection .storage-source-empty { grid-column: 1 / -1; padding: 18px; border: 1px dashed #cbd5e1; border-radius: 9px; color: #64748b; background: #f8fafc; text-align: center; }
+        #multiStorageSection .storage-source-empty.is-error { border-color: #fecaca; color: #b42318; background: #fffafa; }
+        #multiStorageSection .storage-source-card { min-width: 0; overflow: hidden; border: 1px solid #dbe3ed; border-radius: 10px; background: #fff; box-shadow: 0 1px 3px rgba(15, 23, 42, .05); transition: border-color .18s, box-shadow .18s; }
+        #multiStorageSection .storage-source-card[open] { border-color: #8db8e8; box-shadow: 0 5px 16px rgba(15, 73, 133, .10); }
+        #multiStorageSection .storage-card-summary { display: grid; grid-template-columns: minmax(0, 1fr) 30px; align-items: center; gap: 12px; padding: 15px; list-style: none; cursor: pointer; user-select: none; }
+        #multiStorageSection .storage-card-summary::-webkit-details-marker { display: none; }
+        #multiStorageSection .storage-card-summary:hover { background: #f8fbff; }
+        #multiStorageSection .storage-card-summary:focus-visible { outline: 3px solid rgba(0, 105, 217, .45); outline-offset: -3px; }
+        #multiStorageSection .storage-card-main { min-width: 0; }
+        #multiStorageSection .storage-card-title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; min-width: 0; }
+        #multiStorageSection .storage-card-title { min-width: 0; color: #253247; font-size: 1rem; line-height: 1.35; overflow-wrap: anywhere; }
+        #multiStorageSection .storage-card-default { display: inline-flex; padding: 2px 7px; border-radius: 999px; background: #e8f5e9; color: #25723a; font-size: .7rem; font-weight: 600; white-space: nowrap; }
+        #multiStorageSection .storage-card-badges { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 7px; }
+        #multiStorageSection .storage-card-type,
+        #multiStorageSection .storage-card-state,
+        #multiStorageSection .storage-card-warning,
+        #multiStorageSection .storage-card-legacy-badge { display: inline-flex; align-items: center; padding: 3px 8px; border-radius: 999px; font-size: .72rem; line-height: 1.25; }
+        #multiStorageSection .storage-card-type { background: #f1f5f9; color: #475569; }
+        #multiStorageSection .storage-card-state.is-enabled { background: #e8f5e9; color: #25723a; }
+        #multiStorageSection .storage-card-state.is-disabled { background: #f1f3f5; color: #64748b; }
+        #multiStorageSection .storage-card-warning { background: #fff1f0; color: #b42318; }
+        #multiStorageSection .storage-card-legacy-badge { background: #fff7e6; color: #8a5a00; }
+        #multiStorageSection .storage-card-usage { min-width: 0; margin-top: 14px; }
+        #multiStorageSection .storage-card-usage-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 4px 10px; color: #64748b; font-size: .78rem; }
+        #multiStorageSection .storage-card-usage-top strong { color: #334155; font-size: .86rem; text-align: right; overflow-wrap: anywhere; }
+        #multiStorageSection .storage-card-progress { height: 8px; margin: 7px 0 4px; overflow: hidden; border-radius: 999px; background: #e9edf2; }
+        #multiStorageSection .storage-card-progress-fill { height: 100%; min-width: 1px; border-radius: inherit; transition: width .2s; }
+        #multiStorageSection .storage-card-usage-foot { color: #8993a1; font-size: .74rem; line-height: 1.4; overflow-wrap: anywhere; }
+        #multiStorageSection .storage-card-toggle { display: inline-flex; width: 30px; height: 30px; align-items: center; justify-content: center; border-radius: 50%; background: #f1f5f9; color: #53657d; transition: transform .18s, background-color .18s, color .18s; }
+        #multiStorageSection .storage-source-card[open] .storage-card-toggle { transform: rotate(180deg); background: #e7f1ff; color: #0069d9; }
+        #multiStorageSection .storage-card-details { padding: 14px 15px 15px; border-top: 1px solid #e8edf3; }
+        #multiStorageSection .storage-card-facts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; margin: 0; }
+        #multiStorageSection .storage-card-fact { min-width: 0; padding: 9px 10px; border-radius: 7px; background: #f8fafc; }
+        #multiStorageSection .storage-card-fact dt { margin: 0 0 4px; color: #64748b; font-size: .72rem; }
+        #multiStorageSection .storage-card-fact dd { margin: 0; color: #334155; font-size: .8rem; line-height: 1.45; overflow-wrap: anywhere; }
+        #multiStorageSection .storage-card-fact code { overflow-wrap: anywhere; }
+        #multiStorageSection .storage-card-detail-section { margin-top: 12px; }
+        #multiStorageSection .storage-card-detail-title { margin-bottom: 6px; color: #64748b; font-size: .78rem; font-weight: 600; }
+        #multiStorageSection .storage-card-mounts .storage-mount-line { align-items: flex-start; margin-top: 6px; }
+        #multiStorageSection .storage-card-mount-empty { color: #8993a1; font-size: .8rem; }
+        #multiStorageSection .storage-card-notice { margin: 10px 0 0; color: #8a5a00; font-size: .78rem; line-height: 1.45; overflow-wrap: anywhere; }
+        #multiStorageSection .storage-card-notice.is-error { color: #b42318; }
+        #multiStorageSection .storage-card-actions { margin-top: 14px; padding-top: 14px; border-top: 1px solid #e8edf3; }
+        #multiStorageSection .storage-card-actions .btn { min-height: 38px; }
+        #multiStorageSection .storage-card-actions [data-storage-delete] { grid-column: 1 / -1; }
         #fileSaveOperationsTable { min-width: 820px; }
         #recordingFeaturesTable { min-width: 560px; }
         #auditTable { min-width: 720px; }
@@ -132,7 +177,6 @@
         .storage-actions [data-storage-toggle][data-enabled="1"] { background-color: #e8f5e9; border-color: #b7dfbf; color: #25723a; }
         .storage-actions .danger-btn { border: 1px solid #c82333; background-color: #c82333; color: #fff; }
         .storage-actions .danger-btn:hover { border-color: #b02a37; background-color: #b02a37; color: #fff; }
-        .storage-action-cell { min-width: 260px; vertical-align: top !important; }
         .storage-mount-line { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; margin-top: 4px; color: #0a7; font-size: 0.75rem; overflow-wrap: anywhere; }
         .storage-mount-label { min-width: 0; }
         .storage-mount-path, .storage-mount-owner { color: #999; }
@@ -187,6 +231,10 @@
             .section { padding: 14px; margin-bottom: 16px; }
             .section h3 { line-height: 1.35; }
             .form-row { gap: 10px; }
+            #multiStorageSection .storage-source-grid { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+            #multiStorageSection .storage-card-summary { padding: 13px; }
+            #multiStorageSection .storage-card-details { padding: 12px 13px 13px; }
+            #multiStorageSection .storage-card-facts { grid-template-columns: minmax(0, 1fr); }
             .user-list-item { align-items: stretch; flex-direction: column; gap: 8px; }
             .user-info, .user-actions { width: 100%; }
             .user-actions { justify-content: flex-start; }
@@ -225,15 +273,8 @@
             如果发现旧数据重复挂载，页面会明确提示；停用源不会解除或清理既有挂载关系。
         </p>
 
-        <div class="admin-table-scroll admin-table-scroll--storage" tabindex="0" aria-label="存储源列表，可横向滚动">
-            <table class="data-table" style="margin-bottom:0;">
-                <thead><tr>
-                    <th>名称</th><th style="width:10%;">类型</th><th style="width:14%;">状态</th><th style="width:26%;">记录占用</th><th style="min-width:250px;">操作</th>
-                </tr></thead>
-                <tbody id="storageSourceList">
-                    <tr><td colspan="5" style="color:#999;">加载中…</td></tr>
-                </tbody>
-            </table>
+        <div id="storageSourceList" class="storage-source-grid" aria-live="polite">
+            <div class="storage-source-empty">正在加载存储源…</div>
         </div>
         <div id="storageOrphanHint" style="font-size:0.8rem; margin-bottom:10px;"></div>
         <div id="storageProtocolTestResult" role="status" aria-live="polite" style="font-size:0.82rem; margin:8px 0 12px; white-space:pre-wrap;"></div>

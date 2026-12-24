@@ -13,7 +13,7 @@ function bootAdminWithStyles() {
     return new JSDOM(html, { pretendToBeVisual: true });
 }
 
-test('admin layout aligns form rows and keeps wide data tables inside scroll containers', () => {
+test('admin layout aligns form rows, uses expandable storage cards, and contains wide tables', () => {
     const { window } = bootAdminWithStyles();
     const { document } = window;
 
@@ -25,8 +25,15 @@ test('admin layout aligns form rows and keeps wide data tables inside scroll con
         const table = document.getElementById(tableId);
         assert.ok(table?.parentElement.classList.contains('admin-table-scroll'), `${tableId} should scroll inside its own wrapper`);
     }
-    const storageTable = document.getElementById('storageSourceList')?.closest('table');
-    assert.ok(storageTable?.parentElement.classList.contains('admin-table-scroll--storage'), 'storage actions should not force page-level horizontal scrolling');
+    const storageGrid = document.getElementById('storageSourceList');
+    assert.ok(storageGrid.classList.contains('storage-source-grid'), 'storage sources should render in a responsive card grid');
+    assert.equal(window.getComputedStyle(storageGrid).display, 'grid', 'storage source cards should use CSS Grid');
+    const sampleCard = document.createElement('details');
+    sampleCard.className = 'storage-source-card';
+    sampleCard.innerHTML = '<summary class="storage-card-summary">Storage source</summary><div class="storage-card-details"><button class="btn">Edit</button></div>';
+    storageGrid.appendChild(sampleCard);
+    assert.equal(window.getComputedStyle(sampleCard.querySelector('summary')).cursor, 'pointer', 'card summary should invite click-to-expand');
+    assert.ok(sampleCard.querySelector('.storage-card-details [type="button"], .storage-card-details .btn'), 'actions belong to the expanded card body');
     assert.ok(document.getElementById('metricsUsers').classList.contains('admin-table-scroll'), 'the generated usage table should have an overflow-safe host');
 
     const actions = document.createElement('div');
@@ -50,6 +57,7 @@ test('admin layout aligns form rows and keeps wide data tables inside scroll con
 test('admin layout includes compact viewport rules for cards, permissions, and navigation', () => {
     const html = readPublic('admin.html');
     assert.match(html, /@media\s*\(max-width:\s*560px\)/, 'admin page should define a narrow-screen breakpoint');
+    assert.match(html, /@media\s*\(max-width:\s*560px\)[\s\S]*?#multiStorageSection\s+\.storage-source-grid\s*\{\s*grid-template-columns:\s*minmax\(0,\s*1fr\)/, 'storage cards should stack at phone widths');
     assert.match(html, /@media\s*\(max-width:\s*560px\)[\s\S]*?\.admin-container\s*\{[^}]*padding:\s*16px/, 'the outer panel should shed padding on phones');
     assert.match(html, /\.user-permission-grid\s*\{\s*grid-template-columns:\s*minmax\(0,\s*1fr\)/, 'permission options should become a single column on phones');
     assert.match(html, /\.user-info,\s*\.user-actions\s*\{\s*width:\s*100%\s*;\s*\}/, 'runtime user controls should occupy the available mobile row width');
