@@ -30,6 +30,18 @@ const jsonResponse = (data) => new Response(JSON.stringify(data), {
     headers: { 'Content-Type': 'application/json' }
 });
 
+test('backup-only WebDAV management actions sit beside the backup source selector', () => {
+    const html = readPublic('admin.html');
+    const selectorIndex = html.indexOf('<select id="backupStorageId"');
+    const managementIndex = html.indexOf('<div id="backupWebdavManagePanel"', selectorIndex);
+    const pathIndex = html.indexOf('id="backupPath"', selectorIndex);
+
+    assert.notEqual(selectorIndex, -1, 'backup destination selector should exist');
+    assert.ok(managementIndex > selectorIndex && managementIndex < pathIndex, 'management controls should be directly under the source selector, before the next setting');
+    assert.match(html.slice(managementIndex, pathIndex), /id="editBackupWebdavSourceBtn"/);
+    assert.match(html.slice(managementIndex, pathIndex), /id="deleteBackupWebdavSourceBtn"/);
+});
+
 test('backup page adds, edits, and deletes the backup-only WebDAV source', async () => {
     const dom = new JSDOM(backupPage, { url: 'https://webdisk.example.test/admin', runScripts: 'outside-only' });
     const { window } = dom;

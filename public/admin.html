@@ -277,22 +277,18 @@
             <div class="form-group">
                 <label for="backupStorageId">备份存储源:</label>
                 <select id="backupStorageId" class="form-control"></select>
+                <div id="backupWebdavManagePanel" style="display:none;margin:8px 0 0;padding:10px;border:1px solid #d8dce3;border-radius:6px;background:#fafafa;">
+                    <strong>专用 WebDAV 备份源：<span id="backupWebdavManagedName"></span></strong>
+                    <div id="backupWebdavManagedDetails" style="color:#666;font-size:0.8rem;margin-top:4px;overflow-wrap:anywhere;"></div>
+                    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">
+                        <button type="button" id="editBackupWebdavSourceBtn" class="btn">修改配置</button>
+                        <button type="button" id="deleteBackupWebdavSourceBtn" class="btn danger-btn">删除备份源</button>
+                    </div>
+                </div>
             </div>
             <div class="form-group">
                 <label for="backupPath">备份目录 / Telegram 消息分类:</label>
                 <input type="text" id="backupPath" class="form-control" value="webdisk-backups" placeholder="webdisk-backups">
-            </div>
-        </div>
-        <div id="backupWebdavManagePanel" style="display:none;margin:0 0 12px;padding:12px;border:1px solid #d8dce3;border-radius:6px;background:#fafafa;">
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
-                <div style="min-width:220px;flex:1;">
-                    <strong>专用 WebDAV 备份源：<span id="backupWebdavManagedName"></span></strong>
-                    <div id="backupWebdavManagedDetails" style="color:#666;font-size:0.8rem;margin-top:4px;overflow-wrap:anywhere;"></div>
-                </div>
-                <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                    <button type="button" id="editBackupWebdavSourceBtn" class="btn">修改配置</button>
-                    <button type="button" id="deleteBackupWebdavSourceBtn" class="btn danger-btn">删除备份源</button>
-                </div>
             </div>
         </div>
         <div id="backupWebdavAddForm" style="display:none;margin:0 0 12px;padding:12px;border:1px solid #cfe2ff;border-radius:6px;background:#f8fbff;">
