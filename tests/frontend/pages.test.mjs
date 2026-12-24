@@ -381,6 +381,7 @@ test('admin.html：连接测试 / 存储对账 / 邀请码 / 用量 / 审计 / �
     click(window, rowASummary);
     await tick();
     assert.equal(rowA.open, true, '点击卡片摘要后展开详细信息和操作');
+    assert.ok(cards.filter(card => card !== rowA).every(card => !card.open), '展开一个存储源时，其他卡片仍应收起');
     assert.ok(rowA.querySelector('.storage-card-details [data-storage-edit]'), '展开后显示源操作按钮');
     assert.equal(rowA.querySelector('[data-mount-unmount]'), null,
         '用户选择移除解除入口后，存储源操作区不应再提供不可从管理页恢复的操作');
